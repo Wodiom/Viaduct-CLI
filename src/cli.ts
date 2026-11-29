@@ -13,6 +13,7 @@ import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, 
 import { LSREGISTER, uninstallFromSafari, listSafariExtensions } from "./build/installer.js";
 import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/packager.js";
 import { verifyInSafari, verifySigning } from "./build/verify.js";
+import { devicectlAvailable, listDevices, selectDevice, describeDevice, deviceSummary, verifyOnDevice, type IosDevice } from "./build/ios-device.js";
 import { isUrl, downloadExtension } from "./input/download.js";
 import { readDebugLog, formatDebugLog } from "./runtime/debug-logs.js";
 import type { Platforms } from "./types.js";
@@ -152,7 +153,17 @@ OPTIONS
       --no-build            Generate the Xcode project but do not run xcodebuild
       --open-xcode          Open the generated .xcodeproj in Xcode when done
       --install             Install the built app to ~/Applications + register it with Safari
+                            With --platforms ios: build for a device, team-sign it and install
+                            it on a connected iPhone or iPad instead (see --device)
       --verify              After --install, check Safari registered/enabled the extension
+                            (with --platforms ios: check the app is on the device)
+      --device <name|UDID>  With --platforms ios: the iPhone or iPad to install on. Default:
+                            the one paired device that is connected and unlocked; none or
+                            several fails and lists them (--doctor lists them too)
+      --ipa <file.ipa>      With --platforms ios: write a team-signed .ipa instead of
+                            installing. --device also registers that device with the team.
+      --unsigned            With --ipa: build without signing, for an .ipa you sign yourself.
+                            No iPhone or iPad installs it as is.
       --install-dir <dir>   Install target directory (default: ~/Applications)
       --no-safari-restart   With --install, don't quit/relaunch Safari or set the unsigned toggle
       --background-launch   With --install, launch the host app hidden: the extension still
@@ -168,6 +179,8 @@ OPTIONS
                             The one exception: an auto-detected team that cannot sign is
                             rebuilt ad-hoc rather than failing the run. Omit for ad-hoc
                             signing. Free personal teams expire after about 7 days.
+                            With --platforms ios a team is required (an iPhone or iPad won't
+                            install an ad-hoc app), so nothing falls back to ad-hoc.
       --no-shim             Do not generate/inject the compatibility shim
       --no-oauth-bridge     Do not wire the Safari OAuth/externally_connectable bridge
       --keep-module         Keep background.type:"module" (default strips it)
@@ -196,7 +209,8 @@ OPTIONS
       --report <file>       With --analyze, also write the report to <file> (.json if --json, else Markdown)
       --config <file>       Load defaults from <file> (default: ./viaduct.config.json if present).
                             JSON keyed by long-flag name; CLI flags override it.
-      --doctor              Verify xcrun/packager/xcodebuild availability
+      --doctor              Verify xcrun/packager/xcodebuild availability; list paired
+                            iPhones and iPads for --platforms ios --install
       --list                List Safari Web Extensions registered with pluginkit
       --uninstall <name>    Remove the installed <name>.app + unregister it (use with --install-dir)
       --logs <name>         Dump the persisted debug log of an installed --debug build.
@@ -208,7 +222,7 @@ OPTIONS
       --version             Print the viaduct version and exit
 `;
 
-function doctor(): number {
+async function doctor(): Promise<number> {
   const checks: Array<[string, () => boolean, string]> = [
     ["xcrun", () => run("xcrun", ["--version"]).code === 0, "Install Xcode command line tools."],
     [
@@ -230,6 +244,22 @@ function doctor(): number {
       fail(hint ? `${name}: ${hint}` : name);
       allOk = false;
     }
+  }
+  // Only installing on an iPhone or iPad uses devicectl, so a Mac without it can still
+  // convert for Safari on macOS: a warning, not a failed check.
+  if (await devicectlAvailable()) {
+    ok("devicectl");
+    const found = await listDevices();
+    if ("error" in found) {
+      warn(`Could not list paired iPhones and iPads: ${found.error}`);
+    } else if (found.devices.length === 0) {
+      info("No iPhone or iPad is paired with this Mac (only --platforms ios --install needs one).");
+    } else {
+      info(`Paired iPhones and iPads (${found.devices.length}):`);
+      for (const d of found.devices) console.log(`  ${deviceSummary(d)}`);
+    }
+  } else {
+    warn("devicectl: needs Xcode 15 or later. Only installing on an iPhone or iPad uses it.");
   }
   return allOk ? 0 : 1;
 }
@@ -357,6 +387,9 @@ async function main(): Promise<void> {
         "no-build": { type: "boolean", default: false },
         "open-xcode": { type: "boolean", default: false },
         install: { type: "boolean", default: false },
+        device: { type: "string" },
+        ipa: { type: "string" },
+        unsigned: { type: "boolean", default: false },
         "install-dir": { type: "string" },
         "no-safari-restart": { type: "boolean", default: false },
         "background-launch": { type: "boolean", default: false },
@@ -408,7 +441,7 @@ async function main(): Promise<void> {
     console.log(HELP);
     process.exit(0);
   }
-  if (values.doctor) process.exit(doctor());
+  if (values.doctor) process.exit(await doctor());
   if (values.list) {
     const exts = listSafariExtensions();
     if (exts.length === 0) {
@@ -464,10 +497,62 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
-  if (values.install && platforms === "ios") {
-    fail("--install targets macOS Safari; use --platforms macos or all.");
+  // An iOS device build: --install puts it on an iPhone or iPad, --ipa writes it out.
+  // Only with --platforms ios; under "all" the build and --install stay macOS.
+  if ((values.ipa !== undefined || values.device !== undefined || values.unsigned) && platforms !== "ios") {
+    fail("--ipa, --device and --unsigned build the iOS app for a device; add --platforms ios.");
     process.exit(2);
   }
+
+  if (values.ipa !== undefined) {
+    if (!/\.ipa$/i.test(values.ipa.trim())) {
+      fail(`--ipa names the file to write and must end in .ipa (got "${values.ipa}").`);
+      process.exit(2);
+    }
+    if (values.install) {
+      fail("--ipa writes the app to a file instead of installing it; pass --ipa or --install, not both.");
+      process.exit(2);
+    }
+    if (values["no-build"] || values["temp-load"]) {
+      fail("--ipa requires a build; remove --no-build / --temp-load.");
+      process.exit(2);
+    }
+  }
+
+  if (values.device !== undefined) {
+    if (!values.device.trim()) {
+      fail('--device needs a device name or UDID (e.g. --device "My iPhone"; --doctor lists them).');
+      process.exit(2);
+    }
+    if (!values.install && values.ipa === undefined) {
+      fail("--device picks the device for --install or --ipa; add one of them.");
+      process.exit(2);
+    }
+  }
+
+  if (values.unsigned) {
+    if (values.ipa === undefined) {
+      fail("--unsigned only applies to --ipa: an iPhone or iPad won't install an unsigned app.");
+      process.exit(2);
+    }
+    if (values.device !== undefined) {
+      fail("--unsigned builds without a team, so there is no device to register; remove --device.");
+      process.exit(2);
+    }
+    if (values.team !== undefined) {
+      // A config's "team" is a default for signed builds, not a request for this one.
+      if (configApplied.has("team")) {
+        warn('Config "team" ignored: --unsigned builds without one.');
+        values.team = undefined;
+      } else {
+        fail("--unsigned builds without a team; remove --team.");
+        process.exit(2);
+      }
+    }
+  }
+
+  const iosDeviceBuild = !values.analyze && platforms === "ios" && (values.install || values.ipa !== undefined);
+  const iosSigned = iosDeviceBuild && !values.unsigned;
 
   if (values.verify && !values.install) {
     fail("--verify requires --install (it checks the installed extension).");
@@ -523,6 +608,10 @@ async function main(): Promise<void> {
       fail("--report names a single file; omit it for batch runs.");
       process.exit(2);
     }
+    if (values.ipa !== undefined) {
+      fail("--ipa names a single file; omit it for batch runs.");
+      process.exit(2);
+    }
     if (values.json) {
       // Each input prints a standalone JSON object, so a batch stream is multiple
       // top-level objects — unparseable by `jq`. Run inputs one at a time for JSON.
@@ -550,12 +639,25 @@ async function main(): Promise<void> {
   let team = values.team;
   let teamFallback = false;
   let teamAutoDetected = false;
-  if (!values.analyze && (team === "auto" || (team === undefined && values.install))) {
+  if (!values.analyze && (team === "auto" || (team === undefined && (values.install || iosSigned)))) {
     const detected = detectXcodeTeam();
     if (detected) {
       team = detected;
       teamAutoDetected = true;
-      info(`Auto-detected Apple Team ID ${detected} → team-signing (persists across Safari quits).`);
+      info(
+        iosSigned
+          ? `Auto-detected Apple Team ID ${detected} → signing the iOS app with it.`
+          : `Auto-detected Apple Team ID ${detected} → team-signing (persists across Safari quits).`,
+      );
+    } else if (iosSigned) {
+      // Unlike macOS there is nothing to fall back to: iOS won't install an ad-hoc app,
+      // so stop before minutes of building produce one.
+      fail(
+        "No Apple team on this Mac can sign the iOS app, and an iPhone or iPad won't install an unsigned one. " +
+          "Sign in to Xcode → Settings → Accounts with your Apple ID, then re-run (or pass --team <TEAMID>)." +
+          (values.ipa !== undefined ? " For an .ipa you will sign yourself, add --unsigned." : ""),
+      );
+      process.exit(1);
     } else {
       teamFallback = true;
       team = undefined;
@@ -569,6 +671,25 @@ async function main(): Promise<void> {
         );
       }
     }
+  }
+
+  // Find the device before converting anything: a run that can only fail at the
+  // install step should fail before the build, not after it.
+  let device: IosDevice | undefined;
+  if (iosDeviceBuild && (values.install || values.device !== undefined)) {
+    info("Looking for a paired iPhone or iPad …");
+    const found = await listDevices();
+    if ("error" in found) {
+      fail(`Could not list paired iPhones and iPads: ${found.error}`);
+      process.exit(1);
+    }
+    const choice = selectDevice(found.devices, values.device);
+    if ("error" in choice) {
+      fail(choice.error);
+      process.exit(1);
+    }
+    device = choice.device;
+    ok(`Device: ${describeDevice(device)}`);
   }
 
   // Process each input independently and remember whether it succeeded. One bad
@@ -658,6 +779,13 @@ async function main(): Promise<void> {
         debug: values.debug,
         panelQuery: values["panel-query"],
         pageScript: values["page-script"] ? resolve(values["page-script"]) : undefined,
+        ios: iosDeviceBuild
+          ? {
+              device: device && { name: device.name, udid: device.udid },
+              ipaPath: values.ipa !== undefined ? resolve(values.ipa.trim()) : undefined,
+              unsigned: values.unsigned,
+            }
+          : undefined,
       });
     } catch (e) {
       fail((e as Error).message);
@@ -669,7 +797,37 @@ async function main(): Promise<void> {
     console.log("");
     if (result.success) {
       ok(color("bold", `Done: ${result.extensionName}`));
-      if (result.installedAppPath) {
+      if (iosDeviceBuild) {
+        if (result.ipaPath) {
+          console.log(`  IPA:     ${result.ipaPath}`);
+          if (values.unsigned) {
+            console.log("  Unsigned: sign it with your own certificate first; no iPhone or iPad installs it as is.");
+          } else {
+            console.log("  Development-signed: installs on the devices in the team's provisioning profile");
+            console.log("  (Finder or Apple Configurator).");
+            console.log("  Free personal team: re-run this command to re-sign before the ~7-day profile expires.");
+          }
+        } else if (result.installedOnDevice && device) {
+          console.log(`  Installed on "${device.name}" (${device.udid})`);
+          // Confirm before telling the user to go looking for it on the device.
+          if (values.verify && result.resolvedBundleId && !(await verifyOnDevice(device, result.resolvedBundleId))) {
+            anyFailed = true;
+          }
+          console.log("  On the device: Settings → Apps → Safari → Extensions → enable the extension.");
+          if (result.needsWebsiteAccessGrant) {
+            console.log("  Then set its website access to Allow there. Safari defaults to Ask, and until you allow it,");
+            console.log("  content scripts and external API calls silently do nothing.");
+          }
+          console.log("  Free personal team: re-run this command to re-sign before the ~7-day profile expires.");
+        } else if (result.appPath) {
+          console.log(`  App:    ${result.appPath}`);
+          if (device) console.log(`  Retry:  xcrun devicectl device install app --device ${device.udid} "${result.appPath}"`);
+        }
+        if (values.verify && !result.installedOnDevice) {
+          fail("--verify could not run: the app was not installed on the device.");
+          anyFailed = true;
+        }
+      } else if (result.installedAppPath) {
         console.log(`  Installed: ${result.installedAppPath}`);
         console.log("  Safari → Settings → Extensions → enable the extension.");
         if (result.needsWebsiteAccessGrant) {
@@ -708,7 +866,7 @@ async function main(): Promise<void> {
       // back off the artifact — an ad-hoc install looks perfectly fine right up until
       // Safari next quits and drops the extension.
       const signedArtifact = result.installedAppPath ?? result.appPath;
-      if (teamRequested && signedArtifact) {
+      if (teamRequested && signedArtifact && !iosDeviceBuild) {
         if (
           !verifySigning(signedArtifact, {
             wantsTeam: team !== undefined && !result.signedAdHoc,
@@ -719,7 +877,7 @@ async function main(): Promise<void> {
           anyFailed = true;
       }
 
-      if (values.verify) {
+      if (values.verify && !iosDeviceBuild) {
         if (result.installedAppPath && result.resolvedBundleId) {
           const v = verifyInSafari(result.resolvedBundleId);
           // A registered-but-disabled extension won't run — fail the verify the user

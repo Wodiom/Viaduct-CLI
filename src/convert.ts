@@ -13,6 +13,7 @@ import { applyDnr } from "./manifest/dnr.js";
 import { synthesizePlaceholderIcons } from "./input/icons.js";
 import { writeTempLoadInstructions } from "./build/tempload.js";
 import { installToSafari } from "./build/installer.js";
+import { installOnDevice } from "./build/ios-device.js";
 import {
   runPackager,
   patchProjectBundleIds,
@@ -22,6 +23,8 @@ import {
   unsandboxAppTarget,
   grantDownloadsFolder,
   buildXcodeProject,
+  buildIosApp,
+  packageIpa,
   verifyBuiltBundleId,
   pluginkitStatus,
   unsignedExtensionsAllowed,
@@ -499,6 +502,70 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       return result;
     }
 
+    // The check v2 lacked: confirm the COMPILED bundle ids match intent (before it moves).
+    const bundleIdsMatch = (app: string): boolean => {
+      const v = verifyBuiltBundleId(app, bundleId);
+      if (!v.ok) {
+        fail("Bundle identifier mismatch in the built app: Safari would register the wrong extension.");
+        console.error(`    app  expected ${v.expectedAppId}  got ${v.appId ?? "(none)"}`);
+        console.error(`    appex expected ${v.expectedExtId} got ${v.extId ?? "(none)"}`);
+        console.error("    Aborting instead of shipping an app Safari would register wrongly.");
+        printIssues(issues);
+        return false;
+      }
+      ok(`Bundle ids verified: ${v.appId} / ${v.extId}`);
+      return true;
+    };
+
+    if (opts.ios) {
+      const { device, ipaPath, unsigned } = opts.ios;
+      info(unsigned ? "Building (iOS device, unsigned) …" : `Building (iOS device, signed: team ${opts.team}) …`);
+      const build = await buildIosApp(xcodeproj, appName, { team: opts.team, deviceUdid: device?.udid, unsigned });
+      if (!build) {
+        fail("Build failed. See output above.");
+        printIssues(issues);
+        return result;
+      }
+      derivedDir = build.derivedDir;
+      ok(`Built${unsigned ? " (unsigned)" : " & signed"} → ${build.builtApp}`);
+      if (!bundleIdsMatch(build.builtApp)) return result;
+      if (ipaPath) {
+        if (!packageIpa(build.builtApp, ipaPath)) {
+          fail(`Could not write ${ipaPath}.`);
+          printIssues(issues);
+          return result;
+        }
+        result.ipaPath = ipaPath;
+        ok(`IPA → ${ipaPath}`);
+      } else {
+        // Keep the app next to the project, so the device install below and any later
+        // reinstall read it from a path that outlives this run.
+        const stableApp = join(outputDir, basename(build.builtApp));
+        if (moveBundle(build.builtApp, stableApp)) {
+          result.appPath = stableApp;
+          ok(`Built app → ${stableApp}`);
+        } else {
+          derivedDir = undefined;
+          result.appPath = build.builtApp;
+          warn(`Could not relocate the built app; it remains at ${build.builtApp}.`);
+        }
+        if (opts.install && device) {
+          info(`Installing on "${device.name}" …`);
+          const inst = await installOnDevice(result.appPath, device.udid);
+          if (inst.ok) {
+            result.installedOnDevice = device;
+            ok(`Installed on "${device.name}" (${device.udid})`);
+          } else {
+            result.installFailed = true;
+            fail(`Could not install on "${device.name}": ${inst.error}`);
+          }
+        }
+      }
+      result.success = true;
+      printIssues(issues);
+      return result;
+    }
+
     info(opts.team ? `Building (signed: team ${opts.team}) …` : "Building (ad-hoc signed) …");
     const build = await buildXcodeProject(xcodeproj, appName, opts.platforms, opts.team, {
       teamAutoDetected: opts.teamAutoDetected,
@@ -517,17 +584,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const team = build.adHocFallback ? undefined : opts.team;
     if (build.adHocFallback) result.signedAdHoc = true;
 
-    // The check v2 lacked: confirm the COMPILED bundle ids match intent (before it moves).
-    const v = verifyBuiltBundleId(builtApp, bundleId);
-    if (!v.ok) {
-      fail("Bundle identifier mismatch in the built app: Safari would register the wrong extension.");
-      console.error(`    app  expected ${v.expectedAppId}  got ${v.appId ?? "(none)"}`);
-      console.error(`    appex expected ${v.expectedExtId} got ${v.extId ?? "(none)"}`);
-      console.error("    Aborting instead of shipping an app Safari would register wrongly.");
-      printIssues(issues);
-      return result;
-    }
-    ok(`Bundle ids verified: ${v.appId} / ${v.extId}`);
+    if (!bundleIdsMatch(builtApp)) return result;
 
     const pk = pluginkitStatus();
     if (pk) info(`pluginkit:\n${pk}`);

@@ -118,6 +118,17 @@ export interface ConvertOptions {
    *  naming it. A detected team that turns out to be unable to sign falls back to
    *  an ad-hoc build rather than failing the run. */
   teamAutoDetected?: boolean;
+  /** --platforms ios with --install or --ipa: build the iOS app for a physical device,
+   *  team-signed unless `unsigned`, and install it or write it to an .ipa. Without it
+   *  an iOS build stays the generic one. */
+  ios?: {
+    /** The device to install on (--install), or to register with the team (--ipa). */
+    device?: { name: string; udid: string };
+    /** Write the app to this .ipa instead of installing it. */
+    ipaPath?: string;
+    /** --ipa --unsigned: build with no code signing. */
+    unsigned?: boolean;
+  };
 }
 
 export interface ConvertResult {
@@ -147,4 +158,9 @@ export interface ConvertResult {
    *  rebuilt ad-hoc. The artifact carries no team signature, so the caller must not
    *  report it as team-signed and must mention Safari's unsigned toggle. */
   signedAdHoc?: boolean;
+  /** --ipa: where the .ipa was written. */
+  ipaPath?: string;
+  /** --platforms ios --install: the device the app went onto. Absent when the install
+   *  failed, which also sets installFailed. */
+  installedOnDevice?: { name: string; udid: string };
 }

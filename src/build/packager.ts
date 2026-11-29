@@ -1,4 +1,4 @@
-import { readdirSync, existsSync, readFileSync, writeFileSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { readdirSync, existsSync, readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir, homedir } from "node:os";
 import { join, basename, dirname } from "node:path";
@@ -1337,6 +1337,97 @@ export async function buildXcodeProject(
   const retry = await attempt(undefined);
   if (!("app" in retry)) return null;
   return { builtApp: retry.app, derivedDir: retry.derived, adHocFallback: true };
+}
+
+export interface IosBuildOptions {
+  /** Team for automatic signing; required unless `unsigned`. */
+  team?: string;
+  /** Build for this device and let Xcode register it with the team: a free team's
+   *  profile only covers devices registered to it. Omitted: any iOS device. */
+  deviceUdid?: string;
+  /** No code signing at all, for an .ipa the user signs themselves. */
+  unsigned?: boolean;
+}
+
+/**
+ * Build the iOS app for a physical device (iphoneos SDK, Release). Unlike the macOS
+ * build there is no ad-hoc fallback: an iPhone or iPad installs only an app signed by
+ * a team whose profile lists the device, so a team that cannot sign fails here with
+ * the fix. Returns the .app still in its throwaway DerivedData dir, as
+ * buildXcodeProject does.
+ */
+export async function buildIosApp(xcodeproj: string, appName: string, opts: IosBuildOptions): Promise<XcodeBuildResult | null> {
+  const scheme = pickScheme(xcodeproj, appName, "ios");
+  if (!scheme) {
+    warn("No Xcode scheme found; skipping build.");
+    return null;
+  }
+  // Outside the project tree for the same reason as the macOS build: a file-provider
+  // volume stamps the fresh bundle with xattrs codesign rejects.
+  const derived = mkdtempSync(join(tmpdir(), "c2s-dd-"));
+  const signing = opts.unsigned
+    ? ["CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "CODE_SIGN_IDENTITY="]
+    : ["-allowProvisioningUpdates", "CODE_SIGN_STYLE=Automatic", `DEVELOPMENT_TEAM=${opts.team}`, "CODE_SIGN_IDENTITY=Apple Development"];
+  const build = (destination: string, extra: string[] = []) => {
+    info(`xcodebuild -scheme "${scheme}" -destination ${destination} (${opts.unsigned ? "unsigned" : `team ${opts.team} signed`})`);
+    return runXcodebuild(
+      ["-project", xcodeproj, "-scheme", scheme, "-configuration", "Release", "-destination", destination, "-derivedDataPath", derived, ...signing, ...extra, "build"],
+      derived,
+    );
+  };
+  // Building for the device itself lets Xcode register it with the team, which a free
+  // team's profile needs before the device will take the app. But xcodebuild only lists
+  // a device it holds a connection to, and devicectl reaches a phone on Wi-Fi that
+  // xcodebuild does not list. Then build for any iOS device, and the team's profile has
+  // to cover the device already.
+  let res = opts.deviceUdid && !opts.unsigned
+    ? await build(`id=${opts.deviceUdid}`, ["-allowProvisioningDeviceRegistration"])
+    : await build("generic/platform=iOS");
+  if (res.code !== 0 && opts.deviceUdid && /Unable to find a destination matching/.test(`${res.stdout}\n${res.stderr}`)) {
+    info("xcodebuild can't see the device; building for any iOS device instead.");
+    res = await build("generic/platform=iOS");
+  }
+  if (res.code !== 0) {
+    warn(`build failed:\n${xcodebuildDiagnostics(res)}`);
+    rmSync(derived, { recursive: true, force: true });
+    if (!opts.unsigned && SIGNING_FAILURE.test(`${res.stdout}\n${res.stderr}`)) {
+      warn(
+        `Team ${opts.team} cannot sign the iOS app on this Mac (see the error above).\n` +
+          "  Sign in to Xcode → Settings → Accounts with that team's Apple ID, then re-run.\n" +
+          "  An iPhone or iPad installs only a team-signed app, so there is no ad-hoc fallback.",
+      );
+    }
+    return null;
+  }
+  // Release-iphoneos, never a simulator or Mac Catalyst sibling.
+  const built = findFiles(
+    join(derived, "Build", "Products"),
+    (n, full) => n === `${appName}.app` && basename(dirname(full)).endsWith("-iphoneos"),
+    4,
+  )[0];
+  if (!built) {
+    warn(`xcodebuild succeeded but left no ${appName}.app built for iphoneos.`);
+    rmSync(derived, { recursive: true, force: true });
+    return null;
+  }
+  return { builtApp: built, derivedDir: derived };
+}
+
+/**
+ * Wrap a built iOS app as an .ipa, a zip holding Payload/<App>.app. The app is moved
+ * into a Payload dir beside it (a rename inside DerivedData), not copied, so
+ * `builtApp` is gone afterwards. ditto keeps the bundle's permissions and symlinks;
+ * --norsrc/--noextattr/--noacl keep Finder info, quarantine and ACLs out of the
+ * archive, the detritus codesign verification rejects once the .ipa is unpacked.
+ */
+export function packageIpa(builtApp: string, ipaPath: string): boolean {
+  const payload = join(dirname(builtApp), "Payload");
+  mkdirSync(payload, { recursive: true });
+  if (!moveBundle(builtApp, join(payload, basename(builtApp)))) return false;
+  mkdirSync(dirname(ipaPath), { recursive: true });
+  rmSync(ipaPath, { force: true });
+  const z = run("ditto", ["-c", "-k", "--norsrc", "--noextattr", "--noacl", "--keepParent", payload, ipaPath]);
+  return z.code === 0 && existsSync(ipaPath);
 }
 
 export function plistValue(plistPath: string, key: string): string | null {

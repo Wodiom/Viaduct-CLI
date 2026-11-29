@@ -179,6 +179,9 @@ popup, options, side panel. It:
 - With `--install` the built host app is moved into `~/Applications`, with no
   copy left behind, and registered with Safari. When it is team-signed it
   survives Safari restarts.
+- With `--platforms ios --install` the iOS app is built for a real device,
+  signed with your Apple team, and installed on a paired iPhone or iPad over USB
+  or Wi-Fi. `--ipa` writes it to an `.ipa` file instead.
 
 ## Requirements
 
@@ -186,6 +189,8 @@ popup, options, side panel. It:
   packaging and build steps. Both `xcrun safari-web-extension-packager` and
   `xcodebuild` come with Xcode.
 - Node.js 18 or newer.
+- For installing on an iPhone or iPad: Xcode 15 or newer (for `devicectl`), an
+  Apple ID signed in to Xcode, and a paired device with Developer Mode on.
 - No runtime dependencies. TypeScript is the only dev dependency.
 
 You can check the toolchain at any time:
@@ -307,8 +312,17 @@ single-extension flags and are rejected here.
     --clean              Wipe the output directory before staging
     --no-build           Generate the Xcode project but do not run xcodebuild
     --open-xcode         Open the generated .xcodeproj in Xcode when done
-    --install            Install the built app to ~/Applications + register w/ Safari
+    --install            Install the built app to ~/Applications + register w/ Safari.
+                         With --platforms ios: build for a device, sign it with
+                         your team, and install it on a paired iPhone or iPad
     --verify             After --install, check Safari registered/enabled it
+                         (iOS: check the app is on the device)
+    --device <name|UDID> With --platforms ios: the iPhone or iPad to install on.
+                         Default: the one paired device that is connected and
+                         unlocked
+    --ipa <file.ipa>     With --platforms ios: write a signed .ipa instead of
+                         installing
+    --unsigned           With --ipa: skip signing, for an .ipa you sign yourself
     --install-dir <dir>  Install target directory (default: ~/Applications)
     --uninstall <name>   Remove the installed <name>.app + unregister it
     --no-safari-restart  With --install, don't quit/relaunch Safari or set the toggle
@@ -344,7 +358,8 @@ single-extension flags and are rejected here.
                          (.json if --json, else Markdown)
     --config <file>      Load defaults from <file> (default: ./viaduct.config.json
                          if present). JSON keyed by long-flag name; CLI flags win.
-    --doctor             Verify xcrun/packager/xcodebuild availability
+    --doctor             Verify xcrun/packager/xcodebuild availability; list paired
+                         iPhones and iPads
     --list               List Safari Web Extensions registered with pluginkit
     --logs <name>        Dump the persisted debug log of an installed --debug
                          build. <name> matches the app name or bundle id; reads
@@ -430,6 +445,50 @@ If you would rather install by hand, copy the app path the run prints:
 cp -R "<AppName>_Safari/<AppName>.app" ~/Applications/
 open "~/Applications/<AppName>.app"
 ```
+
+## Installing on an iPhone or iPad
+
+With `--platforms ios`, `--install` builds the iOS app for a real device, signs
+it with your Apple team, and installs it with `devicectl` on a paired iPhone or
+iPad, over USB or Wi-Fi:
+
+```
+aqueduct ./my-extension.zip --platforms ios --install
+aqueduct ./my-extension.zip --platforms ios --install --device "My iPhone"
+```
+
+Without `--device`, the run uses the one paired device that is connected and
+unlocked. When there is none, or more than one, it stops before building and
+lists the devices it found with what is wrong with each. `--device` takes the
+device's name or its UDID, and `aqueduct --doctor` lists both. The device has to
+be paired with this Mac (connect it by USB once and trust the Mac), have
+Developer Mode on (Settings, Privacy & Security), and be unlocked when the run
+starts.
+
+An iPhone only installs an app signed by a team whose provisioning profile lists
+it, so the iOS build never falls back to ad-hoc. The team comes from `--team`, or
+is detected the same way as for macOS. If no team on this Mac can sign, the run
+stops before building: sign in to Xcode under Settings, Accounts, and run it
+again. A free personal team works, but its profile expires after about 7 days and
+the app stops opening; re-run the command to re-sign it.
+
+Once it is installed, turn the extension on in Settings, Apps, Safari,
+Extensions on the device. `--verify` asks the device whether the app is really
+there before printing that step.
+
+`--platforms all --install` still builds and installs the macOS app. The device
+install needs `--platforms ios`.
+
+To get an `.ipa` file instead of installing:
+
+```
+aqueduct ./my-extension.zip --platforms ios --ipa ~/Desktop/MyExtension.ipa
+aqueduct ./my-extension.zip --platforms ios --ipa MyExtension.ipa --unsigned
+```
+
+The first is development-signed and installs on the devices in your team's
+profile, from Finder or Apple Configurator. `--unsigned` skips signing, for an
+`.ipa` you sign with your own tooling; no device installs it as it is.
 
 ## Tested extensions
 
