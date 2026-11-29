@@ -30,9 +30,9 @@ import {
 } from "./build/packager.js";
 import { xcodeMajorVersion, sourceIconFor, glyphStats, invertsInDark, writeAppearanceAwareIcon } from "./build/appicon.js";
 import { printIssues, countBlocking, writeReportFile } from "./analyze/report.js";
-import { info, ok, warn, fail, moveBundle, run } from "./util.js";
+import { info, ok, warn, fail, moveBundle, run, stopChildren } from "./util.js";
 
-export function convert(opts: ConvertOptions): ConvertResult {
+export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
   const result: ConvertResult = {
     success: false,
     extensionName: "Unknown",
@@ -47,9 +47,13 @@ export function convert(opts: ConvertOptions): ConvertResult {
     if (existsSync(scratch)) rmSync(scratch, { recursive: true, force: true });
     if (derivedDir && existsSync(derivedDir)) rmSync(derivedDir, { recursive: true, force: true });
   };
-  const onSignal = () => {
-    cleanup();
-    process.exit(130);
+  // Stop xcodebuild or devicectl before deleting DerivedData: a build still running
+  // writes into the tree after it is removed and leaves a stray directory behind.
+  const onSignal = (signal: NodeJS.Signals) => {
+    void stopChildren(signal).then(() => {
+      cleanup();
+      process.exit(130);
+    });
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
@@ -496,7 +500,7 @@ export function convert(opts: ConvertOptions): ConvertResult {
     }
 
     info(opts.team ? `Building (signed: team ${opts.team}) …` : "Building (ad-hoc signed) …");
-    const build = buildXcodeProject(xcodeproj, appName, opts.platforms, opts.team, {
+    const build = await buildXcodeProject(xcodeproj, appName, opts.platforms, opts.team, {
       teamAutoDetected: opts.teamAutoDetected,
     });
     if (!build) {

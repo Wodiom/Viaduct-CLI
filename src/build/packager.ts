@@ -2,7 +2,7 @@ import { readdirSync, existsSync, readFileSync, writeFileSync, mkdtempSync, rmSy
 import { createHash } from "node:crypto";
 import { tmpdir, homedir } from "node:os";
 import { join, basename, dirname } from "node:path";
-import { run, info, warn } from "../util.js";
+import { run, runKillable, removeOnExit, moveBundle, info, warn, type RunResult } from "../util.js";
 import { readProjectFile, writeProjectFile, editSettingsBlocks, getSetting, setSetting, isExtensionBlock } from "./xcproj.js";
 import type { Platforms } from "../types.js";
 
@@ -1204,6 +1204,17 @@ export interface XcodeBuildResult {
   adHocFallback?: boolean;
 }
 
+/** xcodebuild into `derived`. The dir goes with the process if a cancel exits mid-build,
+ *  since the caller only learns its path once the build returns. */
+async function runXcodebuild(args: string[], derived: string): Promise<RunResult> {
+  const keep = removeOnExit(derived);
+  try {
+    return await runKillable("xcodebuild", args);
+  } finally {
+    keep();
+  }
+}
+
 /**
  * Build the Xcode project. With `team` → automatic Apple-issued dev signing, which
  * Safari loads WITHOUT the session-scoped "Allow Unsigned Extensions" toggle, so the
@@ -1212,13 +1223,13 @@ export interface XcodeBuildResult {
  * the throwaway DerivedData dir, plus that dir — the caller MOVES the app to its final
  * home (no intermediate copy) and then deletes the dir.
  */
-export function buildXcodeProject(
+export async function buildXcodeProject(
   xcodeproj: string,
   appName: string,
   platforms: Platforms,
   team?: string,
   opts: { teamAutoDetected?: boolean } = {}
-): XcodeBuildResult | null {
+): Promise<XcodeBuildResult | null> {
   const scheme = pickScheme(xcodeproj, appName, platforms);
   if (!scheme) {
     warn("No Xcode scheme found; skipping build.");
@@ -1226,9 +1237,9 @@ export function buildXcodeProject(
   }
   // One xcodebuild run. Kept as a closure so a team-signed build that dies on
   // signing can be retried ad-hoc without redoing scheme lookup.
-  const attempt = (
+  const attempt = async (
     signWithTeam: string | undefined,
-  ): { app: string; derived: string } | { signingFailure: boolean } => {
+  ): Promise<{ app: string; derived: string } | { signingFailure: boolean }> => {
     // Build into a temp DerivedData OUTSIDE the project tree. When the project lives on
     // an iCloud-synced volume (e.g. ~/Desktop or ~/Documents), the file provider stamps
     // the freshly built .appex with `com.apple.fileprovider.fpfs#P` / `com.apple.FinderInfo`,
@@ -1273,7 +1284,7 @@ export function buildXcodeProject(
       "build",
     ];
     info(`xcodebuild -scheme "${scheme}" (${signWithTeam ? `team ${signWithTeam}` : "ad-hoc"} signed)`);
-    const res = run("xcodebuild", args);
+    const res = await runXcodebuild(args, derived);
     if (res.code !== 0) {
       warn(`build failed:\n${xcodebuildDiagnostics(res)}`);
       rmSync(derived, { recursive: true, force: true });
@@ -1299,7 +1310,7 @@ export function buildXcodeProject(
   // Hand the signed .app back where it sits (in DerivedData). The caller moves it to its
   // final home in one hop — no copy onto the iCloud-synced project tree — then deletes
   // derivedDir. A move preserves the signature/seal untouched (no re-stamp, no re-sign).
-  const first = attempt(team);
+  const first = await attempt(team);
   if ("app" in first) return { builtApp: first.app, derivedDir: first.derived };
 
   // An auto-detected team can turn out to be one this machine cannot sign for — an
@@ -1323,7 +1334,7 @@ export function buildXcodeProject(
       "  Ad-hoc extensions need Safari → Develop → \"Allow Unsigned Extensions\" re-ticked after every Safari restart.\n" +
       "  To get a team-signed build, sign in to Xcode → Settings → Accounts, then re-run.",
   );
-  const retry = attempt(undefined);
+  const retry = await attempt(undefined);
   if (!("app" in retry)) return null;
   return { builtApp: retry.app, derivedDir: retry.derived, adHocFallback: true };
 }

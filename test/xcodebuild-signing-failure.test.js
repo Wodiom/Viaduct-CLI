@@ -108,7 +108,7 @@ function build({ team, teamAutoDetected, errmsg }) {
         "--input-type=module",
         "-e",
         `import { buildXcodeProject } from ${JSON.stringify(packager)};
-         const r = buildXcodeProject("/tmp/p/App.xcodeproj", "App", "macos", ${JSON.stringify(team ?? null)} ?? undefined, ${JSON.stringify({ teamAutoDetected: Boolean(teamAutoDetected) })});
+         const r = await buildXcodeProject("/tmp/p/App.xcodeproj", "App", "macos", ${JSON.stringify(team ?? null)} ?? undefined, ${JSON.stringify({ teamAutoDetected: Boolean(teamAutoDetected) })});
          process.stdout.write(JSON.stringify(r));`,
       ],
       { encoding: "utf-8", env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, LOG: log, ERRMSG: errmsg ?? "" } },

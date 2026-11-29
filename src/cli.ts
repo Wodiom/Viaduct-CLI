@@ -9,7 +9,7 @@ import { extractExtension } from "./input/extract.js";
 import { loadManifest, analyzeManifest, resolveI18nString, transformManifest, DEFAULT_MIN_SAFARI_VERSION } from "./manifest/manifest.js";
 import { scanExtension } from "./analyze/analyze.js";
 import { printIssues, countBlocking, summarizeManifestChanges, buildReportMarkdown } from "./analyze/report.js";
-import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet } from "./util.js";
+import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, stopChildren } from "./util.js";
 import { LSREGISTER, uninstallFromSafari, listSafariExtensions } from "./build/installer.js";
 import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/packager.js";
 import { verifyInSafari, verifySigning } from "./build/verify.js";
@@ -584,10 +584,13 @@ async function main(): Promise<void> {
   // One dir failing to remove (EPERM/EBUSY) must not abort cleanup of the rest.
   process.on("exit", () => { for (const d of liveScratch) { try { rmSync(d, { recursive: true, force: true }); } catch {} } });
   // Signal death skips 'exit' handlers entirely (Ctrl-C mid-download leaked the
-  // scratch dir). Route signals through process.exit so the cleanup above runs;
-  // deferred one tick so convert()'s own SIGINT cleanup (registered later, exits
-  // itself) still runs first when a conversion is in flight.
-  const onSignal = () => { setImmediate(() => process.exit(130)); };
+  // scratch dir). Route signals through process.exit so the cleanup above runs: once
+  // any xcodebuild/devicectl has stopped, then deferred one tick so convert()'s own
+  // handler (registered later, waiting on the same children, exits itself after its
+  // cleanup) still runs first when a conversion is in flight.
+  const onSignal = (signal: NodeJS.Signals) => {
+    void stopChildren(signal).then(() => setImmediate(() => process.exit(130)));
+  };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
   for (const input of inputs) {
@@ -628,7 +631,7 @@ async function main(): Promise<void> {
 
     let result;
     try {
-      result = convert({
+      result = await convert({
         input: localInput,
         output: values.output,
         bundleId: values["bundle-id"],

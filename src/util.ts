@@ -1,4 +1,4 @@
-import { spawnSync, type SpawnSyncOptions } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess, type SpawnSyncOptions } from "node:child_process";
 import { existsSync, renameSync, rmSync } from "node:fs";
 
 const RESET = "\x1b[0m";
@@ -61,6 +61,121 @@ export function run(cmd: string, args: string[], opts: SpawnSyncOptions = {}): R
 
 export function commandExists(cmd: string): boolean {
   return run("/usr/bin/which", [cmd]).code === 0;
+}
+
+// Children started by runKillable that have not exited yet.
+const liveChildren = new Set<ChildProcess>();
+// Signals passed on to them. SIGINT and SIGTERM are what a cancel sends: Ctrl-C in a
+// terminal, Process.terminate() from the Viaduct app, viaduct forwarding either one.
+const FORWARDED_SIGNALS: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+let stopping: Promise<void> | null = null;
+
+function signalGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (child.pid === undefined) return;
+  // The child leads its own process group (detached), so a negative pid reaches
+  // everything it started as well: xcodebuild's compilers, devicectl's helpers.
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    try { child.kill(signal); } catch { /* already gone */ }
+  }
+}
+
+/**
+ * Pass `signal` on to every command runKillable started, and resolve once they have
+ * all exited (SIGKILL after 5 s for one that ignores it). Every caller during one
+ * cancel shares the same promise, so the handlers waiting on it run in the order
+ * they were registered.
+ */
+export function stopChildren(signal: NodeJS.Signals = "SIGTERM"): Promise<void> {
+  if (stopping) return stopping;
+  if (liveChildren.size === 0) return Promise.resolve();
+  const children = [...liveChildren];
+  // Executor form: Promise.withResolvers is ES2024 and this package still runs on Node 18.
+  stopping = new Promise<void>((resolve) => {
+    let left = children.length;
+    const killTimer = setTimeout(() => { for (const c of children) signalGroup(c, "SIGKILL"); }, 5000);
+    const done = () => {
+      if (--left > 0) return;
+      clearTimeout(killTimer);
+      stopping = null;
+      resolve();
+    };
+    for (const c of children) {
+      if (c.exitCode !== null || c.signalCode !== null) done();
+      else c.once("exit", done);
+    }
+    for (const c of children) signalGroup(c, signal);
+  });
+  return stopping;
+}
+
+// While a child runs, a cancel has to reach it. With nobody else handling the signal
+// (--doctor, the device lookup before a conversion starts), also do what the default
+// action would have done and exit; the conversion's own handlers exit by themselves.
+function forwardSignal(signal: NodeJS.Signals): void {
+  const alone = process.listenerCount(signal) === 1;
+  void stopChildren(signal).then(() => { if (alone) process.exit(130); });
+}
+
+// Any other way out (a process.exit on an error path) must not strand a build.
+process.on("exit", () => { for (const c of liveChildren) signalGroup(c, "SIGTERM"); });
+
+/**
+ * Delete `dir` if the process exits before the returned function is called. For the
+ * scratch dirs a killable command writes into (DerivedData, devicectl's JSON): a
+ * cancel exits while the command's caller is still awaiting it, so the caller's own
+ * cleanup never runs. The exit comes after stopChildren, so nothing writes to it then.
+ */
+export function removeOnExit(dir: string): () => void {
+  const drop = () => rmSync(dir, { recursive: true, force: true });
+  process.on("exit", drop);
+  return () => process.off("exit", drop);
+}
+
+/**
+ * Run a long command without blocking the event loop, so a cancel can reach it.
+ * spawnSync holds a SIGTERM until its child finishes on its own, which for
+ * xcodebuild or devicectl means minutes of building or installing after the user
+ * cancelled. Same result shape as run(); never rejects.
+ */
+export function runKillable(cmd: string, args: string[]): Promise<RunResult> {
+  if (verbose) console.error(color("dim", `$ ${cmd} ${args.join(" ")}`));
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout?.on("data", (d: Buffer) => out.push(d));
+    child.stderr?.on("data", (d: Buffer) => err.push(d));
+    if (liveChildren.size === 0) for (const s of FORWARDED_SIGNALS) process.on(s, forwardSignal);
+    liveChildren.add(child);
+    let settled = false;
+    const forget = () => {
+      if (!liveChildren.delete(child)) return;
+      if (liveChildren.size === 0) for (const s of FORWARDED_SIGNALS) process.off(s, forwardSignal);
+    };
+    child.once("exit", forget);
+    child.once("error", (e: NodeJS.ErrnoException) => {
+      forget();
+      if (settled) return;
+      settled = true;
+      resolve(e.code === "ENOENT"
+        ? { code: 127, stdout: "", stderr: `command not found: ${cmd}` }
+        : { code: 1, stdout: "", stderr: e.message });
+    });
+    child.once("close", (code) => {
+      forget();
+      if (settled) return;
+      settled = true;
+      const stdout = Buffer.concat(out).toString("utf-8");
+      const stderr = Buffer.concat(err).toString("utf-8");
+      if (verbose) {
+        if (stdout.trim()) process.stdout.write(stdout);
+        if (stderr.trim()) process.stderr.write(stderr);
+      }
+      resolve({ code: code ?? 1, stdout, stderr });
+    });
+  });
 }
 
 // Diagnostics go to stderr so stdout carries only real output (e.g. the
