@@ -56,3 +56,11 @@ test("--platforms ios --install is no longer refused as a macOS-only flag", () =
   assert.match(stderr, /✗ Input not found: x\.zip/);
   assert.equal(status, 1);
 });
+
+test("--devices with an input or another option is a usage error", () => {
+  for (const args of [["--devices", "--json", "--analyze"], ["x.zip", "--devices"]]) {
+    const r = run(args);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /--devices lists devices; it takes no input and no other options\./);
+  }
+});

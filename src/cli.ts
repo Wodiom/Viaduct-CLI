@@ -13,7 +13,7 @@ import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, 
 import { LSREGISTER, uninstallFromSafari, listSafariExtensions } from "./build/installer.js";
 import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/packager.js";
 import { verifyInSafari, verifySigning } from "./build/verify.js";
-import { devicectlAvailable, listDevices, selectDevice, describeDevice, deviceSummary, verifyOnDevice, type IosDevice } from "./build/ios-device.js";
+import { devicectlAvailable, listDevices, selectDevice, describeDevice, deviceSummary, devicesJson, verifyOnDevice, type IosDevice } from "./build/ios-device.js";
 import { isUrl, downloadExtension } from "./input/download.js";
 import { readDebugLog, formatDebugLog } from "./runtime/debug-logs.js";
 import type { Platforms } from "./types.js";
@@ -207,12 +207,15 @@ OPTIONS
       --strict              Treat warnings as blocking too (CI gate). With --analyze,
                             exit 1 if any warning/error is present.
       --analyze             Analyze and report only (also previews the manifest rewrites)
-      --json                With --analyze, print a machine-readable JSON report
+      --json                With --analyze, print a machine-readable JSON report.
+                            With --devices, print the device list as JSON
       --report <file>       With --analyze, also write the report to <file> (.json if --json, else Markdown)
       --config <file>       Load defaults from <file> (default: ./viaduct.config.json if present).
                             JSON keyed by long-flag name; CLI flags override it.
       --doctor              Verify xcrun/packager/xcodebuild availability; list paired
                             iPhones and iPads for --platforms ios --install
+      --devices             List paired iPhones and iPads: connection, lock state and
+                            Developer Mode. Add --json for a machine-readable list
       --list                List Safari Web Extensions registered with pluginkit
       --uninstall <name>    Remove the installed <name>.app + unregister it (use with --install-dir)
       --logs <name>         Dump the persisted debug log of an installed --debug build.
@@ -264,6 +267,38 @@ async function doctor(): Promise<number> {
     warn("devicectl: needs Xcode 15 or later. Only installing on an iPhone or iPad uses it.");
   }
   return allOk ? 0 : 1;
+}
+
+/** Flags `--devices` accepts alongside itself. */
+const DEVICES_FLAGS = new Set(["--devices", "--json", "-q", "--quiet", "-v", "--verbose"]);
+
+/**
+ * `--devices [--json]`: the paired iPhones and iPads, with lock state for the
+ * reachable ones. The JSON form is what Viaduct for macOS reads before it installs
+ * or re-signs on a device, so it always prints parseable output, even on failure.
+ */
+async function devices(json: boolean): Promise<number> {
+  if (process.argv.slice(2).some((a) => !DEVICES_FLAGS.has(a))) {
+    fail("--devices lists devices; it takes no input and no other options.");
+    return 2;
+  }
+  const found = await listDevices();
+  if ("error" in found) {
+    if (json) console.log(JSON.stringify({ error: found.error }, null, 2));
+    else fail(found.error);
+    return 1;
+  }
+  if (json) {
+    console.log(JSON.stringify(devicesJson(found.devices), null, 2));
+  } else if (found.devices.length === 0) {
+    info("No iPhone or iPad is paired with this Mac.");
+  } else {
+    for (const d of found.devices) {
+      const devMode = d.developerMode === false ? ", Developer Mode off" : "";
+      console.log(`${deviceSummary(d)}${devMode}`);
+    }
+  }
+  return 0;
 }
 
 function analyzeOnly(
@@ -412,6 +447,7 @@ async function main(): Promise<void> {
         json: { type: "boolean", default: false },
         report: { type: "string" },
         doctor: { type: "boolean", default: false },
+        devices: { type: "boolean", default: false },
         list: { type: "boolean", default: false },
         uninstall: { type: "string" },
         quiet: { type: "boolean", short: "q", default: false },
@@ -453,6 +489,7 @@ async function main(): Promise<void> {
     process.exit(0);
   }
   if (values.doctor) process.exit(await doctor());
+  if (values.devices) process.exit(await devices(values.json));
   if (values.list) {
     const exts = listSafariExtensions();
     if (exts.length === 0) {
@@ -591,7 +628,7 @@ async function main(): Promise<void> {
   }
 
   if (values.json && !values.analyze) {
-    fail("--json is only valid with --analyze.");
+    fail("--json is only valid with --analyze or --devices.");
     process.exit(2);
   }
 

@@ -109,3 +109,23 @@ test("--verify finds the app by its bundle id in `device info apps`", () => {
   assert.equal(parseInstalledApp(json, "com.viaduct.Missing"), null);
   assert.equal(parseInstalledApp({ result: { apps: [] } }, "com.viaduct.Lighthouse"), null);
 });
+
+test("Developer Mode is read from the state dictionary, then the deprecated field", () => {
+  const json = fixture("list-devices.json");
+  assert.deepEqual(parseDeviceList(json).map((d) => d.developerMode), [true, true]);
+
+  const off = fixture("list-devices.json");
+  off.result.devices[1].properties.state.developerModeStatus = { disabled: {} };
+  off.result.devices[1].deviceProperties.developerModeStatus = "disabled";
+  assert.equal(parseDeviceList(off)[1].developerMode, false);
+
+  const legacy = fixture("list-devices.json");
+  for (const d of legacy.result.devices) delete d.properties;
+  legacy.result.devices[1].deviceProperties.developerModeStatus = "disabled";
+  assert.deepEqual(parseDeviceList(legacy).map((d) => d.developerMode), [true, false]);
+
+  const unknown = fixture("list-devices.json");
+  delete unknown.result.devices[1].properties.state.developerModeStatus;
+  delete unknown.result.devices[1].deviceProperties.developerModeStatus;
+  assert.equal(parseDeviceList(unknown)[1].developerMode, null);
+});

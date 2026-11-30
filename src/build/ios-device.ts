@@ -21,6 +21,8 @@ export interface IosDevice {
   available: boolean;
   /** Passcode-locked right now. null when unknown (not reachable, or the query failed). */
   locked: boolean | null;
+  /** Developer Mode, which a team-signed app needs to launch. null when devicectl doesn't say. */
+  developerMode: boolean | null;
 }
 
 type Json = Record<string, unknown>;
@@ -66,9 +68,19 @@ export function parseDeviceList(json: unknown): IosDevice[] {
       paired,
       available: paired && connection !== undefined && connection !== "unavailable",
       locked: null,
+      developerMode: developerModeOf(state.developerModeStatus) ?? developerModeOf(legacy.developerModeStatus),
     });
   }
   return devices;
+}
+
+/**
+ * devicectl writes Developer Mode as a one-key dictionary (`{ "enabled": {…} }`) in
+ * the state dictionary and as a plain string in the deprecated deviceProperties.
+ */
+function developerModeOf(v: unknown): boolean | null {
+  const key = str(v) ?? Object.keys(obj(v))[0];
+  return key === "enabled" ? true : key === "disabled" ? false : null;
 }
 
 /** `devicectl device info lockState`: true while the device needs its passcode. */
@@ -119,6 +131,27 @@ export function deviceSummary(d: IosDevice): string {
   const osName = d.deviceType === "iPad" ? "iPadOS" : "iOS";
   const os = d.osVersion ? `${osName} ${d.osVersion}` : osName;
   return `${d.name}  ${[d.model, os].filter(Boolean).join(", ")}  ${d.udid}  ${deviceState(d)}`;
+}
+
+/** One entry of `--devices --json`, the shape Viaduct for macOS reads. */
+export interface DeviceJson {
+  udid: string;
+  name: string;
+  model: string;
+  connection: "usb" | "wifi" | "unavailable";
+  locked: boolean | null;
+  developerMode: boolean | null;
+}
+
+export function devicesJson(devices: IosDevice[]): DeviceJson[] {
+  return devices.map((d) => ({
+    udid: d.udid,
+    name: d.name,
+    model: d.model,
+    connection: !d.available ? "unavailable" : d.transport === "localNetwork" ? "wifi" : "usb",
+    locked: d.locked,
+    developerMode: d.developerMode,
+  }));
 }
 
 export type DeviceChoice = { device: IosDevice } | { error: string };
