@@ -336,6 +336,8 @@ single-extension flags and are rejected here.
     --ipa <file.ipa>     With --platforms ios: write a signed .ipa instead of
                          installing
     --unsigned           With --ipa: skip signing, for an .ipa you sign yourself
+    --result <file>      With --platforms ios --install: write how the install
+                         went to <file> as JSON
     --install-dir <dir>  Install target directory (default: ~/Applications)
     --uninstall <name>   Remove the installed <name>.app + unregister it
     --no-safari-restart  With --install, don't quit/relaunch Safari or set the toggle
@@ -373,6 +375,8 @@ single-extension flags and are rejected here.
                          if present). JSON keyed by long-flag name; CLI flags win.
     --doctor             Verify xcrun/packager/xcodebuild availability; list paired
                          iPhones and iPads
+    --devices            List paired iPhones and iPads with their connection, lock
+                         state and Developer Mode (--json for machine-readable)
     --list               List Safari Web Extensions registered with pluginkit
     --logs <name>        Dump the persisted debug log of an installed --debug
                          build. <name> matches the app name or bundle id; reads
@@ -491,6 +495,20 @@ there before printing that step.
 
 `--platforms all --install` still builds and installs the macOS app. The device
 install needs `--platforms ios`.
+
+`viaduct --devices` lists the paired devices and whether each is connected, locked
+and has Developer Mode on. With `--json` it prints them as JSON, for scripts:
+
+```
+viaduct --devices --json
+```
+
+For a script that installs and then needs to know how it went, `--result
+<file>` writes one JSON object when the run ends. On success it holds the
+extension version, the team, whether the team is free or paid, and when the
+profile expires (`profileExpires`), so the script knows when to re-sign. On
+failure it holds an `errorKind` (`locked`, `unreachable`, `developerModeOff`,
+`appLimit`, `signing`, `build` or `other`) and a one-line `error`.
 
 To get an `.ipa` file instead of installing:
 
