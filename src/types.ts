@@ -134,6 +134,8 @@ export interface ConvertOptions {
 export interface ConvertResult {
   success: boolean;
   extensionName: string;
+  /** The extension's own manifest "version". */
+  extensionVersion?: string;
   manifestVersion: number;
   issues: Issue[];
   stagedPath?: string;
@@ -163,4 +165,7 @@ export interface ConvertResult {
   /** --platforms ios --install: the device the app went onto. Absent when the install
    *  failed, which also sets installFailed. */
   installedOnDevice?: { name: string; udid: string };
+  /** An iOS device build or install that failed: where it stopped and what xcodebuild
+   *  or devicectl said, so --result can classify it. */
+  iosFailure?: { stage: "build" | "install"; text: string };
 }

@@ -64,3 +64,15 @@ test("--devices with an input or another option is a usage error", () => {
     assert.match(r.stderr, /--devices lists devices; it takes no input and no other options\./);
   }
 });
+
+test("--result only applies to an iOS install of one extension", () => {
+  for (const [args, re] of [
+    [["x.zip", "--result", "r.json"], /--result applies to --platforms ios --install; add both\./],
+    [["x.zip", "--platforms", "ios", "--ipa", "a.ipa", "--result", "r.json"], /--result applies to --platforms ios --install; add both\./],
+    [["x.zip", "y.zip", "--platforms", "ios", "--install", "--result", "r.json"], /--result describes one install; omit it for batch runs\./],
+  ]) {
+    const r = run(args);
+    assert.equal(r.status, 2, args.join(" "));
+    assert.match(r.stderr, re);
+  }
+});

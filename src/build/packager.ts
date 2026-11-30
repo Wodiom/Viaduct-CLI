@@ -1192,7 +1192,7 @@ export function xcodebuildDiagnostics(res: { stdout: string; stderr: string }): 
 /** Signing failures xcodebuild reports when the team it was handed is not one this
  *  machine can sign for: no Apple account, no certificate, no profile. These are
  *  recoverable by dropping to ad-hoc; a compile error is not. */
-const SIGNING_FAILURE =
+export const SIGNING_FAILURE =
   /error:.*(No Accounts?(?: for Team)?:?|No signing certificate|Signing certificate is invalid|requires a development team|No profiles for|Failed to (?:register bundle identifier|create provisioning profile)|Provisioning profile .* (?:doesn't|does not) )/;
 
 export interface XcodeBuildResult {
@@ -1356,7 +1356,7 @@ export interface IosBuildOptions {
  * the fix. Returns the .app still in its throwaway DerivedData dir, as
  * buildXcodeProject does.
  */
-export async function buildIosApp(xcodeproj: string, appName: string, opts: IosBuildOptions): Promise<XcodeBuildResult | null> {
+export async function buildIosApp(xcodeproj: string, appName: string, opts: IosBuildOptions): Promise<XcodeBuildResult | { failure: string } | null> {
   const scheme = pickScheme(xcodeproj, appName, "ios");
   if (!scheme) {
     warn("No Xcode scheme found; skipping build.");
@@ -1397,7 +1397,7 @@ export async function buildIosApp(xcodeproj: string, appName: string, opts: IosB
           "  An iPhone or iPad installs only a team-signed app, so there is no ad-hoc fallback.",
       );
     }
-    return null;
+    return { failure: xcodebuildDiagnostics(res) };
   }
   // Release-iphoneos, never a simulator or Mac Catalyst sibling.
   const built = findFiles(

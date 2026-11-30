@@ -14,6 +14,8 @@ import { LSREGISTER, uninstallFromSafari, listSafariExtensions } from "./build/i
 import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/packager.js";
 import { verifyInSafari, verifySigning } from "./build/verify.js";
 import { devicectlAvailable, listDevices, selectDevice, describeDevice, deviceSummary, devicesJson, verifyOnDevice, type IosDevice } from "./build/ios-device.js";
+import { classifyIosError, buildResult, writeResult, type ResultInput } from "./build/ios-result.js";
+import { readProvision } from "./build/provision.js";
 import { isUrl, downloadExtension } from "./input/download.js";
 import { readDebugLog, formatDebugLog } from "./runtime/debug-logs.js";
 import type { Platforms } from "./types.js";
@@ -216,6 +218,9 @@ OPTIONS
                             iPhones and iPads for --platforms ios --install
       --devices             List paired iPhones and iPads: connection, lock state and
                             Developer Mode. Add --json for a machine-readable list
+      --result <file>       With --platforms ios --install, write how the install went
+                            to <file> as JSON: version, team, profile expiry, or the
+                            kind of failure
       --list                List Safari Web Extensions registered with pluginkit
       --uninstall <name>    Remove the installed <name>.app + unregister it (use with --install-dir)
       --logs <name>         Dump the persisted debug log of an installed --debug build.
@@ -416,6 +421,7 @@ async function main(): Promise<void> {
         "bundle-id": { type: "string" },
         "app-name": { type: "string" },
         "min-safari": { type: "string" },
+        result: { type: "string" },
         browser: { type: "string" },
         platforms: { type: "string", default: "macos" },
         ci: { type: "boolean", default: false },
@@ -552,6 +558,11 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
+  if (values.result !== undefined && !(platforms === "ios" && values.install)) {
+    fail("--result applies to --platforms ios --install; add both.");
+    process.exit(2);
+  }
+
   if (values.ipa !== undefined) {
     if (!/\.ipa$/i.test(values.ipa.trim())) {
       fail(`--ipa names the file to write and must end in .ipa (got "${values.ipa}").`);
@@ -660,6 +671,10 @@ async function main(): Promise<void> {
       fail("--ipa names a single file; omit it for batch runs.");
       process.exit(2);
     }
+    if (values.result !== undefined) {
+      fail("--result describes one install; omit it for batch runs.");
+      process.exit(2);
+    }
     if (values.json) {
       // Each input prints a standalone JSON object, so a batch stream is multiple
       // top-level objects — unparseable by `jq`. Run inputs one at a time for JSON.
@@ -721,6 +736,17 @@ async function main(): Promise<void> {
     }
   }
 
+  // --result: one JSON object describing how the iOS install went, written exactly
+  // once whichever way the run ends. Viaduct for macOS reads it instead of the log.
+  const resultPath = values.result !== undefined ? resolve(values.result.trim()) : undefined;
+  let resultWritten = false;
+  const report = (r: ResultInput) => {
+    if (!resultPath || resultWritten) return;
+    resultWritten = true;
+    const err = writeResult(resultPath, buildResult(r));
+    if (err) warn(`Could not write --result ${resultPath}: ${err}`);
+  };
+
   // Find the device before converting anything: a run that can only fail at the
   // install step should fail before the build, not after it.
   let device: IosDevice | undefined;
@@ -729,15 +755,27 @@ async function main(): Promise<void> {
     const found = await listDevices();
     if ("error" in found) {
       fail(`Could not list paired iPhones and iPads: ${found.error}`);
+      report({ failure: { kind: "other", error: found.error } });
       process.exit(1);
     }
     const choice = selectDevice(found.devices, values.device);
     if ("error" in choice) {
       fail(choice.error);
+      const q = values.device?.trim().toLowerCase();
+      const named = q ? found.devices.find((d) => d.udid.toLowerCase() === q || d.name.toLowerCase() === q) : undefined;
+      report({ device: named, failure: { kind: classifyIosError("device", "", named), error: choice.error } });
       process.exit(1);
     }
     device = choice.device;
     ok(`Device: ${describeDevice(device)}`);
+    // A team-signed app installs with Developer Mode off but never opens, so stop
+    // before a build that can't be used.
+    if (values.install && device.developerMode === false) {
+      const error = `Developer Mode is off on "${device.name}". Turn it on in Settings → Privacy & Security → Developer Mode, restart the device, and re-run.`;
+      fail(error);
+      report({ device, failure: { kind: "developerModeOff", error } });
+      process.exit(1);
+    }
   }
 
   // Process each input independently and remember whether it succeeded. One bad
@@ -759,6 +797,7 @@ async function main(): Promise<void> {
   // cleanup) still runs first when a conversion is in flight.
   const onSignal = (signal: NodeJS.Signals) => {
     void stopChildren(signal).then(() => setImmediate(() => process.exit(130)));
+    if (resultPath) report({ device, failure: { kind: "other", error: `Stopped by ${signal}.` } });
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
@@ -837,11 +876,13 @@ async function main(): Promise<void> {
       });
     } catch (e) {
       fail((e as Error).message);
+      report({ device, failure: { kind: "other", error: (e as Error).message } });
       if (!batch) process.exit(1);
       anyFailed = true;
       continue;
     }
 
+    let verifyFailed = false;
     console.log("");
     if (result.success) {
       ok(color("bold", `Done: ${result.extensionName}`));
@@ -860,6 +901,7 @@ async function main(): Promise<void> {
           // Confirm before telling the user to go looking for it on the device.
           if (values.verify && result.resolvedBundleId && !(await verifyOnDevice(device, result.resolvedBundleId))) {
             anyFailed = true;
+            verifyFailed = true;
           }
           console.log("  On the device: Settings → Apps → Safari → Extensions → enable the extension.");
           if (result.needsWebsiteAccessGrant) {
@@ -942,6 +984,24 @@ async function main(): Promise<void> {
     } else {
       fail("Conversion did not complete. See messages above.");
       anyFailed = true;
+    }
+    if (resultPath) {
+      const f = result.iosFailure;
+      if (result.success && result.installedOnDevice && device && !verifyFailed) {
+        report({
+          device,
+          bundleId: result.resolvedBundleId ?? "",
+          version: result.extensionVersion ?? "",
+          provision: result.appPath ? readProvision(result.appPath) : null,
+        });
+      } else if (f) {
+        const error = f.text.split("\n").find((l) => l.trim())?.trim() ?? "The install failed.";
+        report({ device, failure: { kind: classifyIosError(f.stage, f.text, device), error } });
+      } else if (verifyFailed) {
+        report({ device, failure: { kind: "other", error: "The app was not on the device after the install." } });
+      } else {
+        report({ device, failure: { kind: "other", error: "The conversion did not complete." } });
+      }
     }
     } finally {
       // Free this input's downloaded archive now (not deferred to process exit), so a

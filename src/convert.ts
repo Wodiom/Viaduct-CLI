@@ -68,6 +68,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const manifest = loadManifest(extPath);
     result.extensionName = resolveI18nString(manifest.name, extPath, manifest.default_locale) ?? manifest.name ?? "Unknown";
     result.manifestVersion = manifest.manifest_version ?? 3;
+    if (typeof manifest.version === "string") result.extensionVersion = manifest.version;
     ok(`Loaded "${result.extensionName}" (MV${result.manifestVersion})`);
 
     // Compute the real Chrome id NOW, before transformManifest strips the `key`.
@@ -521,7 +522,8 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       const { device, ipaPath, unsigned } = opts.ios;
       info(unsigned ? "Building (iOS device, unsigned) …" : `Building (iOS device, signed: team ${opts.team}) …`);
       const build = await buildIosApp(xcodeproj, appName, { team: opts.team, deviceUdid: device?.udid, unsigned });
-      if (!build) {
+      if (!build || "failure" in build) {
+        if (build) result.iosFailure = { stage: "build", text: build.failure };
         fail("Build failed. See output above.");
         printIssues(issues);
         return result;
@@ -557,6 +559,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
             ok(`Installed on "${device.name}" (${device.udid})`);
           } else {
             result.installFailed = true;
+            result.iosFailure = { stage: "install", text: inst.error };
             fail(`Could not install on "${device.name}": ${inst.error}`);
           }
         }
