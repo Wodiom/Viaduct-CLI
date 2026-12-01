@@ -15,7 +15,7 @@ import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/package
 import { verifyInSafari, verifySigning } from "./build/verify.js";
 import { devicectlAvailable, listDevices, selectDevice, describeDevice, deviceSummary, devicesJson, verifyOnDevice, type IosDevice } from "./build/ios-device.js";
 import { classifyIosError, buildResult, writeResult, type ResultInput } from "./build/ios-result.js";
-import { readProvision } from "./build/provision.js";
+import { readProvision, type Provision } from "./build/provision.js";
 import { isUrl, downloadExtension } from "./input/download.js";
 import { readDebugLog, formatDebugLog } from "./runtime/debug-logs.js";
 import type { Platforms } from "./types.js";
@@ -883,6 +883,7 @@ async function main(): Promise<void> {
     }
 
     let verifyFailed = false;
+    let deviceProvision: Provision | null = null;
     console.log("");
     if (result.success) {
       ok(color("bold", `Done: ${result.extensionName}`));
@@ -908,7 +909,11 @@ async function main(): Promise<void> {
             console.log("  Then set its website access to Allow there. Safari defaults to Ask, and until you allow it,");
             console.log("  content scripts and external API calls silently do nothing.");
           }
-          console.log("  Free personal team: re-run this command to re-sign before the ~7-day profile expires.");
+          // The profile says which kind of team signed it; only a free one runs out in a week.
+          deviceProvision = result.appPath ? readProvision(result.appPath) : null;
+          if (deviceProvision?.account !== "paid") {
+            console.log("  Free personal team: re-run this command to re-sign before the ~7-day profile expires.");
+          }
         } else if (result.appPath) {
           console.log(`  App:    ${result.appPath}`);
           if (device) console.log(`  Retry:  xcrun devicectl device install app --device ${device.udid} "${result.appPath}"`);
@@ -992,7 +997,7 @@ async function main(): Promise<void> {
           device,
           bundleId: result.resolvedBundleId ?? "",
           version: result.extensionVersion ?? "",
-          provision: result.appPath ? readProvision(result.appPath) : null,
+          provision: deviceProvision ?? null,
         });
       } else if (f) {
         const error = f.text.split("\n").find((l) => l.trim())?.trim() ?? "The install failed.";
