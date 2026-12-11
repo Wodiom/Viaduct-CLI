@@ -36,12 +36,12 @@
   "author": "magicelk235",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/magicelk235/Viaduct-CLI.git"
+    "url": "git+https://github.com/Wodiom/Viaduct-CLI.git"
   },
   "bugs": {
-    "url": "https://github.com/magicelk235/Viaduct-CLI/issues"
+    "url": "https://github.com/Wodiom/Viaduct-CLI/issues"
   },
-  "homepage": "https://github.com/magicelk235/Viaduct-CLI#readme",
+  "homepage": "https://wodiom.com/viaduct-cli/",
   "os": [
     "darwin"
   ],
