@@ -40,6 +40,8 @@ brew install --cask magicelk235/magicelklabs/viaduct
 - For installing on an iPhone or iPad: Xcode 15 or newer (for `devicectl`), an
   Apple ID signed in to Xcode, and a paired device with Developer Mode on.
 
+<p align="center"><img src="https://github.com/user-attachments/assets/6605a42a-f1a5-4c2c-8877-c1836e1c9488" alt="Dark Reader, converted by Viaduct, running in Safari" width="760"></p>
+
 ## Quick start
 
 Convert straight from a Chrome Web Store link, build it and install it into
