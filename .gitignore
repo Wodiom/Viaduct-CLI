@@ -55,7 +55,9 @@ test extensions/
 # being local the moment CI started gating publishes on `npm test`: an ignored suite means
 # the gate runs whatever happens to be committed, which was 19 of 51 files.
 reports/
-docs/
+docs/*
+# ...except the public guide the README links to.
+!docs/guide.md
 CLAUDE.md
 AGENTS.md
 .omp/

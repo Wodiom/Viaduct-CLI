@@ -1,0 +1,45 @@
+name: Other bug
+description: Something in the viaduct command itself is broken (install, --doctor, signing, a flag)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If an extension failed to convert, or converted but misbehaves in Safari, use one of the conversion forms instead.
+
+  - type: input
+    id: version
+    attributes:
+      label: viaduct version
+      description: Output of `viaduct --version`
+      placeholder: "e.g. 3.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: macos
+    attributes:
+      label: macOS and Xcode version
+      placeholder: "e.g. macOS 15.2, Xcode 16.2"
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you expected, what you got, and any error output
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact command you ran and anything you did before it
+      placeholder: |
+        1. viaduct ./my-extension.zip --install
+        2. ...
+    validations:
+      required: true

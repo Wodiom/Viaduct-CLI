@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Viaduct CLI website
+    url: https://wodiom.com/viaduct-cli/
+    about: Install instructions and an overview of what the converter does.
+  - name: Documentation
+    url: https://wodiom.com/viaduct-cli/docs/
+    about: Every flag, every Safari workaround, and the known limitations.
+  - name: Viaduct for Mac
+    url: https://wodiom.com/viaduct/
+    about: Problems with the Mac app go to the Viaduct-app repo, or use Report this issue inside the app.
