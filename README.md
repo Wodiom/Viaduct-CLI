@@ -183,31 +183,6 @@ macOS, Windows and Linux:
 npm install -g @wodiom/lavaduct
 ```
 
-## Build from source
-
-```
-npm install
-npm run build
-```
-
-That compiles `src/` into `dist/`. The CLI entry point is `dist/cli.js`.
-
-Run it directly with Node:
-
-```
-node dist/cli.js <input> [options]
-```
-
-Or link it as a global command:
-
-```
-npm link
-viaduct <input> [options]
-```
-
-There are no runtime dependencies. TypeScript is the only dev dependency.
-Releasing is described in the [guide](docs/guide.md#releasing).
-
 ## Feedback
 
 Found a bug or an extension that won't convert?
