@@ -6,6 +6,6 @@ contact_links:
   - name: Documentation
     url: https://wodiom.com/viaduct-cli/docs/
     about: Every flag, every Safari workaround, and the known limitations.
-  - name: Viaduct for Mac
-    url: https://wodiom.com/viaduct/
-    about: Problems with the Mac app go to the Viaduct-app repo, or use Report this issue inside the app.
+  - name: Mac app issues
+    url: https://github.com/Wodiom/Viaduct-app/issues
+    about: Problems with the Viaduct Mac app are tracked in its own repo.

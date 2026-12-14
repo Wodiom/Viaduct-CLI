@@ -4,9 +4,9 @@
 
 A macOS command-line tool that converts a Chrome extension into a working Safari extension, for developers porting to Safari and anyone who wants their Chrome extensions in Safari on a Mac, iPhone or iPad.
 
-<img src="https://wodiom.com/viaduct/assets/viaduct-og.jpg" alt="Viaduct converting a Chrome extension into a Safari extension" width="720">
+<img src="https://raw.githubusercontent.com/Wodiom/Viaduct-CLI/main/.github/media/analyze.png" alt="viaduct --analyze reporting what Safari will object to in Dark Reader" width="760">
 
-[Install](#install) · [Website](https://wodiom.com/viaduct-cli/) · [Docs](https://wodiom.com/viaduct-cli/docs/) · [Mac app](https://wodiom.com/viaduct/)
+[Install](#install) · [Website](https://wodiom.com/viaduct-cli/) · [Docs](https://wodiom.com/viaduct-cli/docs/)
 
 [![macOS](https://img.shields.io/badge/macOS-Xcode%20required-555?logo=apple)](#requirements)
 [![npm](https://img.shields.io/npm/v/@wodiom/viaduct?label=npm)](https://www.npmjs.com/package/@wodiom/viaduct)
@@ -23,13 +23,6 @@ viaduct --doctor
 
 The command is `viaduct`. `--doctor` checks that Xcode and its Safari packager
 are in place and lists paired iPhones and iPads.
-
-Rather click than type? [Viaduct for Mac](https://wodiom.com/viaduct/) runs the
-same converter in a window:
-
-```
-brew install --cask magicelk235/magicelklabs/viaduct
-```
 
 ## Requirements
 
