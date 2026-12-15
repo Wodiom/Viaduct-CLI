@@ -727,7 +727,7 @@ export function analyzeManifest(m: Manifest): ManifestAnalysis {
       category: "permission",
       message: "nativeMessaging works differently in Safari: there is no native-messaging-hosts manifest or host binary.",
       file: "manifest.json",
-      fix: "Route messages to the containing macOS app's SafariWebExtensionHandler (beginRequest); the permission stays but the host model changes.",
+      fix: "The host app's broker launches the Chrome native host when it's installed; native code of your own goes in the project's ViaductNativeHooks.swift, which re-runs keep. The permission stays but the host model changes.",
     });
   }
 
