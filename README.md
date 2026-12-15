@@ -88,8 +88,8 @@ viaduct --uninstall <AppName>                     # remove an app you installed
 
 ## What it does
 
-- Takes a `.zip`, `.crx`, `.xpi`, an unpacked folder, a Chrome Web Store link or
-  a direct download link. A renamed CRX still works, since the type comes from
+- Takes a `.zip`, `.crx`, `.xpi`, an unpacked folder, a Chrome Web Store, Edge
+  Add-ons or Opera add-ons link, or a direct download link. A renamed CRX still works, since the type comes from
   the file's contents.
 - Reports what Safari will refuse before it converts, in a readable
   `CONVERSION_REPORT.md` or as JSON.
@@ -117,14 +117,18 @@ The flags you'll use most:
 | `--platforms <p>` | `macos` (default), `ios` or `all` |
 | `--device <name\|UDID>` | With `--platforms ios`: which iPhone or iPad to install on |
 | `--ipa <file.ipa>` | With `--platforms ios`: write a signed `.ipa` instead of installing |
+| `--archive` | Build a team-signed release `.xcarchive` for each platform |
+| `--export <method>` | Archive and export it: `app-store`, `testflight`, `developer-id` or `development`; `--upload` sends it to App Store Connect |
 | `--analyze` | Report issues without converting; add `--json` for JSON |
 | `--test` | Run the build in a hidden Safari Technology Preview and report what ran; `--test-url <url>` picks the pages |
 | `--temp-load` | Stage only, for Safari 18's "Add Temporary Extension" |
+| `--watch` | With an extension folder: re-convert on every change until Ctrl-C |
 | `--no-build` | Generate the Xcode project but don't build it |
 | `--ci` | Clean-copy resources (safe for CI and TestFlight) |
 | `--strict` | Treat warnings as blocking (CI gate) |
+| `--baseline <file>` | With `--analyze`: fail only on issues an earlier `--analyze --json` report doesn't list |
 | `--min-safari <ver>` | Minimum Safari version (default `15.4`) |
-| `-o, --output <dir>` | Output directory (default `./<AppName>_Safari`) |
+| `-o, --output <dir>` | Output directory (default `./<AppName>_Safari`). Re-running into it keeps your own files in the Xcode project, `ViaductNativeHooks.swift` included |
 | `--uninstall <name>` | Remove an installed app and unregister it |
 | `--doctor` | Check the Xcode toolchain and list paired devices |
 
@@ -132,6 +136,11 @@ The flags you'll use most:
 full list, plus [installing on a Mac](docs/guide.md#installing-a-built-app),
 [team signing](docs/guide.md#persisting-across-safari-restarts-team-signing) and
 [installing on an iPhone or iPad](docs/guide.md#installing-on-an-iphone-or-ipad).
+
+To check an extension's Safari compatibility on every pull request, use the
+GitHub Action, `uses: Wodiom/Viaduct-CLI@v3` on a macOS runner. The wiki's
+[GitHub Action](https://github.com/Wodiom/Viaduct-CLI/wiki/GitHub-Action) page
+has an example workflow.
 
 ## Tested extensions
 

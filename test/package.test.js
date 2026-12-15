@@ -23,6 +23,9 @@ test("the tarball carries everything a conversion loads", () => {
   const [packed] = Object.values(JSON.parse(execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: ROOT, encoding: "utf8" })));
   const paths = packed.files.map((f) => f.path);
   for (const f of ["dist/cli.js", "dist/runtime/safari-compat-shim.js", "dist/templates/browser-polyfill.min.js"]) assert.ok(paths.includes(f), f);
+  // The GitHub Action runs from the repo checkout (uses: Wodiom/Viaduct-CLI@v3),
+  // never from the npm package.
+  assert.deepEqual(paths.filter((p) => p === "action.yml" || p.startsWith("action/")), []);
 });
 
 test("dist/cli.js is executable", () => {

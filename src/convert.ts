@@ -9,7 +9,7 @@ import { scanExtension } from "./analyze/analyze.js";
 import { stageExtension, stripDanglingSourcemaps, inlineImmutableEnums, rewriteRuntimeIdUrlMatchers, rewriteExtensionOriginFromRuntimeId, rewriteChromeSchemeLiterals, rewriteNativeMessagingCalls, rewriteExtensionIdPlaceholderUrls, guardAncestorOriginsAccess, guardGeckoSettingsAccess, rewriteSelfPageExtensionUrls, rewriteBackgroundContextChecks, idempotentContentScriptGlobals, guardContentScriptReruns, guardLocaleTailMessage } from "./input/stage.js";
 import { writeShim, writePolyfill, injectShimIntoHtmlPages, injectPageScript, findPageScript, pageScriptsDir, injectPopupSizing, convertServiceWorkerToBackgroundPage, wireActionClickBridge, wireActionHotkey, wirePageWorldMainInjection, wireUserScriptsContentScript, wireCdpKeepalive, deriveProxyHosts, derivePanelWindowQuery, backgroundHandlesFetch, DEBUG_RPC_TOKEN_FILENAME } from "./runtime/shim.js";
 import { applyOAuthBridge, deriveChromeId } from "./runtime/oauth-bridge.js";
-import { applyDnr } from "./manifest/dnr.js";
+import { applyDnr, collectStaticHeaderRules } from "./manifest/dnr.js";
 import { synthesizePlaceholderIcons } from "./input/icons.js";
 import { writeTempLoadInstructions } from "./build/tempload.js";
 import { wireSmokeTest, testBundleId } from "./build/smoke.js";
@@ -33,6 +33,8 @@ import {
   deriveAppName,
 } from "./build/packager.js";
 import { xcodeMajorVersion, sourceIconFor, glyphStats, invertsInDark, writeAppearanceAwareIcon } from "./build/appicon.js";
+import { setAsidePreviousProject, hadNativeHooks, finishProject, settlePreviousProject, cleanOutputDir, type PreviousProject } from "./build/developer-files.js";
+import { archiveAndExport } from "./build/archive.js";
 import { printIssues, countBlocking, writeReportFile } from "./analyze/report.js";
 import { info, ok, warn, fail, moveBundle, run, stopChildren } from "./util.js";
 
@@ -47,7 +49,10 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
   const scratch = mkdtempSync(join(tmpdir(), "viaduct-"));
   // Throwaway DerivedData from buildXcodeProject; removed once the built app is moved out.
   let derivedDir: string | undefined;
+  // The project an earlier run left in the output dir, moved out of the packager's way.
+  let previous: PreviousProject | null = null;
   const cleanup = () => {
+    settlePreviousProject(previous);
     if (existsSync(scratch)) rmSync(scratch, { recursive: true, force: true });
     if (derivedDir && existsSync(derivedDir)) rmSync(derivedDir, { recursive: true, force: true });
   };
@@ -130,7 +135,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     }
 
     if (opts.clean && existsSync(outputDir)) {
-      rmSync(outputDir, { recursive: true, force: true });
+      cleanOutputDir(outputDir, appName);
       ok(`Cleaned output dir → ${outputDir}`);
     }
     mkdirSync(outputDir, { recursive: true });
@@ -231,8 +236,12 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
 
     // Derived once and shared by the shim allowlist (below) and the Swift native
     // allowlist (later). transformManifest deep-clones its input, so the value is
-    // identical at both points — no reason to recompute.
-    const proxyHosts = deriveProxyHosts(manifest);
+    // identical at both points — no reason to recompute. Static header rules the
+    // shim applies to the extension's own requests are read here, before applyDnr
+    // drops them; a forbidden header among them only reaches the server through
+    // the native proxy, so their hosts join both allowlists.
+    const staticHeaders = opts.generateShim ? collectStaticHeaderRules(stageDir, manifest) : { rulesets: [], proxyHosts: [] };
+    const proxyHosts = [...new Set([...deriveProxyHosts(manifest), ...staticHeaders.proxyHosts])];
 
     let shimFile: string | undefined;
     let polyfillFile: string | undefined;
@@ -256,6 +265,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         debugRpcToken,
         panelQuery,
         backgroundHandlesFetch: backgroundHandlesFetch(stageDir, manifest),
+        staticHeaderRules: staticHeaders.rulesets,
       });
       if (opts.panelQuery) ok(`Side-panel page opens with ?${opts.panelQuery.replace(/^\?/, "")} (--panel-query)`);
       else if (derivedPanelQuery) ok(`Side-panel page opens with ?${derivedPanelQuery}, the query the extension uses for the page's own window mode (Safari shows a side panel as a standalone popover)`);
@@ -297,7 +307,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const idempotent = idempotentContentScriptGlobals(stageDir, transformed);
     if (idempotent > 0) ok(`Made top-level content-script globals re-injection-safe in ${idempotent} script(s)`);
 
-    const dnrNotes = applyDnr(stageDir, transformed);
+    const dnrNotes = applyDnr(stageDir, transformed, opts.generateShim);
     for (const n of dnrNotes) warn(n);
 
     if (opts.oauthBridge !== false) {
@@ -415,6 +425,12 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       }
     }
 
+    if (opts.stageOnly) {
+      result.success = true;
+      printIssues(issues);
+      return result;
+    }
+
     if (opts.tempLoadOnly) {
       const notes = writeTempLoadInstructions(stageDir);
       ok(`Safari 18+ temp-load ready. See ${notes}`);
@@ -423,6 +439,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       return result;
     }
 
+    previous = setAsidePreviousProject(outputDir, appName);
     info("Running safari-web-extension-packager …");
     const xcodeproj = runPackager({
       stagedDir: stageDir,
@@ -446,7 +463,18 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     // caches the shim/background JS keyed on CFBundleShortVersionString (MARKETING_
     // VERSION), which the packager hardcodes to 1.0 → stale JS survives reinstalls.
     const buildStamp = Math.floor(Date.now() / 1000);
-    setBuildVersion(xcodeproj, { short: `1.0.${buildStamp % 10000000}`, build: String(buildStamp) });
+    if (opts.archive) {
+      // A release carries the extension's own version (transformManifest already cut it
+      // to Apple's three parts), which is what App Store Connect shows and orders
+      // releases by. The build number defaults to the stamp: it only grows, and App
+      // Store Connect refuses a build number it has already seen for the version.
+      const short = transformed.version ?? "1.0";
+      const build = opts.archive.buildNumber ?? String(buildStamp);
+      setBuildVersion(xcodeproj, { short, build });
+      ok(`Version ${short} (${build})`);
+    } else {
+      setBuildVersion(xcodeproj, { short: `1.0.${buildStamp % 10000000}`, build: String(buildStamp) });
+    }
 
     // The packager bakes the icon onto a white plate, so the Dock icon stays white in
     // Dark Mode. Xcode 26+ compiles an Icon Composer bundle with per-appearance fills
@@ -464,7 +492,8 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     // chrome.downloads the writer that saves a real file into ~/Downloads.
     const usesNativeMessaging = (manifest.permissions ?? []).includes("nativeMessaging");
     const usesDownloads = (manifest.permissions ?? []).includes("downloads") || (manifest.optional_permissions ?? []).includes("downloads");
-    if (proxyHosts.length > 0 || usesNativeMessaging || usesDownloads) {
+    const nativeHooks = hadNativeHooks(previous);
+    if (proxyHosts.length > 0 || usesNativeMessaging || usesDownloads || nativeHooks) {
       // Loopback broker coordinates, baked into BOTH the appex client and the app
       // broker. Derived deterministically from the bundle id (not random) so they
       // always agree even if a stale broker instance from a prior install lingers —
@@ -479,12 +508,14 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         downloads: usesDownloads,
         brokerPort,
         brokerToken,
+        nativeHooks,
       });
       if (usesDownloads) grantDownloadsFolder(xcodeproj);
       const roles = [
         proxyHosts.length > 0 ? `${proxyHosts.length} backend host(s)` : "",
         usesNativeMessaging ? "native-messaging broker client" : "",
         usesDownloads ? "downloads writer (appex granted ~/Downloads)" : "",
+        "your hooks (ViaductNativeHooks.swift)",
       ].filter(Boolean).join(" + ");
       ok(`Native handler wired: ${roles}`);
       if (usesNativeMessaging) {
@@ -497,6 +528,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         warn("Native messaging needs the companion app's native host installed. The extension starts its container app (which hosts the broker) when it needs it, and the app quits with Safari.");
       }
     }
+    finishProject(previous, xcodeproj);
 
     if (opts.openXcode) {
       const o = run("/usr/bin/open", ["-a", "Xcode", xcodeproj]);
@@ -525,6 +557,27 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       ok(`Bundle ids verified: ${v.appId} / ${v.extId}`);
       return true;
     };
+
+    if (opts.archive) {
+      // A bundle id mismatch prints the issues itself.
+      let idsMatch = true;
+      const archives = await archiveAndExport({
+        xcodeproj,
+        appName,
+        outputDir,
+        platforms: opts.platforms,
+        team: opts.team!,
+        exportMethod: opts.archive.exportMethod,
+        upload: opts.archive.upload,
+        category: opts.archive.category,
+        verify: (app) => (idsMatch = bundleIdsMatch(app)),
+      });
+      if (idsMatch) printIssues(issues);
+      if (!archives) return result;
+      result.archives = archives;
+      result.success = true;
+      return result;
+    }
 
     if (opts.ios) {
       const { device, ipaPath, unsigned } = opts.ios;

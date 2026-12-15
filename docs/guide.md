@@ -224,6 +224,17 @@ single-extension flags and are rejected here.
     --ipa <file.ipa>     With --platforms ios: write a signed .ipa instead of
                          installing
     --unsigned           With --ipa: skip signing, for an .ipa you sign yourself
+    --archive            Build a team-signed release .xcarchive per platform
+                         (<output>/<AppName>-macOS.xcarchive, -iOS) instead of the
+                         dev build, carrying the manifest's version
+    --export <method>    Archive, then export: app-store | testflight |
+                         developer-id | development
+                         (<output>/<AppName>-<platform>-<method>/)
+    --upload             With --export app-store or testflight: upload to App
+                         Store Connect with the account signed in to Xcode
+    --build-number <n>   With --archive: the build number (default: Unix time)
+    --app-category <c>   With --archive: the Mac app's category (default:
+                         productivity)
     --result <file>      With --platforms ios --install: write how the install
                          went to <file> as JSON
     --install-dir <dir>  Install target directory (default: ~/Applications)
@@ -259,6 +270,9 @@ single-extension flags and are rejected here.
     --json               With --analyze, print a machine-readable JSON report
     --report <file>      With --analyze, also write the report to <file>
                          (.json if --json, else Markdown)
+    --baseline <file>    With --analyze, compare against an earlier --analyze --json
+                         report and gate only on issues it doesn't list (matched by
+                         category, message and file, so moved lines still match)
     --config <file>      Load defaults from <file> (default: ./viaduct.config.json
                          if present). JSON keyed by long-flag name; CLI flags win.
     --doctor             Verify xcrun/packager/xcodebuild availability; list paired

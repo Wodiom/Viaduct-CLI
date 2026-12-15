@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ import { extractExtension } from "./input/extract.js";
 import { loadManifest, analyzeManifest, resolveI18nString, transformManifest, DEFAULT_MIN_SAFARI_VERSION } from "./manifest/manifest.js";
 import { scanExtension } from "./analyze/analyze.js";
 import { printIssues, countBlocking, summarizeManifestChanges, buildReportMarkdown } from "./analyze/report.js";
+import { loadBaseline, compareToBaseline, type BaselineIssue } from "./analyze/baseline.js";
 import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, stopChildren } from "./util.js";
 import { LSREGISTER, uninstallFromSafari, listSafariExtensions } from "./build/installer.js";
 import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/packager.js";
@@ -16,11 +17,13 @@ import { verifyInSafari, verifySigning } from "./build/verify.js";
 import { devicectlAvailable, listDevices, selectDevice, describeDevice, deviceSummary, devicesJson, verifyOnDevice, type IosDevice } from "./build/ios-device.js";
 import { classifyIosError, buildResult, writeResult, type ResultInput } from "./build/ios-result.js";
 import { readProvision, type Provision } from "./build/provision.js";
+import { EXPORT_METHODS, BUILD_NUMBER_RE, DEFAULT_APP_CATEGORY, normalizeAppCategory, type ExportMethod } from "./build/archive.js";
 import { isUrl, downloadExtension } from "./input/download.js";
 import { readDebugLog, formatDebugLog } from "./runtime/debug-logs.js";
 import { DEBUG_RPC_TOKEN_FILENAME } from "./runtime/shim.js";
 import { runSmokeTest, printSmokeReport, smokeJson, findTechnologyPreview, technologyPreviewRunning, STP_RUNNING_MESSAGE, DEFAULT_TEST_URL } from "./build/smoke.js";
-import type { Platforms } from "./types.js";
+import { watchExtension } from "./watch.js";
+import type { ConvertOptions, ConvertResult, Platforms } from "./types.js";
 
 // Option keys a config file may set. Mirrors the long-flag names in parseArgs so
 // a viaduct.config.json reads exactly like the CLI: { "bundle-id": "...", "team": "auto" }.
@@ -31,6 +34,8 @@ const CONFIG_KEYS = [
   "zip", "no-build", "open-xcode", "install", "install-dir",
   "no-safari-restart", "background-launch", "team", "no-shim", "no-oauth-bridge", "keep-module",
   "panel-query", "page-script", "force", "strict", "verify", "clean", "debug", "test",
+  // No "build-number": a fixed one would be refused by App Store Connect on the second upload.
+  "archive", "export", "upload", "app-category",
 ] as const;
 
 // Boolean-typed config keys (mirror the `type: "boolean"` entries in parseArgs). A
@@ -39,6 +44,7 @@ const CONFIG_KEYS = [
 const BOOLEAN_CONFIG_KEYS = new Set<string>([
   "ci", "zip", "no-build", "open-xcode", "install", "no-safari-restart",
   "background-launch", "no-shim", "no-oauth-bridge", "keep-module", "force", "strict", "verify", "clean", "debug", "test",
+  "archive", "upload",
 ]);
 
 // Config keys that also have a short CLI alias. Used to detect "the user typed it on
@@ -141,6 +147,8 @@ USAGE
 INPUT
   A .zip, .crx, .xpi, an unpacked extension directory, or a URL (type detected by magic bytes).
   URLs may be a Chrome Web Store link (https://chromewebstore.google.com/detail/<name>/<id>)
+  an Edge Add-ons link (https://microsoftedge.microsoft.com/addons/detail/<name>/<id>),
+  an Opera add-ons link (https://addons.opera.com/en/extensions/details/<name>/)
   or a direct .crx / .zip download link; the source is fetched automatically.
 
 OPTIONS
@@ -152,10 +160,16 @@ OPTIONS
       --browser safari      Accepted so viaduct 2 command lines keep working. Firefox
                             conversion moved to lavaduct (npm install -g @wodiom/lavaduct).
       --ci                  Clean-copy resources into the project (CI/TestFlight-safe).
-                            Default symlinks resources instead, for live dev edits.
+                            Default references the staged files in place; the app still
+                            needs a rebuild to pick up an edit (--watch does both).
       --temp-load           Stage only, for Safari 18 "Add Temporary Extension…" (no Xcode)
+      --watch               With an extension directory: convert, then keep watching it and
+                            re-run on every change (restage only with --temp-load or for a
+                            content edit under --no-build; rebuild/reinstall for a build).
+                            Ctrl-C to stop
       --zip                 Also emit a distributable .zip of the staged extension
-      --clean               Wipe the output directory before staging (drop stale leftovers)
+      --clean               Wipe the output directory before staging (drop stale leftovers).
+                            Your files in the Xcode project are kept, as on any re-run
       --no-build            Generate the Xcode project but do not run xcodebuild
       --open-xcode          Open the generated .xcodeproj in Xcode when done
       --install             Install the built app to ~/Applications + register it with Safari
@@ -170,6 +184,23 @@ OPTIONS
                             installing. --device also registers that device with the team.
       --unsigned            With --ipa: build without signing, for an .ipa you sign yourself.
                             No iPhone or iPad installs it as is.
+      --archive             Build a release archive for each --platforms target instead of
+                            the dev build: <output>/<AppName>-macOS.xcarchive (and -iOS).
+                            Needs a team (detected when --team is omitted). Carries the
+                            manifest's version, and copies resources as --ci does.
+                            Open it in Xcode → Window → Organizer to distribute it.
+      --export <method>     Archive, then export it for distribution: app-store |
+                            testflight | developer-id | development. Writes
+                            <output>/<AppName>-<platform>-<method>/ (.pkg, .ipa or .app).
+                            testflight: internal testers only. developer-id: macOS only,
+                            and still needs notarizing before you share it.
+      --upload              With --export app-store or testflight: upload the build to App
+                            Store Connect with the Apple account signed in to Xcode
+      --build-number <n>    With --archive: the build number, 1 to 3 dotted numbers. App
+                            Store Connect needs it higher for every upload of a version.
+                            Default: the current Unix time
+      --app-category <c>    With --archive: the Mac app's category, e.g. utilities or
+                            public.app-category.developer-tools (default: productivity)
       --install-dir <dir>   Install target directory (default: ~/Applications)
       --no-safari-restart   With --install, don't quit/relaunch Safari or set the unsigned toggle
       --background-launch   With --install, launch the host app hidden: the extension still
@@ -224,6 +255,9 @@ OPTIONS
                             With --devices, print the device list as JSON.
                             With --test, print the test result as JSON (stdout holds only it)
       --report <file>       With --analyze, also write the report to <file> (.json if --json, else Markdown)
+      --baseline <file>     With --analyze, compare against an earlier --analyze --json report and
+                            gate only on issues it doesn't list (matched by category, message
+                            and file, so moved lines still match). Issues are marked new/baseline.
       --config <file>       Load defaults from <file> (default: ./viaduct.config.json if present).
                             JSON keyed by long-flag name; CLI flags override it.
       --doctor              Verify xcrun/packager/xcodebuild availability; list paired
@@ -324,7 +358,8 @@ function analyzeOnly(
   json: boolean,
   strict: boolean,
   keepModuleBackground: boolean,
-  reportPath?: string
+  reportPath?: string,
+  baselineInput?: { path: string; issues: BaselineIssue[] }
 ): number {
   const scratch = mkdtempSync(join(tmpdir(), "viaduct-"));
   try {
@@ -357,6 +392,10 @@ function analyzeOnly(
     // background that transformManifest rewrites) is NOT blocking, so --analyze and
     // an actual convert agree on the exit code.
     const blockingCount = countBlocking(issues, strict);
+    // With --baseline the exit code gates on new issues only; `blocking` and
+    // `convertible` keep describing the whole extension, as a convert would see it.
+    const baseline = baselineInput ? compareToBaseline(issues, baselineInput.issues) : undefined;
+    const gateCount = baseline ? countBlocking(baseline.newIssues, strict) : blockingCount;
     if (json) {
       const counts = { error: 0, warning: 0, info: 0 };
       let autoFixed = 0;
@@ -381,13 +420,25 @@ function analyzeOnly(
         convertible: blockingCount === 0,
         removedPermissions: permissionsToRemove,
         manifestChanges: changes,
-        issues,
+        issues: baseline ? issues.map((i) => ({ ...i, new: baseline.newIssues.includes(i) })) : issues,
+        ...(baselineInput && baseline
+          ? {
+              baseline: {
+                file: baselineInput.path,
+                new: baseline.newIssues.length,
+                known: baseline.knownIssues.length,
+                fixed: baseline.fixed.length,
+                blocking: gateCount,
+                fixedIssues: baseline.fixed,
+              },
+            }
+          : {}),
       };
       const out = JSON.stringify(payload, null, 2);
       console.log(out);
       if (reportPath) writeAnalyzeReport(reportPath, out);
     } else {
-      printIssues(issues, strict);
+      printIssues(issues, strict, baseline);
       if (changes.length > 0) {
         console.log(`\n${color("blue", `Manifest changes the converter would apply (${changes.length})`)}`);
         for (const c of changes) console.log(`  • ${c}`);
@@ -402,13 +453,14 @@ function analyzeOnly(
             removedPermissions: permissionsToRemove,
             manifestChanges: changes,
             strict,
+            baseline,
           },
           issues
         );
         writeAnalyzeReport(reportPath, md);
       }
     }
-    return blockingCount > 0 ? 1 : 0;
+    return gateCount > 0 ? 1 : 0;
   } finally {
     if (existsSync(scratch)) rmSync(scratch, { recursive: true, force: true });
   }
@@ -438,6 +490,7 @@ async function main(): Promise<void> {
         platforms: { type: "string", default: "macos" },
         ci: { type: "boolean", default: false },
         "temp-load": { type: "boolean", default: false },
+        watch: { type: "boolean", default: false },
         zip: { type: "boolean", default: false },
         clean: { type: "boolean", default: false },
         "no-build": { type: "boolean", default: false },
@@ -446,6 +499,11 @@ async function main(): Promise<void> {
         device: { type: "string" },
         ipa: { type: "string" },
         unsigned: { type: "boolean", default: false },
+        archive: { type: "boolean", default: false },
+        export: { type: "string" },
+        upload: { type: "boolean", default: false },
+        "build-number": { type: "string" },
+        "app-category": { type: "string" },
         "install-dir": { type: "string" },
         "no-safari-restart": { type: "boolean", default: false },
         "background-launch": { type: "boolean", default: false },
@@ -466,6 +524,7 @@ async function main(): Promise<void> {
         analyze: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         report: { type: "string" },
+        baseline: { type: "string" },
         doctor: { type: "boolean", default: false },
         devices: { type: "boolean", default: false },
         list: { type: "boolean", default: false },
@@ -560,9 +619,87 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
+  // --watch re-converts the directory it watches: one input, a directory the user
+  // edits. An archive or a URL has nothing to watch.
+  if (values.watch) {
+    if (values.analyze) {
+      fail("--watch re-converts on every change; --analyze only reports. Pass one or the other.");
+      process.exit(2);
+    }
+    if (inputs.length !== 1) {
+      fail("--watch takes a single extension directory; omit it for batch runs.");
+      process.exit(2);
+    }
+    if (isUrl(inputs[0]) || (existsSync(inputs[0]) && !statSync(inputs[0]).isDirectory())) {
+      fail(`--watch needs an unpacked extension directory to watch (got "${inputs[0]}"). Unpack the archive and point viaduct at the folder.`);
+      process.exit(2);
+    }
+    if (values.result !== undefined) {
+      fail("--result describes one install; omit it with --watch.");
+      process.exit(2);
+    }
+  }
+
   if (values.install && (values["no-build"] || values["temp-load"])) {
     fail("--install requires a build; remove --no-build / --temp-load.");
     process.exit(2);
+  }
+
+  // A release archive for distribution, built instead of the dev build. --export
+  // implies --archive; --upload sends the export to App Store Connect.
+  const exportMethod = values.export as ExportMethod | undefined;
+  const archiveMode = values.archive || exportMethod !== undefined;
+  if (exportMethod !== undefined && !EXPORT_METHODS.includes(exportMethod)) {
+    fail(`Invalid --export "${values.export}". Use ${EXPORT_METHODS.join(" | ")}.`);
+    process.exit(2);
+  }
+  if (values.upload && exportMethod !== "app-store" && exportMethod !== "testflight") {
+    fail(
+      exportMethod === undefined
+        ? "--upload sends an export to App Store Connect; add --export app-store or --export testflight."
+        : `--upload sends a build to App Store Connect, which takes app-store and testflight exports only; a ${exportMethod} export stays on this Mac.`,
+    );
+    process.exit(2);
+  }
+  if ((values["build-number"] !== undefined || values["app-category"] !== undefined) && !archiveMode) {
+    fail("--build-number and --app-category apply to a release archive; add --archive or --export.");
+    process.exit(2);
+  }
+  let appCategory = DEFAULT_APP_CATEGORY;
+  if (archiveMode) {
+    const flag = values.archive ? "--archive" : "--export";
+    const conflict = values.install ? "--install"
+      : values["temp-load"] ? "--temp-load"
+      : values["no-build"] ? "--no-build"
+      : values.unsigned ? "--unsigned"
+      : values.ipa !== undefined ? "--ipa"
+      : values.device !== undefined ? "--device"
+      : values.watch ? "--watch"
+      : null;
+    if (conflict) {
+      fail(`${flag} builds a team-signed release archive instead of a dev build; remove ${conflict}.`);
+      process.exit(2);
+    }
+    if (exportMethod === "developer-id" && platforms !== "macos") {
+      fail("--export developer-id signs Mac apps only; add --platforms macos.");
+      process.exit(2);
+    }
+    if (values.debug && exportMethod !== undefined && exportMethod !== "development") {
+      fail("A --debug build must never be distributed; remove --debug, or use --export development.");
+      process.exit(2);
+    }
+    if (values["build-number"] !== undefined && !BUILD_NUMBER_RE.test(values["build-number"])) {
+      fail(`Invalid --build-number "${values["build-number"]}". Use 1 to 3 dot-separated numbers (e.g. 42 or 1.0.42).`);
+      process.exit(2);
+    }
+    if (values["app-category"] !== undefined) {
+      const c = normalizeAppCategory(values["app-category"]);
+      if (!c) {
+        fail(`Invalid --app-category "${values["app-category"]}". Use an App Store category such as utilities or public.app-category.developer-tools.`);
+        process.exit(2);
+      }
+      appCategory = c;
+    }
   }
 
   // An iOS device build: --install puts it on an iPhone or iPad, --ipa writes it out.
@@ -697,6 +834,11 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
+  if (values.baseline !== undefined && !values.analyze) {
+    fail("--baseline is only valid with --analyze.");
+    process.exit(2);
+  }
+
   // Single-file outputs can't hold multiple extensions, so forbid them in batch.
   if (inputs.length > 1) {
     // Config-file values are shared defaults; the per-extension ones can't apply
@@ -716,6 +858,10 @@ async function main(): Promise<void> {
       fail("--report names a single file; omit it for batch runs.");
       process.exit(2);
     }
+    if (values.baseline !== undefined) {
+      fail("--baseline describes one extension; omit it for batch runs.");
+      process.exit(2);
+    }
     if (values.ipa !== undefined) {
       fail("--ipa names a single file; omit it for batch runs.");
       process.exit(2);
@@ -732,6 +878,18 @@ async function main(): Promise<void> {
     }
     if (values["app-name"] !== undefined || values["bundle-id"] !== undefined) {
       fail("--app-name / --bundle-id apply to one extension; omit them for batch (names are derived per-extension).");
+      process.exit(2);
+    }
+  }
+
+  // Read the baseline before any work, so a bad one is a usage error and never a
+  // gate that silently compared against nothing.
+  let baselineInput: { path: string; issues: BaselineIssue[] } | undefined;
+  if (values.baseline !== undefined) {
+    try {
+      baselineInput = { path: values.baseline, issues: loadBaseline(values.baseline) };
+    } catch (e) {
+      fail((e as Error).message);
       process.exit(2);
     }
   }
@@ -765,16 +923,26 @@ async function main(): Promise<void> {
   let team = values.team;
   let teamFallback = false;
   let teamAutoDetected = false;
-  if (!values.analyze && (team === "auto" || (team === undefined && (values.install || iosSigned || values.test)))) {
+  const archiveSigned = !values.analyze && archiveMode;
+  if (!values.analyze && (team === "auto" || (team === undefined && (values.install || iosSigned || archiveSigned || values.test)))) {
     const detected = detectXcodeTeam();
     if (detected) {
       team = detected;
       teamAutoDetected = true;
       info(
-        iosSigned
+        archiveSigned
+          ? `Auto-detected Apple Team ID ${detected} → signing the archive with it.`
+          : iosSigned
           ? `Auto-detected Apple Team ID ${detected} → signing the iOS app with it.`
           : `Auto-detected Apple Team ID ${detected} → team-signing (persists across Safari quits).`,
       );
+    } else if (archiveSigned) {
+      // An archive is only good for distribution, and nothing distributes an ad-hoc app.
+      fail(
+        "No Apple team on this Mac can sign a release archive. " +
+          "Sign in to Xcode → Settings → Accounts with your Apple ID, then re-run (or pass --team <TEAMID>).",
+      );
+      process.exit(1);
     } else if (iosSigned) {
       // Unlike macOS there is nothing to fall back to: iOS won't install an ad-hoc app,
       // so stop before minutes of building produce one.
@@ -872,6 +1040,9 @@ async function main(): Promise<void> {
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
+  // The single conversion --watch starts from, and what it re-runs.
+  let watchedOptions: ConvertOptions | undefined;
+  let watchedResult: ConvertResult | undefined;
   for (const input of inputs) {
     if (batch) console.error(`\n${color("bold", `── ${basename(input)} ──`)}`);
 
@@ -903,7 +1074,7 @@ async function main(): Promise<void> {
     }
 
     if (values.analyze) {
-      const code = analyzeOnly(localInput, platforms, values.json, values.strict, values["keep-module"], values.report);
+      const code = analyzeOnly(localInput, platforms, values.json, values.strict, values["keep-module"], values.report, baselineInput);
       if (code !== 0) anyFailed = true;
       continue;
     }
@@ -914,14 +1085,15 @@ async function main(): Promise<void> {
     };
     let result;
     try {
-      result = await convert({
+      result = await convert(watchedOptions = {
         input: localInput,
         output: values.output,
         bundleId: values["bundle-id"],
         appName: values["app-name"],
         minSafariVersion: values["min-safari"],
         platforms,
-        copyResources: values.ci, // default false → symlink dev mode
+        // Default false → symlink dev mode. An archive must hold the files themselves.
+        copyResources: values.ci || archiveMode,
         tempLoadOnly: values["temp-load"],
         generateShim: !values["no-shim"],
         oauthBridge: !values["no-oauth-bridge"],
@@ -949,15 +1121,19 @@ async function main(): Promise<void> {
               unsigned: values.unsigned,
             }
           : undefined,
+        archive: archiveMode
+          ? { exportMethod, upload: values.upload, buildNumber: values["build-number"], category: appCategory }
+          : undefined,
       });
     } catch (e) {
       fail((e as Error).message);
       testJsonError((e as Error).message);
       report({ device, failure: { kind: "other", error: (e as Error).message } });
-      if (!batch) process.exit(1);
+      if (!batch && !values.watch) process.exit(1);
       anyFailed = true;
       continue;
     }
+    watchedResult = result;
 
     let verifyFailed = false;
     let deviceProvision: Provision | null = null;
@@ -998,6 +1174,21 @@ async function main(): Promise<void> {
         if (values.verify && !result.installedOnDevice) {
           fail("--verify could not run: the app was not installed on the device.");
           anyFailed = true;
+        }
+      } else if (result.archives) {
+        for (const a of result.archives) {
+          console.log(`  Archive: ${a.archivePath}`);
+          if (a.exportPath) console.log(`  Export:  ${a.exportPath}`);
+          if (a.uploaded) console.log(`  Uploaded: App Store Connect (${a.platform === "ios" ? "iOS" : "macOS"})`);
+          if (a.exportFailed) anyFailed = true;
+        }
+        if (exportMethod === undefined) {
+          console.log("  Distribute it from Xcode → Window → Organizer, or re-run with --export <method>.");
+        } else if (exportMethod === "developer-id" && result.archives.some((a) => a.exportPath)) {
+          console.log("  Notarize it before sharing: zip the app, xcrun notarytool submit <zip> --keychain-profile <profile> --wait,");
+          console.log("  then xcrun stapler staple <app>.");
+        } else if (result.archives.some((a) => a.uploaded)) {
+          console.log("  It shows up in App Store Connect → TestFlight once Apple has processed it.");
         }
       } else if (result.installedAppPath) {
         console.log(`  Installed: ${result.installedAppPath}`);
@@ -1126,6 +1317,12 @@ async function main(): Promise<void> {
     const n = inputs.length;
     if (anyFailed) fail(`Batch finished with failures (${n} input(s)). See messages above.`);
     else ok(color("bold", `Batch complete: ${n} extension(s).`));
+  }
+  // A failed first conversion still starts the watch: the edit that fixes it
+  // triggers a full conversion. Only a signal (exit 130) or a watcher error ends it.
+  if (values.watch && watchedOptions) {
+    process.exitCode = await watchExtension({ convertOptions: watchedOptions, initial: watchedResult });
+    return;
   }
   // process.exit() truncates pending async stdout writes (a piped --analyze
   // --json payload is exactly that); set the code and let the process drain.
