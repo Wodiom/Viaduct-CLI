@@ -16,6 +16,7 @@ import { verifyInSafari, verifySigning } from "./build/verify.js";
 import { devicectlAvailable, listDevices, selectDevice, describeDevice, deviceSummary, devicesJson, verifyOnDevice, type IosDevice } from "./build/ios-device.js";
 import { classifyIosError, buildResult, writeResult, type ResultInput } from "./build/ios-result.js";
 import { readProvision, type Provision } from "./build/provision.js";
+import { EXPORT_METHODS, BUILD_NUMBER_RE, DEFAULT_APP_CATEGORY, normalizeAppCategory, type ExportMethod } from "./build/archive.js";
 import { isUrl, downloadExtension } from "./input/download.js";
 import { readDebugLog, formatDebugLog } from "./runtime/debug-logs.js";
 import type { Platforms } from "./types.js";
@@ -29,6 +30,8 @@ const CONFIG_KEYS = [
   "zip", "no-build", "open-xcode", "install", "install-dir",
   "no-safari-restart", "background-launch", "team", "no-shim", "no-oauth-bridge", "keep-module",
   "panel-query", "page-script", "force", "strict", "verify", "clean", "debug",
+  // No "build-number": a fixed one would be refused by App Store Connect on the second upload.
+  "archive", "export", "upload", "app-category",
 ] as const;
 
 // Boolean-typed config keys (mirror the `type: "boolean"` entries in parseArgs). A
@@ -37,6 +40,7 @@ const CONFIG_KEYS = [
 const BOOLEAN_CONFIG_KEYS = new Set<string>([
   "ci", "zip", "no-build", "open-xcode", "install", "no-safari-restart",
   "background-launch", "no-shim", "no-oauth-bridge", "keep-module", "force", "strict", "verify", "clean", "debug",
+  "archive", "upload",
 ]);
 
 // Config keys that also have a short CLI alias. Used to detect "the user typed it on
@@ -168,6 +172,23 @@ OPTIONS
                             installing. --device also registers that device with the team.
       --unsigned            With --ipa: build without signing, for an .ipa you sign yourself.
                             No iPhone or iPad installs it as is.
+      --archive             Build a release archive for each --platforms target instead of
+                            the dev build: <output>/<AppName>-macOS.xcarchive (and -iOS).
+                            Needs a team (detected when --team is omitted). Carries the
+                            manifest's version, and copies resources as --ci does.
+                            Open it in Xcode → Window → Organizer to distribute it.
+      --export <method>     Archive, then export it for distribution: app-store |
+                            testflight | developer-id | development. Writes
+                            <output>/<AppName>-<platform>-<method>/ (.pkg, .ipa or .app).
+                            testflight: internal testers only. developer-id: macOS only,
+                            and still needs notarizing before you share it.
+      --upload              With --export app-store or testflight: upload the build to App
+                            Store Connect with the Apple account signed in to Xcode
+      --build-number <n>    With --archive: the build number, 1 to 3 dotted numbers. App
+                            Store Connect needs it higher for every upload of a version.
+                            Default: the current Unix time
+      --app-category <c>    With --archive: the Mac app's category, e.g. utilities or
+                            public.app-category.developer-tools (default: productivity)
       --install-dir <dir>   Install target directory (default: ~/Applications)
       --no-safari-restart   With --install, don't quit/relaunch Safari or set the unsigned toggle
       --background-launch   With --install, launch the host app hidden: the extension still
@@ -434,6 +455,11 @@ async function main(): Promise<void> {
         device: { type: "string" },
         ipa: { type: "string" },
         unsigned: { type: "boolean", default: false },
+        archive: { type: "boolean", default: false },
+        export: { type: "string" },
+        upload: { type: "boolean", default: false },
+        "build-number": { type: "string" },
+        "app-category": { type: "string" },
         "install-dir": { type: "string" },
         "no-safari-restart": { type: "boolean", default: false },
         "background-launch": { type: "boolean", default: false },
@@ -549,6 +575,62 @@ async function main(): Promise<void> {
   if (values.install && (values["no-build"] || values["temp-load"])) {
     fail("--install requires a build; remove --no-build / --temp-load.");
     process.exit(2);
+  }
+
+  // A release archive for distribution, built instead of the dev build. --export
+  // implies --archive; --upload sends the export to App Store Connect.
+  const exportMethod = values.export as ExportMethod | undefined;
+  const archiveMode = values.archive || exportMethod !== undefined;
+  if (exportMethod !== undefined && !EXPORT_METHODS.includes(exportMethod)) {
+    fail(`Invalid --export "${values.export}". Use ${EXPORT_METHODS.join(" | ")}.`);
+    process.exit(2);
+  }
+  if (values.upload && exportMethod !== "app-store" && exportMethod !== "testflight") {
+    fail(
+      exportMethod === undefined
+        ? "--upload sends an export to App Store Connect; add --export app-store or --export testflight."
+        : `--upload sends a build to App Store Connect, which takes app-store and testflight exports only; a ${exportMethod} export stays on this Mac.`,
+    );
+    process.exit(2);
+  }
+  if ((values["build-number"] !== undefined || values["app-category"] !== undefined) && !archiveMode) {
+    fail("--build-number and --app-category apply to a release archive; add --archive or --export.");
+    process.exit(2);
+  }
+  let appCategory = DEFAULT_APP_CATEGORY;
+  if (archiveMode) {
+    const flag = values.archive ? "--archive" : "--export";
+    const conflict = values.install ? "--install"
+      : values["temp-load"] ? "--temp-load"
+      : values["no-build"] ? "--no-build"
+      : values.unsigned ? "--unsigned"
+      : values.ipa !== undefined ? "--ipa"
+      : values.device !== undefined ? "--device"
+      : null;
+    if (conflict) {
+      fail(`${flag} builds a team-signed release archive instead of a dev build; remove ${conflict}.`);
+      process.exit(2);
+    }
+    if (exportMethod === "developer-id" && platforms !== "macos") {
+      fail("--export developer-id signs Mac apps only; add --platforms macos.");
+      process.exit(2);
+    }
+    if (values.debug && exportMethod !== undefined && exportMethod !== "development") {
+      fail("A --debug build must never be distributed; remove --debug, or use --export development.");
+      process.exit(2);
+    }
+    if (values["build-number"] !== undefined && !BUILD_NUMBER_RE.test(values["build-number"])) {
+      fail(`Invalid --build-number "${values["build-number"]}". Use 1 to 3 dot-separated numbers (e.g. 42 or 1.0.42).`);
+      process.exit(2);
+    }
+    if (values["app-category"] !== undefined) {
+      const c = normalizeAppCategory(values["app-category"]);
+      if (!c) {
+        fail(`Invalid --app-category "${values["app-category"]}". Use an App Store category such as utilities or public.app-category.developer-tools.`);
+        process.exit(2);
+      }
+      appCategory = c;
+    }
   }
 
   // An iOS device build: --install puts it on an iPhone or iPad, --ipa writes it out.
@@ -702,16 +784,26 @@ async function main(): Promise<void> {
   let team = values.team;
   let teamFallback = false;
   let teamAutoDetected = false;
-  if (!values.analyze && (team === "auto" || (team === undefined && (values.install || iosSigned)))) {
+  const archiveSigned = !values.analyze && archiveMode;
+  if (!values.analyze && (team === "auto" || (team === undefined && (values.install || iosSigned || archiveSigned)))) {
     const detected = detectXcodeTeam();
     if (detected) {
       team = detected;
       teamAutoDetected = true;
       info(
-        iosSigned
+        archiveSigned
+          ? `Auto-detected Apple Team ID ${detected} → signing the archive with it.`
+          : iosSigned
           ? `Auto-detected Apple Team ID ${detected} → signing the iOS app with it.`
           : `Auto-detected Apple Team ID ${detected} → team-signing (persists across Safari quits).`,
       );
+    } else if (archiveSigned) {
+      // An archive is only good for distribution, and nothing distributes an ad-hoc app.
+      fail(
+        "No Apple team on this Mac can sign a release archive. " +
+          "Sign in to Xcode → Settings → Accounts with your Apple ID, then re-run (or pass --team <TEAMID>).",
+      );
+      process.exit(1);
     } else if (iosSigned) {
       // Unlike macOS there is nothing to fall back to: iOS won't install an ad-hoc app,
       // so stop before minutes of building produce one.
@@ -846,7 +938,8 @@ async function main(): Promise<void> {
         appName: values["app-name"],
         minSafariVersion: values["min-safari"],
         platforms,
-        copyResources: values.ci, // default false → symlink dev mode
+        // Default false → symlink dev mode. An archive must hold the files themselves.
+        copyResources: values.ci || archiveMode,
         tempLoadOnly: values["temp-load"],
         generateShim: !values["no-shim"],
         oauthBridge: !values["no-oauth-bridge"],
@@ -872,6 +965,9 @@ async function main(): Promise<void> {
               ipaPath: values.ipa !== undefined ? resolve(values.ipa.trim()) : undefined,
               unsigned: values.unsigned,
             }
+          : undefined,
+        archive: archiveMode
+          ? { exportMethod, upload: values.upload, buildNumber: values["build-number"], category: appCategory }
           : undefined,
       });
     } catch (e) {
@@ -921,6 +1017,21 @@ async function main(): Promise<void> {
         if (values.verify && !result.installedOnDevice) {
           fail("--verify could not run: the app was not installed on the device.");
           anyFailed = true;
+        }
+      } else if (result.archives) {
+        for (const a of result.archives) {
+          console.log(`  Archive: ${a.archivePath}`);
+          if (a.exportPath) console.log(`  Export:  ${a.exportPath}`);
+          if (a.uploaded) console.log(`  Uploaded: App Store Connect (${a.platform === "ios" ? "iOS" : "macOS"})`);
+          if (a.exportFailed) anyFailed = true;
+        }
+        if (exportMethod === undefined) {
+          console.log("  Distribute it from Xcode → Window → Organizer, or re-run with --export <method>.");
+        } else if (exportMethod === "developer-id" && result.archives.some((a) => a.exportPath)) {
+          console.log("  Notarize it before sharing: zip the app, xcrun notarytool submit <zip> --keychain-profile <profile> --wait,");
+          console.log("  then xcrun stapler staple <app>.");
+        } else if (result.archives.some((a) => a.uploaded)) {
+          console.log("  It shows up in App Store Connect → TestFlight once Apple has processed it.");
         }
       } else if (result.installedAppPath) {
         console.log(`  Installed: ${result.installedAppPath}`);

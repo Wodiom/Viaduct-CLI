@@ -1,3 +1,5 @@
+import type { ArchiveOutcome, ExportMethod } from "./build/archive.js";
+
 export type Severity = "error" | "warning" | "info";
 
 export interface Issue {
@@ -129,6 +131,17 @@ export interface ConvertOptions {
     /** --ipa --unsigned: build with no code signing. */
     unsigned?: boolean;
   };
+  /** --archive / --export: build a release .xcarchive per platform, signed by `team`,
+   *  instead of the dev build, and optionally export or upload it. */
+  archive?: {
+    exportMethod?: ExportMethod;
+    /** --upload: send the export to App Store Connect instead of writing it. */
+    upload?: boolean;
+    /** --build-number: CFBundleVersion. Default: the Unix time. */
+    buildNumber?: string;
+    /** LSApplicationCategoryType for the Mac app. */
+    category: string;
+  };
 }
 
 export interface ConvertResult {
@@ -168,4 +181,6 @@ export interface ConvertResult {
   /** An iOS device build or install that failed: where it stopped and what xcodebuild
    *  or devicectl said, so --result can classify it. */
   iosFailure?: { stage: "build" | "install"; text: string };
+  /** --archive: one entry per archived platform. */
+  archives?: ArchiveOutcome[];
 }

@@ -32,6 +32,7 @@ import {
   deriveAppName,
 } from "./build/packager.js";
 import { xcodeMajorVersion, sourceIconFor, glyphStats, invertsInDark, writeAppearanceAwareIcon } from "./build/appicon.js";
+import { archiveAndExport } from "./build/archive.js";
 import { printIssues, countBlocking, writeReportFile } from "./analyze/report.js";
 import { info, ok, warn, fail, moveBundle, run, stopChildren } from "./util.js";
 
@@ -438,7 +439,18 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     // caches the shim/background JS keyed on CFBundleShortVersionString (MARKETING_
     // VERSION), which the packager hardcodes to 1.0 → stale JS survives reinstalls.
     const buildStamp = Math.floor(Date.now() / 1000);
-    setBuildVersion(xcodeproj, { short: `1.0.${buildStamp % 10000000}`, build: String(buildStamp) });
+    if (opts.archive) {
+      // A release carries the extension's own version (transformManifest already cut it
+      // to Apple's three parts), which is what App Store Connect shows and orders
+      // releases by. The build number defaults to the stamp: it only grows, and App
+      // Store Connect refuses a build number it has already seen for the version.
+      const short = transformed.version ?? "1.0";
+      const build = opts.archive.buildNumber ?? String(buildStamp);
+      setBuildVersion(xcodeproj, { short, build });
+      ok(`Version ${short} (${build})`);
+    } else {
+      setBuildVersion(xcodeproj, { short: `1.0.${buildStamp % 10000000}`, build: String(buildStamp) });
+    }
 
     // The packager bakes the icon onto a white plate, so the Dock icon stays white in
     // Dark Mode. Xcode 26+ compiles an Icon Composer bundle with per-appearance fills
@@ -517,6 +529,27 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       ok(`Bundle ids verified: ${v.appId} / ${v.extId}`);
       return true;
     };
+
+    if (opts.archive) {
+      // A bundle id mismatch prints the issues itself.
+      let idsMatch = true;
+      const archives = await archiveAndExport({
+        xcodeproj,
+        appName,
+        outputDir,
+        platforms: opts.platforms,
+        team: opts.team!,
+        exportMethod: opts.archive.exportMethod,
+        upload: opts.archive.upload,
+        category: opts.archive.category,
+        verify: (app) => (idsMatch = bundleIdsMatch(app)),
+      });
+      if (idsMatch) printIssues(issues);
+      if (!archives) return result;
+      result.archives = archives;
+      result.success = true;
+      return result;
+    }
 
     if (opts.ios) {
       const { device, ipaPath, unsigned } = opts.ios;
