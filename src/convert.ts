@@ -6,6 +6,7 @@ import type { ConvertOptions, ConvertResult, Issue } from "./types.js";
 import { extractExtension } from "./input/extract.js";
 import { loadManifest, analyzeManifest, transformManifest, writeManifest, resolveI18nString, collectReferencedPaths, raiseMinVersionForMainWorld, MAIN_WORLD_MIN_SAFARI_VERSION, dropEmptyReservedCommands } from "./manifest/manifest.js";
 import { scanExtension } from "./analyze/analyze.js";
+import { usesNativeMessaging as needsNativeMessaging, usesDownloads as needsDownloads } from "./analyze/host-app.js";
 import { stageExtension, stripDanglingSourcemaps, inlineImmutableEnums, rewriteRuntimeIdUrlMatchers, rewriteExtensionOriginFromRuntimeId, rewriteChromeSchemeLiterals, rewriteNativeMessagingCalls, rewriteExtensionIdPlaceholderUrls, guardAncestorOriginsAccess, guardGeckoSettingsAccess, rewriteSelfPageExtensionUrls, rewriteBackgroundContextChecks, idempotentContentScriptGlobals, guardContentScriptReruns, guardLocaleTailMessage } from "./input/stage.js";
 import { writeShim, writePolyfill, injectShimIntoHtmlPages, injectPageScript, findPageScript, pageScriptsDir, injectPopupSizing, convertServiceWorkerToBackgroundPage, wireActionClickBridge, wireActionHotkey, wirePageWorldMainInjection, wireUserScriptsContentScript, wireCdpKeepalive, deriveProxyHosts, derivePanelWindowQuery, backgroundHandlesFetch, DEBUG_RPC_TOKEN_FILENAME } from "./runtime/shim.js";
 import { applyOAuthBridge, deriveChromeId } from "./runtime/oauth-bridge.js";
@@ -454,8 +455,8 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     // extension's backends the Chrome origin the shim can't set), for native
     // messaging a client that forwards to the broker in the container app, and for
     // chrome.downloads the writer that saves a real file into ~/Downloads.
-    const usesNativeMessaging = (manifest.permissions ?? []).includes("nativeMessaging");
-    const usesDownloads = (manifest.permissions ?? []).includes("downloads") || (manifest.optional_permissions ?? []).includes("downloads");
+    const usesNativeMessaging = needsNativeMessaging(manifest);
+    const usesDownloads = needsDownloads(manifest);
     if (proxyHosts.length > 0 || usesNativeMessaging || usesDownloads) {
       // Loopback broker coordinates, baked into BOTH the appex client and the app
       // broker. Derived deterministically from the bundle id (not random) so they
