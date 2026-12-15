@@ -351,6 +351,12 @@ function postJson(url: string, body: string): Promise<string> {
       },
     );
     req.setTimeout(TIMEOUT_MS, () => req.destroy(new Error(`No data for ${TIMEOUT_MS}ms fetching ${url}`)));
+    // setTimeout above is an idle timeout; a server dripping bytes never trips it.
+    const deadline = setTimeout(
+      () => req.destroy(new Error(`Timed out after ${TOTAL_TIMEOUT_MS}ms fetching ${url}`)),
+      TOTAL_TIMEOUT_MS,
+    );
+    req.on("close", () => clearTimeout(deadline));
     req.on("error", reject);
     req.end(body);
   });
