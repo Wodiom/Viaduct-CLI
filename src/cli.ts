@@ -153,7 +153,8 @@ OPTIONS
                             Default symlinks resources instead, for live dev edits.
       --temp-load           Stage only, for Safari 18 "Add Temporary Extension…" (no Xcode)
       --zip                 Also emit a distributable .zip of the staged extension
-      --clean               Wipe the output directory before staging (drop stale leftovers)
+      --clean               Wipe the output directory before staging (drop stale leftovers).
+                            Your files in the Xcode project are kept, as on any re-run
       --no-build            Generate the Xcode project but do not run xcodebuild
       --open-xcode          Open the generated .xcodeproj in Xcode when done
       --install             Install the built app to ~/Applications + register it with Safari

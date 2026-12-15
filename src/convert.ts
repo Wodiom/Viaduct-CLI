@@ -32,6 +32,7 @@ import {
   deriveAppName,
 } from "./build/packager.js";
 import { xcodeMajorVersion, sourceIconFor, glyphStats, invertsInDark, writeAppearanceAwareIcon } from "./build/appicon.js";
+import { setAsidePreviousProject, hadNativeHooks, finishProject, settlePreviousProject, cleanOutputDir, type PreviousProject } from "./build/developer-files.js";
 import { printIssues, countBlocking, writeReportFile } from "./analyze/report.js";
 import { info, ok, warn, fail, moveBundle, run, stopChildren } from "./util.js";
 
@@ -46,7 +47,10 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
   const scratch = mkdtempSync(join(tmpdir(), "viaduct-"));
   // Throwaway DerivedData from buildXcodeProject; removed once the built app is moved out.
   let derivedDir: string | undefined;
+  // The project an earlier run left in the output dir, moved out of the packager's way.
+  let previous: PreviousProject | null = null;
   const cleanup = () => {
+    settlePreviousProject(previous);
     if (existsSync(scratch)) rmSync(scratch, { recursive: true, force: true });
     if (derivedDir && existsSync(derivedDir)) rmSync(derivedDir, { recursive: true, force: true });
   };
@@ -129,7 +133,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     }
 
     if (opts.clean && existsSync(outputDir)) {
-      rmSync(outputDir, { recursive: true, force: true });
+      cleanOutputDir(outputDir, appName);
       ok(`Cleaned output dir → ${outputDir}`);
     }
     mkdirSync(outputDir, { recursive: true });
@@ -415,6 +419,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       return result;
     }
 
+    previous = setAsidePreviousProject(outputDir, appName);
     info("Running safari-web-extension-packager …");
     const xcodeproj = runPackager({
       stagedDir: stageDir,
@@ -456,7 +461,8 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     // chrome.downloads the writer that saves a real file into ~/Downloads.
     const usesNativeMessaging = (manifest.permissions ?? []).includes("nativeMessaging");
     const usesDownloads = (manifest.permissions ?? []).includes("downloads") || (manifest.optional_permissions ?? []).includes("downloads");
-    if (proxyHosts.length > 0 || usesNativeMessaging || usesDownloads) {
+    const nativeHooks = hadNativeHooks(previous);
+    if (proxyHosts.length > 0 || usesNativeMessaging || usesDownloads || nativeHooks) {
       // Loopback broker coordinates, baked into BOTH the appex client and the app
       // broker. Derived deterministically from the bundle id (not random) so they
       // always agree even if a stale broker instance from a prior install lingers —
@@ -471,12 +477,14 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         downloads: usesDownloads,
         brokerPort,
         brokerToken,
+        nativeHooks,
       });
       if (usesDownloads) grantDownloadsFolder(xcodeproj);
       const roles = [
         proxyHosts.length > 0 ? `${proxyHosts.length} backend host(s)` : "",
         usesNativeMessaging ? "native-messaging broker client" : "",
         usesDownloads ? "downloads writer (appex granted ~/Downloads)" : "",
+        "your hooks (ViaductNativeHooks.swift)",
       ].filter(Boolean).join(" + ");
       ok(`Native handler wired: ${roles}`);
       if (usesNativeMessaging) {
@@ -489,6 +497,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         warn("Native messaging needs the companion app's native host installed. The extension starts its container app (which hosts the broker) when it needs it, and the app quits with Safari.");
       }
     }
+    finishProject(previous, xcodeproj);
 
     if (opts.openXcode) {
       const o = run("/usr/bin/open", ["-a", "Xcode", xcodeproj]);

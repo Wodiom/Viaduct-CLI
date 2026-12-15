@@ -123,7 +123,7 @@ The flags you'll use most:
 | `--ci` | Clean-copy resources (safe for CI and TestFlight) |
 | `--strict` | Treat warnings as blocking (CI gate) |
 | `--min-safari <ver>` | Minimum Safari version (default `15.4`) |
-| `-o, --output <dir>` | Output directory (default `./<AppName>_Safari`) |
+| `-o, --output <dir>` | Output directory (default `./<AppName>_Safari`). Re-running into it keeps your own files in the Xcode project, `ViaductNativeHooks.swift` included |
 | `--uninstall <name>` | Remove an installed app and unregister it |
 | `--doctor` | Check the Xcode toolchain and list paired devices |
 
