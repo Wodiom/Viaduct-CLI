@@ -146,7 +146,7 @@ function crxPublicKeyBase64(crxPath: string): string | undefined {
  * Resolve the directory that actually contains manifest.json.
  * Many zips wrap the extension in a single top-level folder.
  */
-function resolveExtensionRoot(dir: string): string {
+export function resolveExtensionRoot(dir: string): string {
   if (existsSync(join(dir, "manifest.json"))) return dir;
   const entries = readdirSync(dir).filter((e) => !e.startsWith("__MACOSX") && e !== ".DS_Store");
   const subdirs = entries.filter((e) => {

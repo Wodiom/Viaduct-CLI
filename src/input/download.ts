@@ -1,4 +1,4 @@
-import { get as httpsGet } from "node:https";
+import { get as httpsGet, request as httpsRequest } from "node:https";
 import { get as httpGetPlain } from "node:http";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -37,6 +37,78 @@ export function extractStoreId(url: string): string | undefined {
     if (EXT_ID_RE.test(segments[i])) return segments[i];
   }
   return undefined;
+}
+
+/** Pull the 32-char extension ID out of a Microsoft Edge Add-ons detail URL
+ * (https://microsoftedge.microsoft.com/addons/detail/<slug>/<id>). */
+export function extractEdgeId(url: string): string | undefined {
+  try {
+    const u = new URL(url);
+    if (u.hostname.toLowerCase() !== "microsoftedge.microsoft.com") return undefined;
+    const segments = u.pathname.split("/").filter(Boolean);
+    if (segments[0]?.toLowerCase() !== "addons") return undefined;
+    for (let i = segments.length - 1; i >= 0; i--) {
+      if (EXT_ID_RE.test(segments[i])) return segments[i];
+    }
+  } catch {
+    // not a URL
+  }
+  return undefined;
+}
+
+// Opera slugs are lowercase words joined by dashes (e.g. "reader-view-2").
+const OPERA_SLUG_RE = /^[a-z0-9][a-z0-9._-]*$/i;
+
+/** Pull the slug out of an Opera add-ons detail URL
+ * (https://addons.opera.com/<lang>/extensions/details/<slug>/). */
+export function extractOperaSlug(url: string): string | undefined {
+  try {
+    const u = new URL(url);
+    if (u.hostname.toLowerCase() !== "addons.opera.com") return undefined;
+    const segments = u.pathname.split("/").filter(Boolean);
+    const at = segments.indexOf("details");
+    if (at < 1 || segments[at - 1] !== "extensions") return undefined;
+    const slug = segments[at + 1];
+    if (slug && OPERA_SLUG_RE.test(slug)) return slug;
+  } catch {
+    // not a URL
+  }
+  return undefined;
+}
+
+// Edge's on-demand redirect endpoint sends the CRX over plain http, which the
+// downloader refuses. The update service's JSON protocol answers with an https
+// codebase for the same package, so ask it instead.
+export const EDGE_UPDATE_ENDPOINT = "https://edge.microsoft.com/extensionwebstorebase/v1/crx";
+
+/** Body of an Omaha 3.1 update check for one Edge extension. */
+export function edgeUpdateRequest(id: string): string {
+  return JSON.stringify({
+    request: { protocol: "3.1", acceptformat: "crx3", app: [{ appid: id, updatecheck: {} }] },
+  });
+}
+
+/** Pull the https CRX URL out of an Edge update response (which starts with
+ * the anti-JSON-hijacking prefix `)]}'`). */
+export function edgeCodebase(body: string): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body.replace(/^\)\]\}'\s*/, ""));
+  } catch {
+    return undefined;
+  }
+  const app = (parsed as { response?: { app?: unknown[] } })?.response?.app?.[0] as
+    | { updatecheck?: { urls?: { url?: { codebase?: string }[] } } }
+    | undefined;
+  for (const u of app?.updatecheck?.urls?.url ?? []) {
+    if (typeof u?.codebase === "string" && u.codebase.startsWith("https://")) return u.codebase;
+  }
+  return undefined;
+}
+
+/** Opera serves the CRX directly from a per-slug download path. */
+export function operaDownloadEndpoint(slug: string): string {
+  return `https://addons.opera.com/extensions/download/${encodeURIComponent(slug)}/`;
 }
 
 // Google's CRX endpoint gates responses on prodversion: an extension whose
@@ -199,12 +271,28 @@ function save(buffer: Buffer, url: string, contentType: string, scratchDir: stri
 }
 
 /**
- * Download an extension from a Chrome Web Store URL or a direct .crx/.zip URL.
+ * Download an extension from a Chrome Web Store, Edge Add-ons or Opera add-ons\n * URL, or a direct .crx/.zip URL.
  * Returns the local path to the saved archive (for extractExtension).
  */
 export async function downloadExtension(url: string, scratchDir: string): Promise<string> {
   const storeId = extractStoreId(url);
   if (storeId) return downloadFromStore(storeId, scratchDir);
+  const edgeId = extractEdgeId(url);
+  if (edgeId) return downloadFromEdge(edgeId, scratchDir);
+  if (/microsoftedge\.microsoft\.com\/addons/i.test(url)) {
+    throw new Error(
+      `Could not find a 32-char extension ID in the Edge Add-ons URL.\n` +
+        `Expected something like https://microsoftedge.microsoft.com/addons/detail/<name>/<id>`,
+    );
+  }
+  const operaSlug = extractOperaSlug(url);
+  if (operaSlug) return downloadStorePackage(operaDownloadEndpoint(operaSlug), `Opera add-on ${operaSlug}`, scratchDir);
+  if (/addons\.opera\.com\/.*extensions\/details/i.test(url)) {
+    throw new Error(
+      `Could not find an extension name in the Opera add-ons URL.\n` +
+        `Expected something like https://addons.opera.com/en/extensions/details/<name>/`,
+    );
+  }
   if (/chromewebstore\.google\.com|chrome\.google\.com\/webstore/i.test(url)) {
     throw new Error(
       `Could not find a 32-char extension ID in the store URL.\n` +
@@ -220,6 +308,64 @@ export async function downloadExtension(url: string, scratchDir: string): Promis
     throw new Error(`Downloaded an empty response from ${url} (no extension package returned).`);
   }
   return save(buffer, url, contentType, scratchDir);
+}
+
+async function downloadFromEdge(id: string, scratchDir: string): Promise<string> {
+  const codebase = edgeCodebase(await postJson(EDGE_UPDATE_ENDPOINT, edgeUpdateRequest(id)));
+  if (!codebase) {
+    throw new Error(
+      `Edge Add-ons returned no downloadable package for extension ${id} ` +
+        `(delisted, region-blocked, or the id is wrong).\n` +
+        `Download the .crx manually and pass the local file path instead.`,
+    );
+  }
+  return downloadStorePackage(codebase, `Edge Add-ons extension ${id}`, scratchDir);
+}
+
+/** POST a small JSON body and return the response text (update-check replies
+ * are a few KB; anything near the cap is not one). */
+function postJson(url: string, body: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(
+      url,
+      { method: "POST", headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) } },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status < 200 || status >= 300) {
+          res.resume();
+          reject(new Error(`HTTP ${status} fetching ${url}`));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (c: Buffer) => {
+          total += c.length;
+          if (total > 1024 * 1024) {
+            req.destroy(new Error(`Update response too large from ${url}`));
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+        res.on("error", reject);
+      },
+    );
+    req.setTimeout(TIMEOUT_MS, () => req.destroy(new Error(`No data for ${TIMEOUT_MS}ms fetching ${url}`)));
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+/** Fetch a single store endpoint; magic bytes decide CRX vs ZIP. */
+async function downloadStorePackage(endpoint: string, what: string, scratchDir: string): Promise<string> {
+  const { buffer, contentType } = await httpGet(endpoint);
+  if (buffer.length < 4) {
+    throw new Error(
+      `The store returned no downloadable package for ${what}.\n` +
+        `Download the .crx manually and pass the local file path instead.`,
+    );
+  }
+  return save(buffer, "", contentType, scratchDir);
 }
 
 /** Fetch a store extension by ID, claiming a newer Chrome on each attempt. The

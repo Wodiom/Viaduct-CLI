@@ -128,5 +128,5 @@ test("applyDnr rewrites a static ruleset and reports the drop", () => {
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "rules.json"), "utf-8")).map((r) => r.id), [1]);
   const note = notes.find((n) => n.startsWith("Dropped 1 modifyHeaders"));
   assert.ok(note, `expected a drop note, got ${JSON.stringify(notes)}`);
-  assert.match(note, /never applies them/);
+  assert.match(note, /never applies header rules/);
 });

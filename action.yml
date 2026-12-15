@@ -1,0 +1,142 @@
+name: Viaduct Safari compatibility
+description: Check a Chrome extension for Safari Web Extension compatibility with viaduct --analyze, and fail pull requests only on new issues.
+author: Wodiom
+branding:
+  icon: compass
+  color: blue
+
+inputs:
+  path:
+    description: The extension to check, relative to the workspace. An unpacked directory, .zip, .crx or .xpi.
+    required: false
+    default: "."
+  baseline:
+    description: An earlier `viaduct --analyze --json` report. When set, only issues it doesn't list fail the check.
+    required: false
+    default: ""
+  strict:
+    description: Count warnings as blocking too (viaduct --strict).
+    required: false
+    default: "false"
+  version:
+    description: The @wodiom/viaduct version to install from npm.
+    required: false
+    default: latest
+  comment:
+    description: On pull requests, post the summary as a comment and update that comment on later runs. The token needs pull-requests write permission.
+    required: false
+    default: "false"
+  token:
+    description: Token used to post the pull request comment.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  report:
+    description: Path of the JSON report viaduct wrote, empty when it exited before writing one.
+    value: ${{ steps.analyze.outputs.report }}
+  exit-code:
+    description: viaduct's exit code. 0 passed, 1 blocking issues (or a failed analysis), 2 a usage error such as a bad baseline.
+    value: ${{ steps.analyze.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the runner
+      shell: bash
+      run: |
+        if [ "$RUNNER_OS" != "macOS" ]; then
+          echo "::error title=viaduct needs macOS::viaduct only runs on macOS (the npm package is os: darwin). Run this job on a macOS runner, e.g. runs-on: macos-latest."
+          exit 1
+        fi
+        if ! command -v node >/dev/null 2>&1; then
+          echo "::error title=viaduct needs Node.js::No node on PATH. Add actions/setup-node with Node 18 or later before this step."
+          exit 1
+        fi
+
+    - name: Install viaduct
+      id: install
+      shell: bash
+      env:
+        VIADUCT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        # One directory per use of the action, so two checks in one job don't
+        # overwrite each other's report.
+        dir="$(mktemp -d "$RUNNER_TEMP/viaduct-XXXXXX")"
+        npm install --prefix "$dir" --no-save --no-audit --no-fund --loglevel=error "@wodiom/viaduct@$VIADUCT_VERSION"
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+        echo "bin=$dir/node_modules/@wodiom/viaduct/dist/cli.js" >> "$GITHUB_OUTPUT"
+
+    - name: Analyze
+      id: analyze
+      shell: bash
+      env:
+        VIADUCT_BIN: ${{ steps.install.outputs.bin }}
+        VIADUCT_DIR: ${{ steps.install.outputs.dir }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        SUMMARY_SCRIPT: ${{ github.action_path }}/action/summary.mjs
+      run: |
+        set -uo pipefail
+        report="$VIADUCT_DIR/report.json"
+        args=("$INPUT_PATH" --analyze --json --report "$report")
+        if [ -n "$INPUT_BASELINE" ]; then args+=(--baseline "$INPUT_BASELINE"); fi
+        if [ "$INPUT_STRICT" = "true" ]; then args+=(--strict); fi
+
+        # The runner's bash has -e on; keep viaduct's exit code for the last step
+        # so the summary and the comment are written first.
+        code=0
+        node "$VIADUCT_BIN" "${args[@]}" > "$VIADUCT_DIR/stdout.json" 2> "$VIADUCT_DIR/stderr.log" || code=$?
+        cat "$VIADUCT_DIR/stderr.log" >&2
+
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        if [ -f "$report" ]; then echo "report=$report" >> "$GITHUB_OUTPUT"; else echo "report=" >> "$GITHUB_OUTPUT"; fi
+
+        node "$SUMMARY_SCRIPT" --report "$report" --stdout "$VIADUCT_DIR/stdout.json" --stderr "$VIADUCT_DIR/stderr.log" \
+          --exit-code "$code" --path="$INPUT_PATH" --strict="$INPUT_STRICT" > "$VIADUCT_DIR/summary.md"
+        cat "$VIADUCT_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Comment on the pull request
+      if: inputs.comment == 'true' && github.event.pull_request.number
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        VIADUCT_DIR: ${{ steps.install.outputs.dir }}
+      run: |
+        set -uo pipefail
+        export GH_HOST="${GITHUB_SERVER_URL#https://}"
+        summary="$VIADUCT_DIR/summary.md"
+        marker="$(head -n 1 "$summary")"
+        node -e 'process.stdout.write(JSON.stringify({ body: require("node:fs").readFileSync(process.argv[1], "utf8") }))' "$summary" > "$VIADUCT_DIR/comment.json"
+
+        post() {
+          local existing
+          existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq '.[] | [(.id | tostring), (.body | split("\n") | .[0])] | @tsv' \
+            | awk -F'\t' -v m="$marker" '$2 == m { print $1; exit }')" || return 1
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" --input "$VIADUCT_DIR/comment.json" > /dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --input "$VIADUCT_DIR/comment.json" > /dev/null
+          fi
+        }
+        # Pull requests from forks get a read-only token; the job summary still
+        # has the result, so a comment that can't be posted isn't a failure.
+        if ! post; then
+          echo "::warning title=viaduct comment not posted::Could not post the pull request comment. The token needs pull-requests: write (forks get a read-only token). The job summary has the result."
+        fi
+
+    - name: Result
+      shell: bash
+      env:
+        CODE: ${{ steps.analyze.outputs.exit-code }}
+      run: |
+        case "$CODE" in
+          0) exit 0 ;;
+          1) echo "::error title=Safari compatibility::viaduct found blocking issues (see the job summary)." ;;
+          *) echo "::error title=Safari compatibility::viaduct exited with code $CODE (see the log above)." ;;
+        esac
+        exit "$CODE"

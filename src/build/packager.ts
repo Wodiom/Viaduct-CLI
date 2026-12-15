@@ -1175,7 +1175,7 @@ function keepAppOpenFromSetupButton(appDir: string): void {
   }
 }
 
-function pickScheme(xcodeproj: string, appName: string, platforms: Platforms): string | null {
+export function pickScheme(xcodeproj: string, appName: string, platforms: Platforms): string | null {
   const res = run("xcodebuild", ["-project", xcodeproj, "-list", "-json"]);
   if (res.code !== 0) return null;
   let schemes: string[] = [];
@@ -1236,7 +1236,7 @@ export interface XcodeBuildResult {
 
 /** xcodebuild into `derived`. The dir goes with the process if a cancel exits mid-build,
  *  since the caller only learns its path once the build returns. */
-async function runXcodebuild(args: string[], derived: string): Promise<RunResult> {
+export async function runXcodebuild(args: string[], derived: string): Promise<RunResult> {
   const keep = removeOnExit(derived);
   try {
     return await runKillable("xcodebuild", args);
