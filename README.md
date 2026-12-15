@@ -119,6 +119,7 @@ The flags you'll use most:
 | `--ipa <file.ipa>` | With `--platforms ios`: write a signed `.ipa` instead of installing |
 | `--analyze` | Report issues without converting; add `--json` for JSON |
 | `--temp-load` | Stage only, for Safari 18's "Add Temporary Extension" |
+| `--watch` | With an extension folder: re-convert on every change until Ctrl-C |
 | `--no-build` | Generate the Xcode project but don't build it |
 | `--ci` | Clean-copy resources (safe for CI and TestFlight) |
 | `--strict` | Treat warnings as blocking (CI gate) |

@@ -407,6 +407,12 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       }
     }
 
+    if (opts.stageOnly) {
+      result.success = true;
+      printIssues(issues);
+      return result;
+    }
+
     if (opts.tempLoadOnly) {
       const notes = writeTempLoadInstructions(stageDir);
       ok(`Safari 18+ temp-load ready. See ${notes}`);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,7 +19,8 @@ import { classifyIosError, buildResult, writeResult, type ResultInput } from "./
 import { readProvision, type Provision } from "./build/provision.js";
 import { isUrl, downloadExtension } from "./input/download.js";
 import { readDebugLog, formatDebugLog } from "./runtime/debug-logs.js";
-import type { Platforms } from "./types.js";
+import { watchExtension } from "./watch.js";
+import type { ConvertOptions, ConvertResult, Platforms } from "./types.js";
 
 // Option keys a config file may set. Mirrors the long-flag names in parseArgs so
 // a viaduct.config.json reads exactly like the CLI: { "bundle-id": "...", "team": "auto" }.
@@ -153,8 +154,13 @@ OPTIONS
       --browser safari      Accepted so viaduct 2 command lines keep working. Firefox
                             conversion moved to lavaduct (npm install -g @wodiom/lavaduct).
       --ci                  Clean-copy resources into the project (CI/TestFlight-safe).
-                            Default symlinks resources instead, for live dev edits.
+                            Default references the staged files in place; the app still
+                            needs a rebuild to pick up an edit (--watch does both).
       --temp-load           Stage only, for Safari 18 "Add Temporary Extension…" (no Xcode)
+      --watch               With an extension directory: convert, then keep watching it and
+                            re-run on every change (restage only with --temp-load or for a
+                            content edit under --no-build; rebuild/reinstall for a build).
+                            Ctrl-C to stop
       --zip                 Also emit a distributable .zip of the staged extension
       --clean               Wipe the output directory before staging (drop stale leftovers)
       --no-build            Generate the Xcode project but do not run xcodebuild
@@ -450,6 +456,7 @@ async function main(): Promise<void> {
         platforms: { type: "string", default: "macos" },
         ci: { type: "boolean", default: false },
         "temp-load": { type: "boolean", default: false },
+        watch: { type: "boolean", default: false },
         zip: { type: "boolean", default: false },
         clean: { type: "boolean", default: false },
         "no-build": { type: "boolean", default: false },
@@ -569,6 +576,27 @@ async function main(): Promise<void> {
   if (!["all", "macos", "ios"].includes(platforms)) {
     fail(`Invalid --platforms "${platforms}". Use all | macos | ios.`);
     process.exit(2);
+  }
+
+  // --watch re-converts the directory it watches: one input, a directory the user
+  // edits. An archive or a URL has nothing to watch.
+  if (values.watch) {
+    if (values.analyze) {
+      fail("--watch re-converts on every change; --analyze only reports. Pass one or the other.");
+      process.exit(2);
+    }
+    if (inputs.length !== 1) {
+      fail("--watch takes a single extension directory; omit it for batch runs.");
+      process.exit(2);
+    }
+    if (isUrl(inputs[0]) || (existsSync(inputs[0]) && !statSync(inputs[0]).isDirectory())) {
+      fail(`--watch needs an unpacked extension directory to watch (got "${inputs[0]}"). Unpack the archive and point viaduct at the folder.`);
+      process.exit(2);
+    }
+    if (values.result !== undefined) {
+      fail("--result describes one install; omit it with --watch.");
+      process.exit(2);
+    }
   }
 
   if (values.install && (values["no-build"] || values["temp-load"])) {
@@ -847,6 +875,9 @@ async function main(): Promise<void> {
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
+  // The single conversion --watch starts from, and what it re-runs.
+  let watchedOptions: ConvertOptions | undefined;
+  let watchedResult: ConvertResult | undefined;
   for (const input of inputs) {
     if (batch) console.error(`\n${color("bold", `── ${basename(input)} ──`)}`);
 
@@ -885,7 +916,7 @@ async function main(): Promise<void> {
 
     let result;
     try {
-      result = await convert({
+      result = await convert(watchedOptions = {
         input: localInput,
         output: values.output,
         bundleId: values["bundle-id"],
@@ -923,10 +954,11 @@ async function main(): Promise<void> {
     } catch (e) {
       fail((e as Error).message);
       report({ device, failure: { kind: "other", error: (e as Error).message } });
-      if (!batch) process.exit(1);
+      if (!batch && !values.watch) process.exit(1);
       anyFailed = true;
       continue;
     }
+    watchedResult = result;
 
     let verifyFailed = false;
     let deviceProvision: Provision | null = null;
@@ -1067,6 +1099,12 @@ async function main(): Promise<void> {
     const n = inputs.length;
     if (anyFailed) fail(`Batch finished with failures (${n} input(s)). See messages above.`);
     else ok(color("bold", `Batch complete: ${n} extension(s).`));
+  }
+  // A failed first conversion still starts the watch: the edit that fixes it
+  // triggers a full conversion. Only a signal (exit 130) or a watcher error ends it.
+  if (values.watch && watchedOptions) {
+    process.exitCode = await watchExtension({ convertOptions: watchedOptions, initial: watchedResult });
+    return;
   }
   // process.exit() truncates pending async stdout writes (a piped --analyze
   // --json payload is exactly that); set the code and let the process drain.
