@@ -29,6 +29,8 @@ const CASES = [
   ["--test for iOS", ["x.zip", "--test", "--platforms", "ios"], /use --platforms macos or all\./],
   ["--test with --install", ["x.zip", "--test", "--install"], /remove --install/],
   ["--test with --no-shim", ["x.zip", "--test", "--no-shim"], /through the shim's debug bridge; remove --no-shim\./],
+  ["--test with --archive", ["x.zip", "--test", "--archive"], /--test runs the dev build in Safari Technology Preview; remove --archive\./],
+  ["--test with --watch", [".", "--test", "--watch"], /--test runs once, after one build; remove --watch\./],
   ["a non-web --test-url", ["x.zip", "--test", "--test-url", "file:///etc/hosts"], /Invalid --test-url "file:\/\/\/etc\/hosts"\. Use an http:\/\/ or https:\/\/ URL\./],
   ["an unparseable --test-url", ["x.zip", "--test", "--test-url", "example.com"], /Invalid --test-url "example\.com"/],
   ["one bad --test-url among good ones", ["x.zip", "--test", "--test-url", "https://a.example/", "--test-url", "ftp://b.example/"], /Invalid --test-url "ftp:\/\/b\.example\/"/],

@@ -799,6 +799,14 @@ async function main(): Promise<void> {
       fail("--test drives the extension through the shim's debug bridge; remove --no-shim.");
       process.exit(2);
     }
+    if (archiveMode) {
+      fail(`--test runs the dev build in Safari Technology Preview; remove ${values.archive ? "--archive" : "--export"}.`);
+      process.exit(2);
+    }
+    if (values.watch) {
+      fail("--test runs once, after one build; remove --watch.");
+      process.exit(2);
+    }
     for (const u of values["test-url"] ?? []) {
       let scheme = "";
       try { scheme = new URL(u).protocol; } catch {}
