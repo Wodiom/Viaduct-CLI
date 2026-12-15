@@ -122,6 +122,7 @@ The flags you'll use most:
 | `--no-build` | Generate the Xcode project but don't build it |
 | `--ci` | Clean-copy resources (safe for CI and TestFlight) |
 | `--strict` | Treat warnings as blocking (CI gate) |
+| `--baseline <file>` | With `--analyze`: fail only on issues an earlier `--analyze --json` report doesn't list |
 | `--min-safari <ver>` | Minimum Safari version (default `15.4`) |
 | `-o, --output <dir>` | Output directory (default `./<AppName>_Safari`) |
 | `--uninstall <name>` | Remove an installed app and unregister it |
@@ -131,6 +132,11 @@ The flags you'll use most:
 full list, plus [installing on a Mac](docs/guide.md#installing-a-built-app),
 [team signing](docs/guide.md#persisting-across-safari-restarts-team-signing) and
 [installing on an iPhone or iPad](docs/guide.md#installing-on-an-iphone-or-ipad).
+
+To check an extension's Safari compatibility on every pull request, use the
+GitHub Action, `uses: Wodiom/Viaduct-CLI@v3` on a macOS runner. The wiki's
+[GitHub Action](https://github.com/Wodiom/Viaduct-CLI/wiki/GitHub-Action) page
+has an example workflow.
 
 ## Tested extensions
 
