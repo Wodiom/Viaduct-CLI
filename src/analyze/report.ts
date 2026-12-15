@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Issue, Manifest, Severity } from "../types.js";
 import { color } from "../util.js";
+import type { BaselineComparison } from "./baseline.js";
 
 /**
  * Human-readable list of what transformManifest() changed, original → transformed.
@@ -85,9 +86,25 @@ const HUE: Record<Severity, "red" | "yellow" | "blue"> = { error: "red", warning
 // When `strict` is provided, append a convertible/blocking verdict line matching the
 // markdown report and the exit code, so `--analyze` terminal output agrees with both
 // and --strict has a visible effect. Omit it (mid-pipeline convert calls) for no verdict.
-export function printIssues(issues: Issue[], strict?: boolean): void {
+// With a `baseline` comparison each issue is tagged [new] or [baseline], the fixed ones
+// are listed, and the verdict counts only new issues, as the --baseline exit code does.
+export function printIssues(issues: Issue[], strict?: boolean, baseline?: BaselineComparison): void {
+  const fresh = baseline ? new Set(baseline.newIssues) : undefined;
   const verdict = () => {
     if (strict === undefined) return;
+    if (baseline) {
+      if (baseline.fixed.length > 0) {
+        console.log(`\n${color("green", `Fixed since the baseline (${baseline.fixed.length})`)}`);
+        for (const f of baseline.fixed) console.log(`  • [${f.category}]${f.file ? color("dim", ` ${f.file}`) : ""} ${f.message}`);
+      }
+      const blocking = countBlocking(baseline.newIssues, strict);
+      console.log(
+        blocking === 0
+          ? color("green", `\nNo new blocking issues (${baseline.knownIssues.length} known from the baseline).`)
+          : color("red", `\n${blocking} new blocking issue(s) not in the baseline${strict ? " (--strict: warnings count as blocking)" : ""}.`),
+      );
+      return;
+    }
     const blocking = countBlocking(issues, strict);
     console.log(
       blocking === 0
@@ -121,7 +138,8 @@ export function printIssues(issues: Issue[], strict?: boolean): void {
         : i.autoFixed
         ? color("green", " [auto-fixed]")
         : "";
-      console.log(`  • [${i.category}]${loc}${badge}`);
+      const origin = fresh ? (fresh.has(i) ? color("yellow", " [new]") : color("dim", " [baseline]")) : "";
+      console.log(`  • [${i.category}]${loc}${badge}${origin}`);
       console.log(`    ${i.message}`);
       if (i.fix && !i.autoFixed) console.log(color("dim", `    fix: ${i.fix}`));
       else if (i.fix && i.autoFixed) console.log(color("dim", `    ${i.fix}`));
@@ -159,6 +177,8 @@ export interface ReportMeta {
   manifestChanges?: string[];
   /** --strict: count warnings as blocking, so the status matches the exit code. */
   strict?: boolean;
+  /** --baseline: tag new issues, list fixed ones, and gate the status on new issues only. */
+  baseline?: BaselineComparison;
 }
 
 /** Build the Markdown conversion report as a string (no I/O). */
@@ -174,13 +194,20 @@ export function buildReportMarkdown(meta: ReportMeta, issues: Issue[]): string {
 
   // Blocking = unresolved errors (auto-fixed ones don't block); same gate the
   // converter and --analyze use, so the verdict here agrees with the exit code.
-  const blocking = countBlocking(issues, meta.strict);
+  const { baseline } = meta;
+  const blocking = countBlocking(baseline ? baseline.newIssues : issues, meta.strict);
   // Mirror the terminal verdict's wording: under --strict the blocking count
   // includes promoted warnings, so calling them all "error(s)" contradicts the
   // per-severity counts a few lines below.
-  const status = blocking === 0
+  const strictNote = meta.strict ? " (--strict: warnings count as blocking)" : "";
+  const status = baseline
+    ? blocking === 0
+      ? `No new blocking issues (${baseline.knownIssues.length} known from the baseline)`
+      : `${blocking} new blocking issue(s) not in the baseline${strictNote}`
+    : blocking === 0
     ? "Convertible, no blocking issues"
-    : `${blocking} blocking issue(s)${meta.strict ? " (--strict: warnings count as blocking)" : ""}. Use --force to convert anyway`;
+    : `${blocking} blocking issue(s)${strictNote}. Use --force to convert anyway`;
+  const fresh = baseline ? new Set(baseline.newIssues) : undefined;
 
   const lines: string[] = [
     `# Conversion report: ${meta.name}`,
@@ -214,9 +241,16 @@ export function buildReportMarkdown(meta: ReportMeta, issues: Issue[]): string {
     for (const i of group) {
       const loc = i.file ? ` \`${i.file}${i.line ? `:${i.line}` : ""}\`` : "";
       const tag = i.shimmed ? " _(shimmed, handled at runtime)_" : i.autoFixed ? " _(auto-fixed)_" : "";
-      lines.push(`- **[${i.category}]**${loc}${tag}: ${i.message}`);
+      const origin = fresh?.has(i) ? " _(new)_" : "";
+      lines.push(`- **[${i.category}]**${loc}${tag}${origin}: ${i.message}`);
       if (i.fix) lines.push(`  - ${i.autoFixed ? "" : "fix: "}${i.fix}`);
     }
+    lines.push("");
+  }
+
+  if (baseline && baseline.fixed.length > 0) {
+    lines.push(`## Fixed since the baseline (${baseline.fixed.length})`, "");
+    for (const f of baseline.fixed) lines.push(`- **[${f.category}]**${f.file ? ` \`${f.file}\`` : ""}: ${f.message}`);
     lines.push("");
   }
 
