@@ -12,6 +12,7 @@ import { applyOAuthBridge, deriveChromeId } from "./runtime/oauth-bridge.js";
 import { applyDnr } from "./manifest/dnr.js";
 import { synthesizePlaceholderIcons } from "./input/icons.js";
 import { writeTempLoadInstructions } from "./build/tempload.js";
+import { wireSmokeTest, testBundleId } from "./build/smoke.js";
 import { installToSafari } from "./build/installer.js";
 import { installOnDevice } from "./build/ios-device.js";
 import {
@@ -105,7 +106,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     }
 
     const appName = deriveAppName(opts.appName ?? result.extensionName);
-    const bundleId = opts.bundleId ?? defaultBundleId(appName);
+    const bundleId = opts.bundleId ?? (opts.smokeTest ? testBundleId(appName) : defaultBundleId(appName));
     result.resolvedBundleId = bundleId;
 
     const outputDir = resolve(opts.output ?? join(process.cwd(), `${appName}_Safari`));
@@ -235,13 +236,13 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
 
     let shimFile: string | undefined;
     let polyfillFile: string | undefined;
+    // A --debug build also carries the RPC bridge (debug-rpc.js). Its token is
+    // minted per conversion and written next to the report, so only a page
+    // that reads it off this machine can drive the extension.
+    const debugRpcToken = opts.generateShim && opts.debug ? randomBytes(16).toString("hex") : undefined;
     if (opts.generateShim) {
       polyfillFile = writePolyfill(stageDir);
       if (polyfillFile) ok("Bundled webextension-polyfill (browser.* promises on all browsers)");
-      // A --debug build also carries the RPC bridge (debug-rpc.js). Its token is
-      // minted per conversion and written next to the report, so only a page
-      // that reads it off this machine can drive the extension.
-      const debugRpcToken = opts.debug ? randomBytes(16).toString("hex") : undefined;
       // The query the panel page gets when Safari opens it as a popover: the one the
       // extension itself uses for the page's standalone-window form, read off the
       // bundle, unless --panel-query says otherwise.
@@ -281,6 +282,13 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       minSafariVersion: opts.minSafariVersion,
       cdpShim: needsCdpShim,
     });
+
+    // --test: mark the extension's own content scripts and make every page and the
+    // background reachable, before viaduct adds content scripts of its own.
+    if (opts.smokeTest && shimFile && debugRpcToken) {
+      const w = wireSmokeTest(stageDir, transformed, { shimFile, polyfillFile, token: debugRpcToken });
+      ok(`Test build: ${w.marked} content script(s) marked, a probe on every page${w.background === "added" ? ", a background added (the extension has none)" : ""}`);
+    }
 
     // Safari re-evaluates a document_end/idle content-script group a second time into the
     // same isolated world (about:blank/srcdoc subframes on all_frames pages), which throws

@@ -94,6 +94,10 @@ export interface ConvertOptions {
   /** Emit the shim with debug tracing enabled and the persistent ring-buffer
    *  logger installed (viaduct --debug). Dev builds only. */
   debug?: boolean;
+  /** viaduct --test: build for the Safari Technology Preview test run. Marks the
+   *  extension's content scripts, adds a probe content script on every page and
+   *  defaults the bundle id under com.viaduct.test. Needs `debug`. */
+  smokeTest?: boolean;
   /** Query string written into the side-panel page's URL when Safari opens it
    *  (`mode=window`). Chrome opens a side panel with no query; an extension that
    *  branches on one its own code adds (a detached "window" mode of the panel) can

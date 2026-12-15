@@ -18,6 +18,8 @@ import { classifyIosError, buildResult, writeResult, type ResultInput } from "./
 import { readProvision, type Provision } from "./build/provision.js";
 import { isUrl, downloadExtension } from "./input/download.js";
 import { readDebugLog, formatDebugLog } from "./runtime/debug-logs.js";
+import { DEBUG_RPC_TOKEN_FILENAME } from "./runtime/shim.js";
+import { runSmokeTest, printSmokeReport, smokeJson, findTechnologyPreview, technologyPreviewRunning, STP_RUNNING_MESSAGE, DEFAULT_TEST_URL } from "./build/smoke.js";
 import type { Platforms } from "./types.js";
 
 // Option keys a config file may set. Mirrors the long-flag names in parseArgs so
@@ -28,7 +30,7 @@ const CONFIG_KEYS = [
   "output", "bundle-id", "app-name", "min-safari", "platforms", "ci",
   "zip", "no-build", "open-xcode", "install", "install-dir",
   "no-safari-restart", "background-launch", "team", "no-shim", "no-oauth-bridge", "keep-module",
-  "panel-query", "page-script", "force", "strict", "verify", "clean", "debug",
+  "panel-query", "page-script", "force", "strict", "verify", "clean", "debug", "test",
 ] as const;
 
 // Boolean-typed config keys (mirror the `type: "boolean"` entries in parseArgs). A
@@ -36,7 +38,7 @@ const CONFIG_KEYS = [
 // JS and would silently flip the flag ON. The rest are string-typed.
 const BOOLEAN_CONFIG_KEYS = new Set<string>([
   "ci", "zip", "no-build", "open-xcode", "install", "no-safari-restart",
-  "background-launch", "no-shim", "no-oauth-bridge", "keep-module", "force", "strict", "verify", "clean", "debug",
+  "background-launch", "no-shim", "no-oauth-bridge", "keep-module", "force", "strict", "verify", "clean", "debug", "test",
 ]);
 
 // Config keys that also have a short CLI alias. Used to detect "the user typed it on
@@ -205,12 +207,22 @@ OPTIONS
                             storage.local under __viaduct_debug_log__ — read it live from
                             any extension console or afterwards with --logs. Dev builds
                             only; never ship a --debug conversion.
+      --test                After the build, run the extension in a hidden Safari Technology
+                            Preview: open each --test-url in a background tab and report
+                            whether the background started, which content scripts injected
+                            on each page, and the uncaught errors and console.error calls
+                            from extension contexts. Exits 1 when anything failed. Builds
+                            with --debug under bundle id com.viaduct.test.<app> (unless
+                            --bundle-id), team-signed, and unregisters it afterwards.
+                            Never touches Safari itself; STP must not be running.
+      --test-url <url>      With --test, a page to open (repeatable; default ${DEFAULT_TEST_URL})
       --force               Convert despite blocking errors
       --strict              Treat warnings as blocking too (CI gate). With --analyze,
                             exit 1 if any warning/error is present.
       --analyze             Analyze and report only (also previews the manifest rewrites)
       --json                With --analyze, print a machine-readable JSON report.
-                            With --devices, print the device list as JSON
+                            With --devices, print the device list as JSON.
+                            With --test, print the test result as JSON (stdout holds only it)
       --report <file>       With --analyze, also write the report to <file> (.json if --json, else Markdown)
       --config <file>       Load defaults from <file> (default: ./viaduct.config.json if present).
                             JSON keyed by long-flag name; CLI flags override it.
@@ -446,6 +458,8 @@ async function main(): Promise<void> {
         "panel-query": { type: "string" },
         "page-script": { type: "string" },
         debug: { type: "boolean", default: false },
+        test: { type: "boolean", default: false },
+        "test-url": { type: "string", multiple: true },
         logs: { type: "string" },
         force: { type: "boolean", default: false },
         strict: { type: "boolean", default: false },
@@ -623,6 +637,41 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
+  if (values["test-url"] !== undefined && !values.test) {
+    fail("--test-url picks the pages for --test; add --test.");
+    process.exit(2);
+  }
+  if (values.test) {
+    if (values.analyze) {
+      fail("--test runs the converted build; remove --analyze.");
+      process.exit(2);
+    }
+    if (values["no-build"] || values["temp-load"]) {
+      fail("--test requires a build; remove --no-build / --temp-load.");
+      process.exit(2);
+    }
+    if (platforms === "ios") {
+      fail("--test runs the extension in Safari Technology Preview on this Mac; use --platforms macos or all.");
+      process.exit(2);
+    }
+    if (values.install) {
+      fail("--test registers its own build with Safari Technology Preview and removes it afterwards; remove --install (convert again without --test to install).");
+      process.exit(2);
+    }
+    if (values["no-shim"]) {
+      fail("--test drives the extension through the shim's debug bridge; remove --no-shim.");
+      process.exit(2);
+    }
+    for (const u of values["test-url"] ?? []) {
+      let scheme = "";
+      try { scheme = new URL(u).protocol; } catch {}
+      if (scheme !== "http:" && scheme !== "https:") {
+        fail(`Invalid --test-url "${u}". Use an http:// or https:// URL.`);
+        process.exit(2);
+      }
+    }
+  }
+
   if (values["bundle-id"] !== undefined && !BUNDLE_ID_RE.test(values["bundle-id"])) {
     fail(`Invalid --bundle-id "${values["bundle-id"]}". Use reverse-DNS (e.g. com.example.myext): letters/digits/hyphens, dot-separated, 2+ segments.`);
     process.exit(2);
@@ -638,7 +687,7 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
-  if (values.json && !values.analyze) {
+  if (values.json && !values.analyze && !values.test) {
     fail("--json is only valid with --analyze or --devices.");
     process.exit(2);
   }
@@ -694,15 +743,29 @@ async function main(): Promise<void> {
   // in the app's log pane, and stdout stays clean for --analyze --json.
   info(`viaduct ${pkgVersion()}`);
 
+  if (values.test) {
+    if (!findTechnologyPreview()) {
+      fail("--test runs the extension in Safari Technology Preview, which is not installed. Get it from https://developer.apple.com/safari/resources/");
+      process.exit(1);
+    }
+    // Checked again when the test starts; this saves building for a test that can't run.
+    if (technologyPreviewRunning()) {
+      fail(STP_RUNNING_MESSAGE);
+      process.exit(1);
+    }
+    // With --json the result is the only thing on stdout; the Done block moves to stderr.
+    if (values.json) console.log = console.error;
+  }
+
   // Team detection is the same for every input; do it once up front. Remember
   // whether a team was asked for even after the fallback clears it, so the
   // signature check can tell "ad-hoc because you asked" from "ad-hoc because we
   // gave up" from "ad-hoc even though a team reached xcodebuild".
-  const teamRequested = !values.analyze && (values.team !== undefined || Boolean(values.install));
+  const teamRequested = !values.analyze && (values.team !== undefined || Boolean(values.install) || values.test);
   let team = values.team;
   let teamFallback = false;
   let teamAutoDetected = false;
-  if (!values.analyze && (team === "auto" || (team === undefined && (values.install || iosSigned)))) {
+  if (!values.analyze && (team === "auto" || (team === undefined && (values.install || iosSigned || values.test)))) {
     const detected = detectXcodeTeam();
     if (detected) {
       team = detected;
@@ -719,6 +782,14 @@ async function main(): Promise<void> {
         "No Apple team on this Mac can sign the iOS app, and an iPhone or iPad won't install an unsigned one. " +
           "Sign in to Xcode → Settings → Accounts with your Apple ID, then re-run (or pass --team <TEAMID>)." +
           (values.ipa !== undefined ? " For an .ipa you will sign yourself, add --unsigned." : ""),
+      );
+      process.exit(1);
+    } else if (values.test) {
+      // Safari Technology Preview loads an ad-hoc extension only after Develop → Allow
+      // Unsigned Extensions is ticked by hand, every session.
+      fail(
+        "--test needs a team-signed build, and no Apple team on this Mac can sign. " +
+          "Sign in to Xcode → Settings → Accounts with your Apple ID, then re-run (or pass --team <TEAMID>).",
       );
       process.exit(1);
     } else {
@@ -837,6 +908,10 @@ async function main(): Promise<void> {
       continue;
     }
 
+    // --test --json prints a JSON object even when the conversion fails.
+    const testJsonError = (error: string) => {
+      if (values.test && values.json) process.stdout.write(JSON.stringify({ ok: false, error }, null, 2) + "\n");
+    };
     let result;
     try {
       result = await convert({
@@ -863,7 +938,8 @@ async function main(): Promise<void> {
         zip: values.zip,
         openXcode: values["open-xcode"],
         keepModuleBackground: values["keep-module"],
-        debug: values.debug,
+        debug: values.debug || values.test,
+        smokeTest: values.test,
         panelQuery: values["panel-query"],
         pageScript: values["page-script"] ? resolve(values["page-script"]) : undefined,
         ios: iosDeviceBuild
@@ -876,6 +952,7 @@ async function main(): Promise<void> {
       });
     } catch (e) {
       fail((e as Error).message);
+      testJsonError((e as Error).message);
       report({ device, failure: { kind: "other", error: (e as Error).message } });
       if (!batch) process.exit(1);
       anyFailed = true;
@@ -986,8 +1063,36 @@ async function main(): Promise<void> {
           anyFailed = true;
         }
       }
+
+      if (values.test) {
+        const signedBy = result.signedAdHoc ? undefined : team;
+        if (!result.appPath || !result.stagedPath || !result.resolvedBundleId || !signedBy) {
+          const error = signedBy
+            ? "--test could not run: the build produced no app."
+            : "--test could not run: the build came out ad-hoc signed, which Safari Technology Preview won't load without its unsigned toggle.";
+          fail(error);
+          testJsonError(error);
+          anyFailed = true;
+        } else {
+          const outputDir = dirname(result.stagedPath);
+          const tested = await runSmokeTest({
+            appPath: result.appPath,
+            stagedPath: result.stagedPath,
+            bundleId: result.resolvedBundleId,
+            team: signedBy,
+            token: readFileSync(join(outputDir, DEBUG_RPC_TOKEN_FILENAME), "utf-8").trim(),
+            urls: values["test-url"]?.length ? values["test-url"] : [DEFAULT_TEST_URL],
+          });
+          printSmokeReport(tested.report, tested.browser);
+          if (values.json) {
+            process.stdout.write(smokeJson(tested, { extension: result.extensionName, bundleId: result.resolvedBundleId, appPath: result.appPath }) + "\n");
+          }
+          if (!tested.report.ok) anyFailed = true;
+        }
+      }
     } else {
       fail("Conversion did not complete. See messages above.");
+      testJsonError("Conversion did not complete.");
       anyFailed = true;
     }
     if (resultPath) {

@@ -705,7 +705,7 @@ export function idempotentContentScriptGlobals(
 // its own first */ and whitespace is taken one character at a time, so there's only one
 // way to read the leading run: a lazy [\s\S]*? comment could stretch to any later */ and
 // backtracked through every grouping on webpack and LavaMoat bundles, hanging the stage.
-const RERUN_GUARD_KEY = "__c2sRanContentScripts";
+export const RERUN_GUARD_KEY = "__c2sRanContentScripts";
 const PROLOGUE_RE = /^(?:\s|\/\/[^\n]*(?:\n|$)|\/\*(?:[^*]|\*(?!\/))*\*\/)*(["'])use strict\1[ \t]*;?/;
 
 export function guardContentScriptReruns(
