@@ -61,6 +61,11 @@ export function runPackager(opts: PackageOptions): string | null {
     return null;
   }
 
+  // The packager writes <outputDir>/<appName>/<appName>.xcodeproj. The project an
+  // earlier run left is set aside in the same dir (developer-files.ts) and must not
+  // be the one patched.
+  const expected = join(opts.outputDir, opts.appName, `${opts.appName}.xcodeproj`);
+  if (existsSync(expected)) return expected;
   const projects = findFiles(opts.outputDir, (n) => n.endsWith(".xcodeproj"), 4);
   // Prefer the project we just generated; a stale .xcodeproj from a prior run in a
   // reused outputDir can otherwise be picked (readdir order is not guaranteed).
