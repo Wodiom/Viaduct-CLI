@@ -224,6 +224,17 @@ single-extension flags and are rejected here.
     --ipa <file.ipa>     With --platforms ios: write a signed .ipa instead of
                          installing
     --unsigned           With --ipa: skip signing, for an .ipa you sign yourself
+    --archive            Build a team-signed release .xcarchive per platform
+                         (<output>/<AppName>-macOS.xcarchive, -iOS) instead of the
+                         dev build, carrying the manifest's version
+    --export <method>    Archive, then export: app-store | testflight |
+                         developer-id | development
+                         (<output>/<AppName>-<platform>-<method>/)
+    --upload             With --export app-store or testflight: upload to App
+                         Store Connect with the account signed in to Xcode
+    --build-number <n>   With --archive: the build number (default: Unix time)
+    --app-category <c>   With --archive: the Mac app's category (default:
+                         productivity)
     --result <file>      With --platforms ios --install: write how the install
                          went to <file> as JSON
     --install-dir <dir>  Install target directory (default: ~/Applications)

@@ -117,6 +117,8 @@ The flags you'll use most:
 | `--platforms <p>` | `macos` (default), `ios` or `all` |
 | `--device <name\|UDID>` | With `--platforms ios`: which iPhone or iPad to install on |
 | `--ipa <file.ipa>` | With `--platforms ios`: write a signed `.ipa` instead of installing |
+| `--archive` | Build a team-signed release `.xcarchive` for each platform |
+| `--export <method>` | Archive and export it: `app-store`, `testflight`, `developer-id` or `development`; `--upload` sends it to App Store Connect |
 | `--analyze` | Report issues without converting; add `--json` for JSON |
 | `--temp-load` | Stage only, for Safari 18's "Add Temporary Extension" |
 | `--no-build` | Generate the Xcode project but don't build it |
