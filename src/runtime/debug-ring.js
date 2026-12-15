@@ -43,6 +43,18 @@ var __C2S_DEBUG_WRITE__ = (function () {
     } catch (e) {}
     var pending = [];
     var timer = null;
+    // Every context flushes with a read-merge-write of the same key, so two contexts
+    // flushing at once (a background's boot and a content script's, a second apart)
+    // can drop each other's batch. The last entries also stay in memory, on a
+    // non-enumerable global the RPC bridge can read (`get self.__viaductDebugRecent`),
+    // which is what --test reads first.
+    // The shim runs once per script of a page, so later copies share the first array.
+    var recent = [];
+    try {
+      var host = (typeof globalThis !== "undefined") ? globalThis : self;
+      if (Array.isArray(host.__viaductDebugRecent)) recent = host.__viaductDebugRecent;
+      else Object.defineProperty(host, "__viaductDebugRecent", { value: recent, configurable: true, enumerable: false, writable: false });
+    } catch (e) {}
     function fmt(a) {
       try {
         if (typeof a === "string") return a;
@@ -93,7 +105,10 @@ var __C2S_DEBUG_WRITE__ = (function () {
       try {
         var parts = [];
         for (var i = 0; i < args.length; i++) parts.push(fmt(args[i]));
-        pending.push({ t: Date.now(), ctx: ctx, msg: parts.join(" ") });
+        var entry = { t: Date.now(), ctx: ctx, msg: parts.join(" ") };
+        pending.push(entry);
+        recent.push(entry);
+        if (recent.length > 500) recent.splice(0, recent.length - 500);
         if (pending.length > CAP) pending.splice(0, pending.length - CAP);
         if (timer == null) timer = setTimeout(flush, FLUSH_MS);
       } catch (e) {}
