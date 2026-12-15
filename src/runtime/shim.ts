@@ -28,6 +28,7 @@ export const CDP_KEEPALIVE_FILENAME = "viaduct-cdp-keepalive.js";
 // extension headlessly (see debug-rpc.js).
 export const DEBUG_RING_FILENAME = "debug-ring.js";
 export const DEBUG_RPC_FILENAME = "debug-rpc.js";
+export const ICLOUD_SYNC_FILENAME = "icloud-sync.js";
 /** Where convert() leaves a --debug build's RPC token: next to CONVERSION_REPORT.md. */
 export const DEBUG_RPC_TOKEN_FILENAME = "debug-rpc.token";
 
@@ -107,6 +108,10 @@ export interface ShimConfig {
    *  requests (collectStaticHeaderRules). applyDnr drops them from the rule files
    *  Safari loads, so the shim applies them itself, per ruleset enabled state. */
   staticHeaderRules?: StaticHeaderRuleset[];
+  /** viaduct --icloud-sync: splice icloud-sync.js in, so storage.sync keeps a replica
+   *  in storage.local that the background page reconciles with iCloud key-value
+   *  storage through the native handler. Off → the emitted shim is unchanged. */
+  icloudSync?: boolean;
 }
 
 export function shimSource(config: ShimConfig = {}): string {
@@ -141,6 +146,9 @@ export function shimSource(config: ShimConfig = {}): string {
         .split("__C2S_DEBUG_RPC_TOKEN_JSON__").join(JSON.stringify(config.debugRpcToken));
       runtime = runtime.split("// __C2S_DEBUG_RPC__").join(rpc);
     }
+  }
+  if (config.icloudSync) {
+    runtime = runtime.split("// __C2S_ICLOUD_SYNC__").join(readFileSync(join(RUNTIME_DIR, ICLOUD_SYNC_FILENAME), "utf-8"));
   }
   // split/join = global replace; the placeholder appears once today, but a stray
   // second occurrence must not survive as invalid JS (matches oauth-bridge.ts).

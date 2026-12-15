@@ -112,6 +112,10 @@ export interface ConvertOptions {
    *  after the shim and before the page's own scripts. Not the generated background
    *  page and not content scripts. */
   pageScript?: string;
+  /** --icloud-sync: replicate chrome.storage.sync through iCloud key-value storage.
+   *  Adds the key-value store entitlement to the app and appex and the native
+   *  `__c2sSync` op; needs a team-signed build. */
+  icloudSync?: boolean;
   /** Copy the built app into ~/Applications and register it with Safari. */
   install: boolean;
   /** Override the install target dir (default ~/Applications). */
