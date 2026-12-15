@@ -151,7 +151,8 @@ OPTIONS
       --browser safari      Accepted so viaduct 2 command lines keep working. Firefox
                             conversion moved to lavaduct (npm install -g @wodiom/lavaduct).
       --ci                  Clean-copy resources into the project (CI/TestFlight-safe).
-                            Default symlinks resources instead, for live dev edits.
+                            Default references the staged files in place; the app still
+                            needs a rebuild to pick up an edit (--watch does both).
       --temp-load           Stage only, for Safari 18 "Add Temporary Extension…" (no Xcode)
       --watch               With an extension directory: convert, then keep watching it and
                             re-run on every change (restage only with --temp-load or for a
