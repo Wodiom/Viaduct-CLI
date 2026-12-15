@@ -187,18 +187,20 @@ function pbxModel(path: string): ProjectModel | null {
   if (!objs || !main) return null;
 
   const byRef = new Map<string, Membership[]>();
+  // Copy-files and script phases have no counterpart to carry a file into.
+  const unsupported = new Map<string, number>();
   const targets = new Map<string, Set<string>>();
   for (const o of Object.values(objs)) {
     if (o.isa !== "PBXNativeTarget" || typeof o.name !== "string") continue;
     const phases = new Set<string>();
     for (const phaseId of o.buildPhases ?? []) {
       const phase = PBX_PHASE[objs[phaseId]?.isa ?? ""];
-      if (!phase) continue;
-      phases.add(phase);
-      for (const bf of objs[phaseId].files ?? []) {
+      if (phase) phases.add(phase);
+      for (const bf of objs[phaseId]?.files ?? []) {
         const ref = objs[bf]?.fileRef;
         if (!ref) continue;
-        byRef.set(ref, [...(byRef.get(ref) ?? []), { target: o.name, phase }]);
+        if (phase) byRef.set(ref, [...(byRef.get(ref) ?? []), { target: o.name, phase }]);
+        else unsupported.set(ref, (unsupported.get(ref) ?? 0) + 1);
       }
     }
     targets.set(o.name, phases);
@@ -218,7 +220,7 @@ function pbxModel(path: string): ProjectModel | null {
       const rel = at(dir, o);
       if (rel === null) continue;
       if (o.isa === "PBXGroup") walk(child, rel, depth + 1);
-      else if (o.path && rel !== "") refs.push({ rel, memberships: byRef.get(child) ?? [], unsupported: 0 });
+      else if (o.path && rel !== "") refs.push({ rel, memberships: byRef.get(child) ?? [], unsupported: unsupported.get(child) ?? 0 });
     }
   };
   walk(main, "", 0);
@@ -552,6 +554,15 @@ export function finishProject(prev: PreviousProject | null, xcodeproj: string): 
       if (hashFile(join(old, rel)) !== hashFile(join(projectDir, rel))) backup(rel);
     }
   }
+  // Schemes, breakpoints and the rest of Xcode's state in the old .xcodeproj point
+  // at target ids the new project doesn't share: saved, not carried over.
+  const bundle = basename(xcodeproj);
+  for (const inner of listFiles(join(old, bundle))) {
+    const rel = `${bundle}/${inner}`;
+    if (rel === pf) continue;
+    const was = hashFile(join(old, rel));
+    if (was !== null && was !== hashFile(join(xcodeproj, inner))) backup(rel);
+  }
 
   // The hooks file follows the generated handler, which may have moved (a run for
   // other platforms puts it in "Shared (Extension)"): the developer's copy replaces
@@ -632,10 +643,14 @@ function report(r: CarryOver, projectDir: string): void {
     }
   }
   // Adding a file in Xcode changes the project file too, and that much is carried
-  // over above; anything else changed there (build settings) is not.
-  const projectFile = r.backedUp.filter((b) => /\.xcodeproj\/project\.(pbx|xc)proj$/.test(b.rel));
-  const edited = r.backedUp.filter((b) => !projectFile.includes(b));
-  for (const b of projectFile) info(`The previous project file is saved in ${b.to}; your files' target membership is carried over, other changes made to it (build settings) are not.`);
+  // over above; anything else changed in the .xcodeproj (build settings, schemes) is not.
+  const xcode = r.backedUp.filter((b) => b.rel.includes(".xcodeproj/"));
+  const edited = r.backedUp.filter((b) => !xcode.includes(b));
+  if (xcode.length > 0) {
+    const b = xcode[0];
+    const saved = b.to.slice(0, b.to.length - b.rel.length) + b.rel.slice(0, b.rel.indexOf("/"));
+    info(`The previous project's Xcode settings are saved in ${saved}; your files' target membership is carried over, other changes made in Xcode (build settings, schemes) are not.`);
+  }
   if (edited.length > 0) {
     warn(`viaduct regenerates these files and your edits to them were not carried over; your copies are saved:`);
     for (const b of edited) warn(`  ${b.rel} → ${b.to}`);
