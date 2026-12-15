@@ -4,6 +4,7 @@ import { tmpdir, homedir } from "node:os";
 import { join, basename, dirname } from "node:path";
 import { run, runKillable, removeOnExit, moveBundle, info, warn, type RunResult } from "../util.js";
 import { readProjectFile, writeProjectFile, editSettingsBlocks, getSetting, setSetting, isExtensionBlock } from "./xcproj.js";
+import { SYNC_DISPATCH_SWIFT, syncHandlerSwift } from "./icloud-sync.js";
 import type { Platforms } from "../types.js";
 
 function findFiles(dir: string, predicate: (name: string, full: string) => boolean, depth = 3, acc: string[] = []): string[] {
@@ -180,14 +181,17 @@ function patchExtensionIdInSwift(xcodeproj: string, extId: string): void {
  *     loopback connection. When nothing listens, the appex starts the app through
  *     its broker URL and waits for the broker (launchBroker; see writeAppBroker).
  *
- * Writes the handler when there's a proxy allowlist OR native messaging is used.
+ *  3. iCloud sync (--icloud-sync) — `__c2sSync` envelopes read and write
+ *     NSUbiquitousKeyValueStore for chrome.storage.sync (icloud-sync.ts).
+ *
+ * Writes the handler when any of these is needed.
  */
 export function writeNativeHandler(
   xcodeproj: string,
-  opts: { chromeOrigin: string; allowHosts: string[]; nativeMessaging: boolean; downloads?: boolean; brokerPort?: number; brokerToken?: string }
+  opts: { chromeOrigin: string; allowHosts: string[]; nativeMessaging: boolean; downloads?: boolean; brokerPort?: number; brokerToken?: string; icloudSync?: boolean }
 ): void {
   const { chromeOrigin, allowHosts, nativeMessaging } = opts;
-  if (allowHosts.length === 0 && !nativeMessaging && !opts.downloads) return;
+  if (allowHosts.length === 0 && !nativeMessaging && !opts.downloads && !opts.icloudSync) return;
   const root = xcodeproj.replace(/[^/]+\.xcodeproj$/, "");
   const handlers = findFiles(root, (n) => n === "SafariWebExtensionHandler.swift", 4);
   if (handlers.length === 0) return;
@@ -434,7 +438,7 @@ class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling, URLSessio
         if dict["__c2sNM"] != nil {
             self.handleNative(context, dict)
             return
-        }
+        }${opts.icloudSync ? SYNC_DISPATCH_SWIFT : ""}
 
         guard dict["__c2sProxy"] as? Bool == true,
               !Self.allowHosts.isEmpty,
@@ -507,7 +511,7 @@ class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling, URLSessio
         context.completeRequest(returningItems: [response], completionHandler: nil)
     }
 }
-`;
+${opts.icloudSync ? syncHandlerSwift() : ""}`;
   for (const h of handlers) writeFileSync(h, swift, "utf-8");
 }
 
