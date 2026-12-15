@@ -1645,6 +1645,10 @@ var __C2S_DEBUG__ = false;
     if (typeof browser !== "undefined" && (!hasChrome || browser !== chrome)) emulateTabActivation(browser);
   }
 
+  // `viaduct --icloud-sync` splices icloud-sync.js over this marker. It installs a
+  // working storage.sync, so the local mapping below then leaves sync alone.
+  // __C2S_ICLOUD_SYNC__
+
   // storage.sync has no iCloud sync in Safari; route it to local so data persists.
   // Only shim when sync is missing or non-functional — never clobber a browser
   // that exposes a real, working storage.sync.
