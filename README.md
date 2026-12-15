@@ -88,8 +88,8 @@ viaduct --uninstall <AppName>                     # remove an app you installed
 
 ## What it does
 
-- Takes a `.zip`, `.crx`, `.xpi`, an unpacked folder, a Chrome Web Store link or
-  a direct download link. A renamed CRX still works, since the type comes from
+- Takes a `.zip`, `.crx`, `.xpi`, an unpacked folder, a Chrome Web Store, Edge
+  Add-ons or Opera add-ons link, or a direct download link. A renamed CRX still works, since the type comes from
   the file's contents.
 - Reports what Safari will refuse before it converts, in a readable
   `CONVERSION_REPORT.md` or as JSON.

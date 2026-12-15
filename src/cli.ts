@@ -139,6 +139,8 @@ USAGE
 INPUT
   A .zip, .crx, .xpi, an unpacked extension directory, or a URL (type detected by magic bytes).
   URLs may be a Chrome Web Store link (https://chromewebstore.google.com/detail/<name>/<id>)
+  an Edge Add-ons link (https://microsoftedge.microsoft.com/addons/detail/<name>/<id>),
+  an Opera add-ons link (https://addons.opera.com/en/extensions/details/<name>/)
   or a direct .crx / .zip download link; the source is fetched automatically.
 
 OPTIONS
