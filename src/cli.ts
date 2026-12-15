@@ -12,6 +12,7 @@ import { printIssues, countBlocking, summarizeManifestChanges, buildReportMarkdo
 import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, stopChildren } from "./util.js";
 import { LSREGISTER, uninstallFromSafari, listSafariExtensions } from "./build/installer.js";
 import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/packager.js";
+import { isFreeTeam } from "./build/icloud-sync.js";
 import { verifyInSafari, verifySigning } from "./build/verify.js";
 import { devicectlAvailable, listDevices, selectDevice, describeDevice, deviceSummary, devicesJson, verifyOnDevice, type IosDevice } from "./build/ios-device.js";
 import { classifyIosError, buildResult, writeResult, type ResultInput } from "./build/ios-result.js";
@@ -28,7 +29,7 @@ const CONFIG_KEYS = [
   "output", "bundle-id", "app-name", "min-safari", "platforms", "ci",
   "zip", "no-build", "open-xcode", "install", "install-dir",
   "no-safari-restart", "background-launch", "team", "no-shim", "no-oauth-bridge", "keep-module",
-  "panel-query", "page-script", "force", "strict", "verify", "clean", "debug",
+  "panel-query", "page-script", "force", "strict", "verify", "clean", "debug", "icloud-sync",
 ] as const;
 
 // Boolean-typed config keys (mirror the `type: "boolean"` entries in parseArgs). A
@@ -37,6 +38,7 @@ const CONFIG_KEYS = [
 const BOOLEAN_CONFIG_KEYS = new Set<string>([
   "ci", "zip", "no-build", "open-xcode", "install", "no-safari-restart",
   "background-launch", "no-shim", "no-oauth-bridge", "keep-module", "force", "strict", "verify", "clean", "debug",
+  "icloud-sync",
 ]);
 
 // Config keys that also have a short CLI alias. Used to detect "the user typed it on
@@ -200,6 +202,13 @@ OPTIONS
                             viaduct itself. Without the flag, a file named after the
                             extension's Chrome id in ~/.viaduct/page-scripts/ is loaded
                             (e.g. fcoeoabgfenejglbffodgkkbkcdhcgfn.js for Claude).
+      --icloud-sync         Sync chrome.storage.sync across the user's Macs, iPhones and
+                            iPads through iCloud key-value storage, instead of keeping it
+                            on this device. Needs a team-signed build from a paid Apple
+                            Developer Program team (--team <id|auto>, or --install); free
+                            personal teams can't use iCloud. Changes made on another
+                            device arrive when the extension's background next checks
+                            (on start, then every minute), not instantly.
       --debug               Emit the shim with debug tracing enabled. Traces persist to a
                             bounded ring buffer (last 2000 entries, batched writes) in
                             storage.local under __viaduct_debug_log__ — read it live from
@@ -446,6 +455,7 @@ async function main(): Promise<void> {
         "panel-query": { type: "string" },
         "page-script": { type: "string" },
         debug: { type: "boolean", default: false },
+        "icloud-sync": { type: "boolean", default: false },
         logs: { type: "string" },
         force: { type: "boolean", default: false },
         strict: { type: "boolean", default: false },
@@ -613,6 +623,27 @@ async function main(): Promise<void> {
   const iosDeviceBuild = !values.analyze && platforms === "ios" && (values.install || values.ipa !== undefined);
   const iosSigned = iosDeviceBuild && !values.unsigned;
 
+  // iCloud entitlements are restricted: only a team-signed app with a provisioning
+  // profile may carry one, so every path that can't produce that is refused here.
+  if (values["icloud-sync"] && !values.analyze) {
+    if (values["temp-load"]) {
+      fail("--icloud-sync needs an Xcode build signed with the iCloud entitlement; --temp-load has none. Remove one of them.");
+      process.exit(2);
+    }
+    if (values.unsigned) {
+      fail("--icloud-sync needs a team-signed app; an unsigned one can't carry the iCloud entitlement. Remove --unsigned.");
+      process.exit(2);
+    }
+    if (values["no-shim"]) {
+      fail("--icloud-sync routes storage.sync through the shim; remove --no-shim.");
+      process.exit(2);
+    }
+    if (values.team === undefined && !values.install && !iosSigned && !values["no-build"]) {
+      fail("--icloud-sync needs a team-signed build; an ad-hoc one can't carry the iCloud entitlement. Add --team <TEAMID> or --team auto.");
+      process.exit(2);
+    }
+  }
+
   if (values.verify && !values.install) {
     fail("--verify requires --install (it checks the installed extension).");
     process.exit(2);
@@ -733,6 +764,23 @@ async function main(): Promise<void> {
             "  (developer.apple.com → Account → Membership details).",
         );
       }
+    }
+  }
+
+  if (values["icloud-sync"] && !values.analyze) {
+    if (!team && !values["no-build"]) {
+      fail(
+        "--icloud-sync needs a team-signed build, and no Apple team on this Mac can sign. " +
+          "Sign in to Xcode → Settings → Accounts with a paid Apple Developer Program account, or pass --team <TEAMID>.",
+      );
+      process.exit(2);
+    }
+    if (team && isFreeTeam(team) === true) {
+      fail(
+        `--icloud-sync needs a paid Apple Developer Program team: ${team} is a free personal team, and Apple doesn't give free teams iCloud. ` +
+          "Pass --team <TEAMID> of a paid team, or drop --icloud-sync.",
+      );
+      process.exit(2);
     }
   }
 
@@ -865,6 +913,7 @@ async function main(): Promise<void> {
         keepModuleBackground: values["keep-module"],
         debug: values.debug,
         panelQuery: values["panel-query"],
+        icloudSync: values["icloud-sync"],
         pageScript: values["page-script"] ? resolve(values["page-script"]) : undefined,
         ios: iosDeviceBuild
           ? {

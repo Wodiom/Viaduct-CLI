@@ -715,7 +715,7 @@ export function analyzeManifest(m: Manifest): ManifestAnalysis {
       category: "storage",
       message: "storage.sync does NOT sync across iCloud devices in Safari (maps to local).",
       file: "manifest.json",
-      fix: "Shim routes sync→local; implement custom cloud sync if cross-device is required.",
+      fix: "Shim routes sync→local; convert with --icloud-sync to sync it through iCloud (needs a paid Apple Developer team).",
     });
   }
 
