@@ -85,6 +85,20 @@ export function collectStaticHeaderRules(
 // half-applied ruleset.
 const SAFARI_STATIC_RULE_GUIDELINE = 30000;
 
+// Safari rejects updateEnabledRulesets ("Failed to apply rules") when the rulesets it
+// would leave enabled hold no rules between them, measured on Safari Technology
+// Preview: enabling an emptied ruleset alone fails, next to one with a rule it works.
+// A ruleset made only of header rules would come out of the strip empty, and the
+// extension could then never switch it on by itself, nor the shim the header rules
+// carried from it. Leave one rule in it that can never match: a block on a host
+// under the reserved .invalid TLD.
+const EMPTY_RULESET_PLACEHOLDER = {
+  id: 1,
+  priority: 1,
+  action: { type: "block" },
+  condition: { urlFilter: "||viaduct-empty-ruleset.invalid^", resourceTypes: ["main_frame"] },
+};
+
 /**
  * Drop `modifyHeaders` rules — Safari accepts them and then never acts on them.
  *
@@ -142,7 +156,7 @@ export function applyDnr(stageDir: string, manifest: Manifest, shim = true): str
     const clean = stripModifyHeaders(rules);
     const safe = clean.rules as DnrRule[];
     if (clean.dropped) {
-      writeFileSync(file, JSON.stringify(safe, null, 2) + "\n", "utf-8");
+      writeFileSync(file, JSON.stringify(safe.length ? safe : [EMPTY_RULESET_PLACEHOLDER], null, 2) + "\n", "utf-8");
       const own = shim ? rules.filter(appliesToOwnRequests).length : 0;
       notes.push(headerRulesNote(id, clean.dropped, own, res.enabled !== false, shim));
     }
