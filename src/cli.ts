@@ -863,7 +863,7 @@ async function main(): Promise<void> {
   }
 
   if (values.json && !values.analyze && !values.test) {
-    fail("--json is only valid with --analyze or --devices.");
+    fail("--json is only valid with --analyze, --devices or --test.");
     process.exit(2);
   }
 
