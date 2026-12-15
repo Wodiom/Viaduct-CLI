@@ -77,6 +77,9 @@ export interface ConvertOptions {
   /** symlink source into the Xcode project (dev) vs copy (CI/clean) */
   copyResources: boolean;
   tempLoadOnly: boolean;
+  /** Stop once the extension is staged and the report written: --watch refreshing
+   *  the staged files an existing Xcode project references. Not a CLI flag. */
+  stageOnly?: boolean;
   generateShim: boolean;
   build: boolean;
   force: boolean;

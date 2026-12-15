@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ import { extractExtension } from "./input/extract.js";
 import { loadManifest, analyzeManifest, resolveI18nString, transformManifest, DEFAULT_MIN_SAFARI_VERSION } from "./manifest/manifest.js";
 import { scanExtension } from "./analyze/analyze.js";
 import { printIssues, countBlocking, summarizeManifestChanges, buildReportMarkdown } from "./analyze/report.js";
+import { loadBaseline, compareToBaseline, type BaselineIssue } from "./analyze/baseline.js";
 import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, stopChildren } from "./util.js";
 import { LSREGISTER, uninstallFromSafari, listSafariExtensions } from "./build/installer.js";
 import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/packager.js";
@@ -19,7 +20,8 @@ import { readProvision, type Provision } from "./build/provision.js";
 import { EXPORT_METHODS, BUILD_NUMBER_RE, DEFAULT_APP_CATEGORY, normalizeAppCategory, type ExportMethod } from "./build/archive.js";
 import { isUrl, downloadExtension } from "./input/download.js";
 import { readDebugLog, formatDebugLog } from "./runtime/debug-logs.js";
-import type { Platforms } from "./types.js";
+import { watchExtension } from "./watch.js";
+import type { ConvertOptions, ConvertResult, Platforms } from "./types.js";
 
 // Option keys a config file may set. Mirrors the long-flag names in parseArgs so
 // a viaduct.config.json reads exactly like the CLI: { "bundle-id": "...", "team": "auto" }.
@@ -143,6 +145,8 @@ USAGE
 INPUT
   A .zip, .crx, .xpi, an unpacked extension directory, or a URL (type detected by magic bytes).
   URLs may be a Chrome Web Store link (https://chromewebstore.google.com/detail/<name>/<id>)
+  an Edge Add-ons link (https://microsoftedge.microsoft.com/addons/detail/<name>/<id>),
+  an Opera add-ons link (https://addons.opera.com/en/extensions/details/<name>/)
   or a direct .crx / .zip download link; the source is fetched automatically.
 
 OPTIONS
@@ -154,8 +158,13 @@ OPTIONS
       --browser safari      Accepted so viaduct 2 command lines keep working. Firefox
                             conversion moved to lavaduct (npm install -g @wodiom/lavaduct).
       --ci                  Clean-copy resources into the project (CI/TestFlight-safe).
-                            Default symlinks resources instead, for live dev edits.
+                            Default references the staged files in place; the app still
+                            needs a rebuild to pick up an edit (--watch does both).
       --temp-load           Stage only, for Safari 18 "Add Temporary Extension…" (no Xcode)
+      --watch               With an extension directory: convert, then keep watching it and
+                            re-run on every change (restage only with --temp-load or for a
+                            content edit under --no-build; rebuild/reinstall for a build).
+                            Ctrl-C to stop
       --zip                 Also emit a distributable .zip of the staged extension
       --clean               Wipe the output directory before staging (drop stale leftovers)
       --no-build            Generate the Xcode project but do not run xcodebuild
@@ -233,6 +242,9 @@ OPTIONS
       --json                With --analyze, print a machine-readable JSON report.
                             With --devices, print the device list as JSON
       --report <file>       With --analyze, also write the report to <file> (.json if --json, else Markdown)
+      --baseline <file>     With --analyze, compare against an earlier --analyze --json report and
+                            gate only on issues it doesn't list (matched by category, message
+                            and file, so moved lines still match). Issues are marked new/baseline.
       --config <file>       Load defaults from <file> (default: ./viaduct.config.json if present).
                             JSON keyed by long-flag name; CLI flags override it.
       --doctor              Verify xcrun/packager/xcodebuild availability; list paired
@@ -333,7 +345,8 @@ function analyzeOnly(
   json: boolean,
   strict: boolean,
   keepModuleBackground: boolean,
-  reportPath?: string
+  reportPath?: string,
+  baselineInput?: { path: string; issues: BaselineIssue[] }
 ): number {
   const scratch = mkdtempSync(join(tmpdir(), "viaduct-"));
   try {
@@ -366,6 +379,10 @@ function analyzeOnly(
     // background that transformManifest rewrites) is NOT blocking, so --analyze and
     // an actual convert agree on the exit code.
     const blockingCount = countBlocking(issues, strict);
+    // With --baseline the exit code gates on new issues only; `blocking` and
+    // `convertible` keep describing the whole extension, as a convert would see it.
+    const baseline = baselineInput ? compareToBaseline(issues, baselineInput.issues) : undefined;
+    const gateCount = baseline ? countBlocking(baseline.newIssues, strict) : blockingCount;
     if (json) {
       const counts = { error: 0, warning: 0, info: 0 };
       let autoFixed = 0;
@@ -390,13 +407,25 @@ function analyzeOnly(
         convertible: blockingCount === 0,
         removedPermissions: permissionsToRemove,
         manifestChanges: changes,
-        issues,
+        issues: baseline ? issues.map((i) => ({ ...i, new: baseline.newIssues.includes(i) })) : issues,
+        ...(baselineInput && baseline
+          ? {
+              baseline: {
+                file: baselineInput.path,
+                new: baseline.newIssues.length,
+                known: baseline.knownIssues.length,
+                fixed: baseline.fixed.length,
+                blocking: gateCount,
+                fixedIssues: baseline.fixed,
+              },
+            }
+          : {}),
       };
       const out = JSON.stringify(payload, null, 2);
       console.log(out);
       if (reportPath) writeAnalyzeReport(reportPath, out);
     } else {
-      printIssues(issues, strict);
+      printIssues(issues, strict, baseline);
       if (changes.length > 0) {
         console.log(`\n${color("blue", `Manifest changes the converter would apply (${changes.length})`)}`);
         for (const c of changes) console.log(`  • ${c}`);
@@ -411,13 +440,14 @@ function analyzeOnly(
             removedPermissions: permissionsToRemove,
             manifestChanges: changes,
             strict,
+            baseline,
           },
           issues
         );
         writeAnalyzeReport(reportPath, md);
       }
     }
-    return blockingCount > 0 ? 1 : 0;
+    return gateCount > 0 ? 1 : 0;
   } finally {
     if (existsSync(scratch)) rmSync(scratch, { recursive: true, force: true });
   }
@@ -447,6 +477,7 @@ async function main(): Promise<void> {
         platforms: { type: "string", default: "macos" },
         ci: { type: "boolean", default: false },
         "temp-load": { type: "boolean", default: false },
+        watch: { type: "boolean", default: false },
         zip: { type: "boolean", default: false },
         clean: { type: "boolean", default: false },
         "no-build": { type: "boolean", default: false },
@@ -478,6 +509,7 @@ async function main(): Promise<void> {
         analyze: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         report: { type: "string" },
+        baseline: { type: "string" },
         doctor: { type: "boolean", default: false },
         devices: { type: "boolean", default: false },
         list: { type: "boolean", default: false },
@@ -570,6 +602,27 @@ async function main(): Promise<void> {
   if (!["all", "macos", "ios"].includes(platforms)) {
     fail(`Invalid --platforms "${platforms}". Use all | macos | ios.`);
     process.exit(2);
+  }
+
+  // --watch re-converts the directory it watches: one input, a directory the user
+  // edits. An archive or a URL has nothing to watch.
+  if (values.watch) {
+    if (values.analyze) {
+      fail("--watch re-converts on every change; --analyze only reports. Pass one or the other.");
+      process.exit(2);
+    }
+    if (inputs.length !== 1) {
+      fail("--watch takes a single extension directory; omit it for batch runs.");
+      process.exit(2);
+    }
+    if (isUrl(inputs[0]) || (existsSync(inputs[0]) && !statSync(inputs[0]).isDirectory())) {
+      fail(`--watch needs an unpacked extension directory to watch (got "${inputs[0]}"). Unpack the archive and point viaduct at the folder.`);
+      process.exit(2);
+    }
+    if (values.result !== undefined) {
+      fail("--result describes one install; omit it with --watch.");
+      process.exit(2);
+    }
   }
 
   if (values.install && (values["no-build"] || values["temp-load"])) {
@@ -730,6 +783,11 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
+  if (values.baseline !== undefined && !values.analyze) {
+    fail("--baseline is only valid with --analyze.");
+    process.exit(2);
+  }
+
   // Single-file outputs can't hold multiple extensions, so forbid them in batch.
   if (inputs.length > 1) {
     // Config-file values are shared defaults; the per-extension ones can't apply
@@ -749,6 +807,10 @@ async function main(): Promise<void> {
       fail("--report names a single file; omit it for batch runs.");
       process.exit(2);
     }
+    if (values.baseline !== undefined) {
+      fail("--baseline describes one extension; omit it for batch runs.");
+      process.exit(2);
+    }
     if (values.ipa !== undefined) {
       fail("--ipa names a single file; omit it for batch runs.");
       process.exit(2);
@@ -765,6 +827,18 @@ async function main(): Promise<void> {
     }
     if (values["app-name"] !== undefined || values["bundle-id"] !== undefined) {
       fail("--app-name / --bundle-id apply to one extension; omit them for batch (names are derived per-extension).");
+      process.exit(2);
+    }
+  }
+
+  // Read the baseline before any work, so a bad one is a usage error and never a
+  // gate that silently compared against nothing.
+  let baselineInput: { path: string; issues: BaselineIssue[] } | undefined;
+  if (values.baseline !== undefined) {
+    try {
+      baselineInput = { path: values.baseline, issues: loadBaseline(values.baseline) };
+    } catch (e) {
+      fail((e as Error).message);
       process.exit(2);
     }
   }
@@ -893,6 +967,9 @@ async function main(): Promise<void> {
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
+  // The single conversion --watch starts from, and what it re-runs.
+  let watchedOptions: ConvertOptions | undefined;
+  let watchedResult: ConvertResult | undefined;
   for (const input of inputs) {
     if (batch) console.error(`\n${color("bold", `── ${basename(input)} ──`)}`);
 
@@ -924,14 +1001,14 @@ async function main(): Promise<void> {
     }
 
     if (values.analyze) {
-      const code = analyzeOnly(localInput, platforms, values.json, values.strict, values["keep-module"], values.report);
+      const code = analyzeOnly(localInput, platforms, values.json, values.strict, values["keep-module"], values.report, baselineInput);
       if (code !== 0) anyFailed = true;
       continue;
     }
 
     let result;
     try {
-      result = await convert({
+      result = await convert(watchedOptions = {
         input: localInput,
         output: values.output,
         bundleId: values["bundle-id"],
@@ -973,10 +1050,11 @@ async function main(): Promise<void> {
     } catch (e) {
       fail((e as Error).message);
       report({ device, failure: { kind: "other", error: (e as Error).message } });
-      if (!batch) process.exit(1);
+      if (!batch && !values.watch) process.exit(1);
       anyFailed = true;
       continue;
     }
+    watchedResult = result;
 
     let verifyFailed = false;
     let deviceProvision: Provision | null = null;
@@ -1132,6 +1210,12 @@ async function main(): Promise<void> {
     const n = inputs.length;
     if (anyFailed) fail(`Batch finished with failures (${n} input(s)). See messages above.`);
     else ok(color("bold", `Batch complete: ${n} extension(s).`));
+  }
+  // A failed first conversion still starts the watch: the edit that fixes it
+  // triggers a full conversion. Only a signal (exit 130) or a watcher error ends it.
+  if (values.watch && watchedOptions) {
+    process.exitCode = await watchExtension({ convertOptions: watchedOptions, initial: watchedResult });
+    return;
   }
   // process.exit() truncates pending async stdout writes (a piped --analyze
   // --json payload is exactly that); set the code and let the process drain.

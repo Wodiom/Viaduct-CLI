@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { resolve, relative, isAbsolute } from "node:path";
 import type { Manifest } from "../types.js";
 import { parseJsonc } from "./manifest.js";
+import { appliesToOwnRequests, forbiddenHeaderHosts, headerRulesNote, type StaticHeaderRuleset } from "./dnr-header-rules.js";
 
 // res.path comes from the extension's manifest.json — untrusted. A path like
 // "../../etc/x" would make join() resolve outside stageDir, and the modifyHeaders
@@ -25,11 +26,78 @@ interface DnrRule {
   condition?: { regexFilter?: unknown };
 }
 
+type RuleResource = NonNullable<NonNullable<Manifest["declarative_net_request"]>["rule_resources"]>[number];
+
+/** One `rule_resources` entry read off disk, or the note saying why Safari can't load it. */
+function loadRuleset(
+  stageDir: string,
+  res: RuleResource
+): { id: string; file: string; rules: unknown[] } | { note: string } {
+  if (!res || typeof res.path !== "string") {
+    return { note: "DNR rule_resources entry is missing a valid 'path'; Safari will fail to load it." };
+  }
+  const id = res.id ?? res.path;
+  const file = resolveInside(stageDir, res.path);
+  if (file === null) return { note: `DNR ruleset "${id}" path ${res.path} escapes the extension directory; skipped.` };
+  if (!existsSync(file)) return { note: `DNR ruleset "${id}" points to missing file ${res.path}; Safari will fail to load it.` };
+  let rules: unknown;
+  try {
+    // Same lenient parse as the manifest: Chrome tolerates BOM/comments/trailing
+    // commas in rule files, and a parse failure here would SKIP the modifyHeaders
+    // strip in applyDnr while Safari still loads the raw file.
+    rules = parseJsonc(readFileSync(file, "utf-8"));
+  } catch {
+    return { note: `DNR ruleset "${id}" (${res.path}) is not valid JSON; Safari will fail to load it.` };
+  }
+  if (!Array.isArray(rules)) {
+    return { note: `DNR ruleset "${id}" (${res.path}) is not a JSON array of rules; Safari will fail to load it.` };
+  }
+  return { id, file, rules };
+}
+
+/**
+ * The static `modifyHeaders` rules the runtime shim can still apply to the
+ * extension's own requests, read before `applyDnr` drops them from disk, plus the
+ * hosts the native proxy must be allowed to fetch for the forbidden headers among
+ * them. A ruleset keeps its manifest `enabled` flag so the shim honors it, and
+ * `updateEnabledRulesets` at runtime.
+ */
+export function collectStaticHeaderRules(
+  stageDir: string,
+  manifest: Manifest
+): { rulesets: StaticHeaderRuleset[]; proxyHosts: string[] } {
+  const rulesets: StaticHeaderRuleset[] = [];
+  const hosts = new Set<string>();
+  for (const res of manifest.declarative_net_request?.rule_resources ?? []) {
+    const loaded = loadRuleset(stageDir, res);
+    if ("note" in loaded) continue;
+    const own = loaded.rules.filter(appliesToOwnRequests);
+    if (own.length === 0) continue;
+    rulesets.push({ id: loaded.id, enabled: res.enabled !== false, rules: own });
+    for (const r of own) for (const h of forbiddenHeaderHosts(r)) hosts.add(h);
+  }
+  return { rulesets, proxyHosts: [...hosts] };
+}
+
 // WebKit caps enabled static DNR rules per extension at 30,000 (same as Chrome's
 // guaranteed minimum); rules past the cap are silently dropped at load. Warn (not
 // strip) past this threshold so the author can split/trim rather than ship a
 // half-applied ruleset.
 const SAFARI_STATIC_RULE_GUIDELINE = 30000;
+
+// Safari rejects updateEnabledRulesets ("Failed to apply rules") when the rulesets it
+// would leave enabled hold no rules between them, measured on Safari Technology
+// Preview: enabling an emptied ruleset alone fails, next to one with a rule it works.
+// A ruleset made only of header rules would come out of the strip empty, and the
+// extension could then never switch it on by itself, nor the shim the header rules
+// carried from it. Leave one rule in it that can never match: a block on a host
+// under the reserved .invalid TLD.
+const EMPTY_RULESET_PLACEHOLDER = {
+  id: 1,
+  priority: 1,
+  action: { type: "block" },
+  condition: { urlFilter: "||viaduct-empty-ruleset.invalid^", resourceTypes: ["main_frame"] },
+};
 
 /**
  * Drop `modifyHeaders` rules — Safari accepts them and then never acts on them.
@@ -66,54 +134,31 @@ export function stripModifyHeaders(rules: unknown[]): { rules: unknown[]; droppe
  * and never applies them (see `stripModifyHeaders`); every other action type passes
  * through untouched. Static rule_resources load straight from disk and never reach
  * the runtime shim, which drops the same rules out of dynamic and session updates.
+ * The ones that can touch the extension's own requests were already handed to the
+ * shim by `collectStaticHeaderRules`; the note says how many.
  *
  * api.anthropic.com's org CORS gate keys on `sec-fetch-site`, a browser-controlled
  * forbidden header that JS cannot set and that Safari refuses to let DNR modify;
  * the only viable path is an out-of-process native-messaging proxy, so no
  * CORS-bypass ruleset is shipped — just a note.
  */
-export function applyDnr(stageDir: string, manifest: Manifest): string[] {
+export function applyDnr(stageDir: string, manifest: Manifest, shim = true): string[] {
   const notes: string[] = [];
   let enabledRuleCount = 0;
 
   for (const res of manifest.declarative_net_request?.rule_resources ?? []) {
-    if (!res || typeof res.path !== "string") {
-      notes.push("DNR rule_resources entry is missing a valid 'path'; Safari will fail to load it.");
+    const loaded = loadRuleset(stageDir, res);
+    if ("note" in loaded) {
+      notes.push(loaded.note);
       continue;
     }
-    const id = res.id ?? res.path;
-    const file = resolveInside(stageDir, res.path);
-    if (file === null) {
-      notes.push(`DNR ruleset "${id}" path ${res.path} escapes the extension directory; skipped.`);
-      continue;
-    }
-    if (!existsSync(file)) {
-      notes.push(`DNR ruleset "${id}" points to missing file ${res.path}; Safari will fail to load it.`);
-      continue;
-    }
-    let rules: unknown;
-    try {
-      // Same lenient parse as the manifest: Chrome tolerates BOM/comments/trailing
-      // commas in rule files, and a parse failure here would SKIP the modifyHeaders
-      // strip below while Safari still loads the raw file.
-      rules = parseJsonc(readFileSync(file, "utf-8"));
-    } catch {
-      notes.push(`DNR ruleset "${id}" (${res.path}) is not valid JSON; Safari will fail to load it.`);
-      continue;
-    }
-    if (!Array.isArray(rules)) {
-      notes.push(`DNR ruleset "${id}" (${res.path}) is not a JSON array of rules; Safari will fail to load it.`);
-      continue;
-    }
+    const { id, file, rules } = loaded;
     const clean = stripModifyHeaders(rules);
     const safe = clean.rules as DnrRule[];
     if (clean.dropped) {
-      writeFileSync(file, JSON.stringify(safe, null, 2) + "\n", "utf-8");
-      notes.push(
-        `Dropped ${clean.dropped} modifyHeaders rule(s) from DNR ruleset "${id}": Safari accepts header ` +
-          "rules and never applies them, and one off-allowlist header name makes the whole update throw. " +
-          "Other rules kept."
-      );
+      writeFileSync(file, JSON.stringify(safe.length ? safe : [EMPTY_RULESET_PLACEHOLDER], null, 2) + "\n", "utf-8");
+      const own = shim ? rules.filter(appliesToOwnRequests).length : 0;
+      notes.push(headerRulesNote(id, clean.dropped, own, res.enabled !== false, shim));
     }
 
     enabledRuleCount += res.enabled === false ? 0 : safe.length;

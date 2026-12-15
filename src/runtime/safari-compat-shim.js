@@ -6754,16 +6754,128 @@ var __C2S_DEBUG__ = false;
     var m = String(method || "GET").toLowerCase();
     if (c.requestMethods && c.requestMethods.indexOf(m) < 0) return false;
     if (c.excludedRequestMethods && c.excludedRequestMethods.indexOf(m) >= 0) return false;
+    // requestDomains is how most rules name their host. Ignoring it turned a rule
+    // meant for one API into one stamping every request the extension makes.
+    if (c.requestDomains || c.excludedRequestDomains) {
+      var host;
+      try { host = new URL(url, (typeof location !== "undefined" ? location.href : undefined)).hostname.toLowerCase(); } catch (e) { return false; }
+      var onDomain = function (list) {
+        for (var k = 0; k < list.length; k++) {
+          var d = String(list[k]).toLowerCase();
+          if (host === d || (host.length > d.length && host.slice(-(d.length + 1)) === "." + d)) return true;
+        }
+        return false;
+      };
+      if (Array.isArray(c.requestDomains) && !onDomain(c.requestDomains)) return false;
+      if (Array.isArray(c.excludedRequestDomains) && onDomain(c.excludedRequestDomains)) return false;
+    }
     try {
       if (c.regexFilter) return new RegExp(c.regexFilter, c.isUrlFilterCaseSensitive ? "" : "i").test(url);
       if (c.urlFilter) return dnrUrlFilterToRegExp(c.urlFilter, c.isUrlFilterCaseSensitive).test(url);
     } catch (e) { return false; }
     return true;
   }
+  // Header rules from the extension's STATIC rulesets. applyDnr drops them from the
+  // rule files Safari loads, so they never pass through the update wrapper below;
+  // the build carries the ones that can match the extension's own requests here
+  // instead (collectStaticHeaderRules). Kept apart from dnrHeaderRules because a
+  // static rule id is scoped to its ruleset and can collide with a dynamic one.
+  // A ruleset only applies while enabled: the manifest flag to start with, then
+  // what Safari's getEnabledRulesets reports, then every updateEnabledRulesets
+  // (mirrored into storage.local, because the background toggles and a panel or a
+  // content script, which has no DNR API, makes the calls).
+  var dnrStaticRulesets = [];
+  try { if (Array.isArray(__C2S_PROXY_CONFIG__.dnrStatic)) dnrStaticRulesets = __C2S_PROXY_CONFIG__.dnrStatic; } catch (e) {}
+  var dnrStaticEnabled = Object.create(null);
+  var DNR_STATIC_KEY = "__c2sDnrStaticRulesets";
+  var dnrStaticStored = null; // the id list last read from or written to storage, as JSON
+  var dnrStaticFromSafari = false;
+  function dnrSetStaticEnabled(ids) {
+    dnrStaticEnabled = Object.create(null);
+    for (var i = 0; i < ids.length; i++) dnrStaticEnabled[String(ids[i])] = true;
+  }
+  function dnrMirrorStaticEnabled(ids) {
+    var json = JSON.stringify(ids.map(String).sort());
+    if (json === dnrStaticStored) return;
+    dnrStaticStored = json;
+    try {
+      if (api.storage && api.storage.local) {
+        var obj = {}; obj[DNR_STATIC_KEY] = JSON.parse(json);
+        var p = api.storage.local.set(obj, function () { try { void (api.runtime && api.runtime.lastError); } catch (e) {} });
+        if (p && typeof p.catch === "function") p.catch(function () {});
+      }
+    } catch (e) {}
+  }
+  // Ask Safari which rulesets are on. Resolves the native list, or null when this
+  // context has no getEnabledRulesets or the call failed.
+  function dnrReadStaticEnabled() {
+    var ns = hasChrome && chrome.declarativeNetRequest;
+    if (!ns || typeof ns.getEnabledRulesets !== "function") return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      var done = false;
+      var fin = function (ids) { if (!done) { done = true; resolve(Array.isArray(ids) ? ids : null); } };
+      try {
+        var p = ns.getEnabledRulesets(function (ids) { try { void (chrome.runtime && chrome.runtime.lastError); } catch (e) {} fin(ids); });
+        if (p && typeof p.then === "function") p.then(fin, function () { fin(null); });
+      } catch (e) { fin(null); }
+    });
+  }
+  function dnrRefreshStaticEnabled() {
+    return dnrReadStaticEnabled().then(function (ids) {
+      if (!ids) return;
+      dnrStaticFromSafari = true;
+      dnrSetStaticEnabled(ids);
+      dnrMirrorStaticEnabled(ids);
+    });
+  }
+  if (dnrStaticRulesets.length) {
+    try {
+      var bootIds = [];
+      for (var si0 = 0; si0 < dnrStaticRulesets.length; si0++) {
+        if (dnrStaticRulesets[si0] && dnrStaticRulesets[si0].enabled) bootIds.push(dnrStaticRulesets[si0].id);
+      }
+      dnrSetStaticEnabled(bootIds);
+      var loadStatic = function (res) {
+        var stored = res && res[DNR_STATIC_KEY];
+        if (!Array.isArray(stored)) return;
+        dnrStaticStored = JSON.stringify(stored.map(String).sort());
+        if (!dnrStaticFromSafari) dnrSetStaticEnabled(stored);
+      };
+      var sp = null;
+      if (api.storage && api.storage.local) {
+        sp = new Promise(function (resolve) {
+          var fin = function (res) { loadStatic(res); resolve(); };
+          try {
+            var gp = api.storage.local.get(DNR_STATIC_KEY, function (res) { try { void (api.runtime && api.runtime.lastError); } catch (e) {} fin(res); });
+            if (gp && typeof gp.then === "function") gp.then(fin, function () { resolve(); });
+          } catch (e) { resolve(); }
+        });
+        if (api.storage.onChanged && api.storage.onChanged.addListener) {
+          api.storage.onChanged.addListener(function (changes, area) {
+            if (area !== "local" || !changes || !changes[DNR_STATIC_KEY]) return;
+            var nv = changes[DNR_STATIC_KEY].newValue;
+            if (!Array.isArray(nv)) return;
+            dnrStaticStored = JSON.stringify(nv.map(String).sort());
+            dnrSetStaticEnabled(nv);
+          });
+        }
+      }
+      // Safari's own answer outranks the stored copy; read it after the storage
+      // load so the mirror only writes when the two differ.
+      (sp || Promise.resolve()).then(dnrRefreshStaticEnabled).catch(function () {});
+    } catch (e) {}
+  }
   // Request-header operations for one of the extension's own requests, lowest
   // priority first so a higher-priority `set` applied later wins, as in Chrome.
+  // Static rules go in first: the sort is stable, so at equal priority a dynamic or
+  // session rule is applied after them and wins, as Chrome ranks them.
   function dnrHeaderOpsFor(url, method) {
     var rules = [];
+    for (var si = 0; si < dnrStaticRulesets.length; si++) {
+      var srs = dnrStaticRulesets[si];
+      if (!srs || !dnrStaticEnabled[String(srs.id)] || !Array.isArray(srs.rules)) continue;
+      for (var sj = 0; sj < srs.rules.length; sj++) { if (dnrRuleMatchesOwnRequest(srs.rules[sj], url, method)) rules.push(srs.rules[sj]); }
+    }
     for (var id in dnrHeaderRules) { if (dnrRuleMatchesOwnRequest(dnrHeaderRules[id], url, method)) rules.push(dnrHeaderRules[id]); }
     if (!rules.length) return null;
     rules.sort(function (a, b) { return (a.priority || 1) - (b.priority || 1); });
@@ -7038,6 +7150,40 @@ var __C2S_DEBUG__ = false;
     };
     wrapDnrUpdate("updateSessionRules");
     wrapDnrUpdate("updateDynamicRules");
+    // Follow the extension's own ruleset toggles so a carried static header rule
+    // stops (or starts) applying with its ruleset. The call itself goes through
+    // untouched; afterwards Safari is asked what is on, or, if it can't say, the
+    // toggle is taken at its word.
+    var origToggle = dnrNs.updateEnabledRulesets;
+    if (dnrStaticRulesets.length && typeof origToggle === "function" && !origToggle.__c2sWrapped) {
+      var dnrToggled = function (opts) {
+        dnrReadStaticEnabled().then(function (ids) {
+          if (!ids) {
+            ids = [];
+            var dis = (opts && Array.isArray(opts.disableRulesetIds) ? opts.disableRulesetIds : []).map(String);
+            var en = (opts && Array.isArray(opts.enableRulesetIds) ? opts.enableRulesetIds : []).map(String);
+            for (var k in dnrStaticEnabled) if (dis.indexOf(k) < 0) ids.push(k);
+            for (var e1 = 0; e1 < en.length; e1++) if (ids.indexOf(en[e1]) < 0) ids.push(en[e1]);
+          } else dnrStaticFromSafari = true;
+          dnrSetStaticEnabled(ids);
+          dnrMirrorStaticEnabled(ids);
+        }).catch(function () {});
+      };
+      var toggleWrapped = function (opts, cb) {
+        if (typeof cb === "function") {
+          return origToggle.call(dnrNs, opts, function () {
+            var err = null;
+            try { err = chrome.runtime && chrome.runtime.lastError; } catch (e) {}
+            if (!err) { try { dnrToggled(opts); } catch (e) {} }
+            return cb.apply(this, arguments);
+          });
+        }
+        var r = origToggle.apply(dnrNs, arguments);
+        if (r && typeof r.then === "function") r.then(function () { dnrToggled(opts); }, function () {});
+        return r;
+      };
+      if (installOverride(dnrNs, "updateEnabledRulesets", toggleWrapped)) toggleWrapped.__c2sWrapped = true;
+    }
   }
 
   // Safari accepts a DNR `redirect` rule, lists it back from get{Session,Dynamic}Rules,

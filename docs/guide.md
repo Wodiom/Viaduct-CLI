@@ -270,6 +270,9 @@ single-extension flags and are rejected here.
     --json               With --analyze, print a machine-readable JSON report
     --report <file>      With --analyze, also write the report to <file>
                          (.json if --json, else Markdown)
+    --baseline <file>    With --analyze, compare against an earlier --analyze --json
+                         report and gate only on issues it doesn't list (matched by
+                         category, message and file, so moved lines still match)
     --config <file>      Load defaults from <file> (default: ./viaduct.config.json
                          if present). JSON keyed by long-flag name; CLI flags win.
     --doctor             Verify xcrun/packager/xcodebuild availability; list paired
