@@ -6754,6 +6754,21 @@ var __C2S_DEBUG__ = false;
     var m = String(method || "GET").toLowerCase();
     if (c.requestMethods && c.requestMethods.indexOf(m) < 0) return false;
     if (c.excludedRequestMethods && c.excludedRequestMethods.indexOf(m) >= 0) return false;
+    // requestDomains is how most rules name their host. Ignoring it turned a rule
+    // meant for one API into one stamping every request the extension makes.
+    if (c.requestDomains || c.excludedRequestDomains) {
+      var host;
+      try { host = new URL(url, (typeof location !== "undefined" ? location.href : undefined)).hostname.toLowerCase(); } catch (e) { return false; }
+      var onDomain = function (list) {
+        for (var k = 0; k < list.length; k++) {
+          var d = String(list[k]).toLowerCase();
+          if (host === d || (host.length > d.length && host.slice(-(d.length + 1)) === "." + d)) return true;
+        }
+        return false;
+      };
+      if (Array.isArray(c.requestDomains) && !onDomain(c.requestDomains)) return false;
+      if (Array.isArray(c.excludedRequestDomains) && onDomain(c.excludedRequestDomains)) return false;
+    }
     try {
       if (c.regexFilter) return new RegExp(c.regexFilter, c.isUrlFilterCaseSensitive ? "" : "i").test(url);
       if (c.urlFilter) return dnrUrlFilterToRegExp(c.urlFilter, c.isUrlFilterCaseSensitive).test(url);
