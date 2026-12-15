@@ -62,6 +62,8 @@ const RAN_GLOBAL = "__viaductSmokeRan";
 /** Isolated-world globals: the extension file running now, and the files that threw. */
 const FILE_GLOBAL = "__viaductSmokeFile";
 const THREW_GLOBAL = "__viaductSmokeThrew";
+/** The ring buffer's in-memory copy of its last entries in each context (debug-ring.js). */
+const RECENT_GLOBAL = "__viaductDebugRecent";
 /** MAIN-world markers can't reach the isolated world's globals; the DOM is shared. */
 const RAN_ATTR = "data-viaduct-smoke";
 const PROBE_ID = "probe";
@@ -859,12 +861,18 @@ export async function runSmokeTest(o: SmokeOptions): Promise<SmokeResult> {
     }
 
     if (obs.backgroundStarted) {
-      for (const url of o.urls) obs.pages.push(await visit(harness, url, entries));
-      // The ring flushes about once a second per context.
+      for (const url of o.urls) obs.pages.push(await visit(harness, url, entries, obs.log));
+      // The ring flushes about once a second per context. Its persisted copy can miss
+      // a batch two contexts flushed at once, so the background's and the harness
+      // page's in-memory entries are read as well (each page's in visit()).
       await sleep(2000);
+      for (const target of ["background", "content"]) {
+        const recent = await harness.rpc(target, "get", { path: `self.${RECENT_GLOBAL}` });
+        if (recent?.ok && Array.isArray(recent.result)) obs.log.push(...(recent.result as DebugLogEntry[]));
+      }
       const r = await harness.call("storage.local.get", [[DEBUG_LOG_KEY]]);
       const log = r?.ok ? (r.result as Record<string, unknown> | null)?.[DEBUG_LOG_KEY] : undefined;
-      if (Array.isArray(log)) obs.log = log as DebugLogEntry[];
+      if (Array.isArray(log)) obs.log.push(...(log as DebugLogEntry[]));
       const tabs = await harness.call("tabs.query", [{ url: `${harness.url}*` }], 3000);
       const ids = Array.isArray(tabs?.result) ? (tabs!.result as Array<{ id?: number }>).map((t) => t.id).filter((n) => typeof n === "number") : [];
       if (ids.length) void harness.call("tabs.remove", [ids], 1000);
@@ -880,12 +888,21 @@ export async function runSmokeTest(o: SmokeOptions): Promise<SmokeResult> {
     cleanup();
     process.off("exit", cleanup);
   }
-  obs.log = obs.log.filter((e) => e && typeof e.t === "number" && e.t >= startedAt);
+  // The same entry can come from memory and from storage, and from every copy of the
+  // shim's ring in one page; keep one.
+  const seen = new Set<string>();
+  obs.log = obs.log.filter((e) => {
+    if (!e || typeof e.t !== "number" || e.t < startedAt) return false;
+    const key = `${e.t}|${e.ctx}|${e.msg}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
   return { report: evaluateSmoke(entries, obs), browser };
 }
 
 /** Open one URL in a background tab, wait for it and read which entries ran there. */
-async function visit(h: Harness, url: string, entries: SmokeEntry[]): Promise<PageObservation> {
+async function visit(h: Harness, url: string, entries: SmokeEntry[], log: DebugLogEntry[]): Promise<PageObservation> {
   const page: PageObservation = { url, loaded: false, injectable: false, ran: [], threw: [] };
   const created = await h.call("tabs.create", [{ url, active: false }]);
   const tabId = created?.ok ? (created.result as { id?: number } | null)?.id : undefined;
@@ -924,6 +941,8 @@ async function visit(h: Harness, url: string, entries: SmokeEntry[]): Promise<Pa
       delete page.error;
       const threw = await h.inTab(tabId, "get", { path: `self.${THREW_GLOBAL}` });
       if (threw?.ok && Array.isArray(threw.result)) page.threw = (threw.result as unknown[]).map(String);
+      const recent = await h.inTab(tabId, "get", { path: `self.${RECENT_GLOBAL}` });
+      if (recent?.ok && Array.isArray(recent.result)) log.push(...(recent.result as DebugLogEntry[]));
     }
     return page;
   } finally {
