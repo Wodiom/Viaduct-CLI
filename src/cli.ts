@@ -9,6 +9,7 @@ import { extractExtension } from "./input/extract.js";
 import { loadManifest, analyzeManifest, resolveI18nString, transformManifest, DEFAULT_MIN_SAFARI_VERSION } from "./manifest/manifest.js";
 import { scanExtension } from "./analyze/analyze.js";
 import { printIssues, countBlocking, summarizeManifestChanges, buildReportMarkdown } from "./analyze/report.js";
+import { loadBaseline, compareToBaseline, type BaselineIssue } from "./analyze/baseline.js";
 import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, stopChildren } from "./util.js";
 import { LSREGISTER, uninstallFromSafari, listSafariExtensions } from "./build/installer.js";
 import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/packager.js";
@@ -214,6 +215,9 @@ OPTIONS
       --json                With --analyze, print a machine-readable JSON report.
                             With --devices, print the device list as JSON
       --report <file>       With --analyze, also write the report to <file> (.json if --json, else Markdown)
+      --baseline <file>     With --analyze, compare against an earlier --analyze --json report and
+                            gate only on issues it doesn't list (matched by category, message
+                            and file, so moved lines still match). Issues are marked new/baseline.
       --config <file>       Load defaults from <file> (default: ./viaduct.config.json if present).
                             JSON keyed by long-flag name; CLI flags override it.
       --doctor              Verify xcrun/packager/xcodebuild availability; list paired
@@ -314,7 +318,8 @@ function analyzeOnly(
   json: boolean,
   strict: boolean,
   keepModuleBackground: boolean,
-  reportPath?: string
+  reportPath?: string,
+  baselineInput?: { path: string; issues: BaselineIssue[] }
 ): number {
   const scratch = mkdtempSync(join(tmpdir(), "viaduct-"));
   try {
@@ -347,6 +352,10 @@ function analyzeOnly(
     // background that transformManifest rewrites) is NOT blocking, so --analyze and
     // an actual convert agree on the exit code.
     const blockingCount = countBlocking(issues, strict);
+    // With --baseline the exit code gates on new issues only; `blocking` and
+    // `convertible` keep describing the whole extension, as a convert would see it.
+    const baseline = baselineInput ? compareToBaseline(issues, baselineInput.issues) : undefined;
+    const gateCount = baseline ? countBlocking(baseline.newIssues, strict) : blockingCount;
     if (json) {
       const counts = { error: 0, warning: 0, info: 0 };
       let autoFixed = 0;
@@ -371,13 +380,25 @@ function analyzeOnly(
         convertible: blockingCount === 0,
         removedPermissions: permissionsToRemove,
         manifestChanges: changes,
-        issues,
+        issues: baseline ? issues.map((i) => ({ ...i, new: baseline.newIssues.includes(i) })) : issues,
+        ...(baselineInput && baseline
+          ? {
+              baseline: {
+                file: baselineInput.path,
+                new: baseline.newIssues.length,
+                known: baseline.knownIssues.length,
+                fixed: baseline.fixed.length,
+                blocking: gateCount,
+                fixedIssues: baseline.fixed,
+              },
+            }
+          : {}),
       };
       const out = JSON.stringify(payload, null, 2);
       console.log(out);
       if (reportPath) writeAnalyzeReport(reportPath, out);
     } else {
-      printIssues(issues, strict);
+      printIssues(issues, strict, baseline);
       if (changes.length > 0) {
         console.log(`\n${color("blue", `Manifest changes the converter would apply (${changes.length})`)}`);
         for (const c of changes) console.log(`  • ${c}`);
@@ -392,13 +413,14 @@ function analyzeOnly(
             removedPermissions: permissionsToRemove,
             manifestChanges: changes,
             strict,
+            baseline,
           },
           issues
         );
         writeAnalyzeReport(reportPath, md);
       }
     }
-    return blockingCount > 0 ? 1 : 0;
+    return gateCount > 0 ? 1 : 0;
   } finally {
     if (existsSync(scratch)) rmSync(scratch, { recursive: true, force: true });
   }
@@ -454,6 +476,7 @@ async function main(): Promise<void> {
         analyze: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         report: { type: "string" },
+        baseline: { type: "string" },
         doctor: { type: "boolean", default: false },
         devices: { type: "boolean", default: false },
         list: { type: "boolean", default: false },
@@ -650,6 +673,11 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
+  if (values.baseline !== undefined && !values.analyze) {
+    fail("--baseline is only valid with --analyze.");
+    process.exit(2);
+  }
+
   // Single-file outputs can't hold multiple extensions, so forbid them in batch.
   if (inputs.length > 1) {
     // Config-file values are shared defaults; the per-extension ones can't apply
@@ -669,6 +697,10 @@ async function main(): Promise<void> {
       fail("--report names a single file; omit it for batch runs.");
       process.exit(2);
     }
+    if (values.baseline !== undefined) {
+      fail("--baseline describes one extension; omit it for batch runs.");
+      process.exit(2);
+    }
     if (values.ipa !== undefined) {
       fail("--ipa names a single file; omit it for batch runs.");
       process.exit(2);
@@ -685,6 +717,18 @@ async function main(): Promise<void> {
     }
     if (values["app-name"] !== undefined || values["bundle-id"] !== undefined) {
       fail("--app-name / --bundle-id apply to one extension; omit them for batch (names are derived per-extension).");
+      process.exit(2);
+    }
+  }
+
+  // Read the baseline before any work, so a bad one is a usage error and never a
+  // gate that silently compared against nothing.
+  let baselineInput: { path: string; issues: BaselineIssue[] } | undefined;
+  if (values.baseline !== undefined) {
+    try {
+      baselineInput = { path: values.baseline, issues: loadBaseline(values.baseline) };
+    } catch (e) {
+      fail((e as Error).message);
       process.exit(2);
     }
   }
@@ -834,7 +878,7 @@ async function main(): Promise<void> {
     }
 
     if (values.analyze) {
-      const code = analyzeOnly(localInput, platforms, values.json, values.strict, values["keep-module"], values.report);
+      const code = analyzeOnly(localInput, platforms, values.json, values.strict, values["keep-module"], values.report, baselineInput);
       if (code !== 0) anyFailed = true;
       continue;
     }
