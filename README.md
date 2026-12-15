@@ -118,6 +118,7 @@ The flags you'll use most:
 | `--device <name\|UDID>` | With `--platforms ios`: which iPhone or iPad to install on |
 | `--ipa <file.ipa>` | With `--platforms ios`: write a signed `.ipa` instead of installing |
 | `--analyze` | Report issues without converting; add `--json` for JSON |
+| `--test` | Run the build in a hidden Safari Technology Preview and report what ran; `--test-url <url>` picks the pages |
 | `--temp-load` | Stage only, for Safari 18's "Add Temporary Extension" |
 | `--no-build` | Generate the Xcode project but don't build it |
 | `--ci` | Clean-copy resources (safe for CI and TestFlight) |
