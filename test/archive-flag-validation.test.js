@@ -36,6 +36,7 @@ const CASES = [
   ["--archive with --unsigned", ["x.zip", "--archive", "--platforms", "ios", "--unsigned"], /remove --unsigned\./],
   ["--archive with --ipa", ["x.zip", "--archive", "--platforms", "ios", "--ipa", "a.ipa"], /remove --ipa\./],
   ["--archive with --device", ["x.zip", "--archive", "--platforms", "ios", "--device", "My iPhone"], /remove --device\./],
+  ["--archive with --watch", ["x", "--archive", "--watch"], /--archive builds a team-signed release archive instead of a dev build; remove --watch\./],
   ["a developer-id export for iOS", ["x.zip", "--export", "developer-id", "--platforms", "all"], /--export developer-id signs Mac apps only; add --platforms macos\./],
   ["a --debug build exported for the App Store", ["x.zip", "--export", "app-store", "--debug"], /A --debug build must never be distributed; remove --debug, or use --export development\./],
   ["a --debug build exported for TestFlight", ["x.zip", "--export", "testflight", "--debug"], /must never be distributed/],

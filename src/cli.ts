@@ -659,6 +659,7 @@ async function main(): Promise<void> {
       : values.unsigned ? "--unsigned"
       : values.ipa !== undefined ? "--ipa"
       : values.device !== undefined ? "--device"
+      : values.watch ? "--watch"
       : null;
     if (conflict) {
       fail(`${flag} builds a team-signed release archive instead of a dev build; remove ${conflict}.`);
