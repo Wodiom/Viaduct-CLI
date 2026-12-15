@@ -9,7 +9,7 @@ import { scanExtension } from "./analyze/analyze.js";
 import { stageExtension, stripDanglingSourcemaps, inlineImmutableEnums, rewriteRuntimeIdUrlMatchers, rewriteExtensionOriginFromRuntimeId, rewriteChromeSchemeLiterals, rewriteNativeMessagingCalls, rewriteExtensionIdPlaceholderUrls, guardAncestorOriginsAccess, guardGeckoSettingsAccess, rewriteSelfPageExtensionUrls, rewriteBackgroundContextChecks, idempotentContentScriptGlobals, guardContentScriptReruns, guardLocaleTailMessage } from "./input/stage.js";
 import { writeShim, writePolyfill, injectShimIntoHtmlPages, injectPageScript, findPageScript, pageScriptsDir, injectPopupSizing, convertServiceWorkerToBackgroundPage, wireActionClickBridge, wireActionHotkey, wirePageWorldMainInjection, wireUserScriptsContentScript, wireCdpKeepalive, deriveProxyHosts, derivePanelWindowQuery, backgroundHandlesFetch, DEBUG_RPC_TOKEN_FILENAME } from "./runtime/shim.js";
 import { applyOAuthBridge, deriveChromeId } from "./runtime/oauth-bridge.js";
-import { applyDnr } from "./manifest/dnr.js";
+import { applyDnr, collectStaticHeaderRules } from "./manifest/dnr.js";
 import { synthesizePlaceholderIcons } from "./input/icons.js";
 import { writeTempLoadInstructions } from "./build/tempload.js";
 import { installToSafari } from "./build/installer.js";
@@ -230,8 +230,12 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
 
     // Derived once and shared by the shim allowlist (below) and the Swift native
     // allowlist (later). transformManifest deep-clones its input, so the value is
-    // identical at both points — no reason to recompute.
-    const proxyHosts = deriveProxyHosts(manifest);
+    // identical at both points — no reason to recompute. Static header rules the
+    // shim applies to the extension's own requests are read here, before applyDnr
+    // drops them; a forbidden header among them only reaches the server through
+    // the native proxy, so their hosts join both allowlists.
+    const staticHeaders = opts.generateShim ? collectStaticHeaderRules(stageDir, manifest) : { rulesets: [], proxyHosts: [] };
+    const proxyHosts = [...new Set([...deriveProxyHosts(manifest), ...staticHeaders.proxyHosts])];
 
     let shimFile: string | undefined;
     let polyfillFile: string | undefined;
@@ -255,6 +259,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         debugRpcToken,
         panelQuery,
         backgroundHandlesFetch: backgroundHandlesFetch(stageDir, manifest),
+        staticHeaderRules: staticHeaders.rulesets,
       });
       if (opts.panelQuery) ok(`Side-panel page opens with ?${opts.panelQuery.replace(/^\?/, "")} (--panel-query)`);
       else if (derivedPanelQuery) ok(`Side-panel page opens with ?${derivedPanelQuery}, the query the extension uses for the page's own window mode (Safari shows a side panel as a standalone popover)`);
@@ -289,7 +294,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const idempotent = idempotentContentScriptGlobals(stageDir, transformed);
     if (idempotent > 0) ok(`Made top-level content-script globals re-injection-safe in ${idempotent} script(s)`);
 
-    const dnrNotes = applyDnr(stageDir, transformed);
+    const dnrNotes = applyDnr(stageDir, transformed, opts.generateShim);
     for (const n of dnrNotes) warn(n);
 
     if (opts.oauthBridge !== false) {
