@@ -84,8 +84,10 @@ export function forbiddenHeaderHosts(rule: unknown): string[] {
   return m ? [m[1].toLowerCase()] : [];
 }
 
-/** The `Dropped …` note for one static ruleset. */
-export function headerRulesNote(rulesetId: string, dropped: number, own: number, enabled: boolean): string {
+/** The `Dropped …` note for one static ruleset. Without the shim (--no-shim) nothing applies them. */
+export function headerRulesNote(rulesetId: string, dropped: number, own: number, enabled: boolean, shim = true): string {
+  const head = `Dropped ${dropped} modifyHeaders rule(s) from DNR ruleset "${rulesetId}" (Safari never applies header rules)`;
+  if (!shim) return `${head}; without the runtime shim (--no-shim) none of them apply. Other rules kept.`;
   const inert = dropped - own;
   const parts: string[] = [];
   if (own > 0) {
@@ -95,8 +97,5 @@ export function headerRulesNote(rulesetId: string, dropped: number, own: number,
     );
   }
   if (inert > 0) parts.push(`${inert} can only affect web pages or response headers and ${inert === 1 ? "is" : "are"} inert in Safari`);
-  return (
-    `Dropped ${dropped} modifyHeaders rule(s) from DNR ruleset "${rulesetId}" (Safari never applies header rules): ` +
-    `${parts.join("; ")}. Other rules kept.`
-  );
+  return `${head}: ${parts.join("; ")}. Other rules kept.`;
 }

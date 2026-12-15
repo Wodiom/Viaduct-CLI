@@ -234,7 +234,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     // shim applies to the extension's own requests are read here, before applyDnr
     // drops them; a forbidden header among them only reaches the server through
     // the native proxy, so their hosts join both allowlists.
-    const staticHeaders = collectStaticHeaderRules(stageDir, manifest);
+    const staticHeaders = opts.generateShim ? collectStaticHeaderRules(stageDir, manifest) : { rulesets: [], proxyHosts: [] };
     const proxyHosts = [...new Set([...deriveProxyHosts(manifest), ...staticHeaders.proxyHosts])];
 
     let shimFile: string | undefined;
@@ -294,7 +294,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const idempotent = idempotentContentScriptGlobals(stageDir, transformed);
     if (idempotent > 0) ok(`Made top-level content-script globals re-injection-safe in ${idempotent} script(s)`);
 
-    const dnrNotes = applyDnr(stageDir, transformed);
+    const dnrNotes = applyDnr(stageDir, transformed, opts.generateShim);
     for (const n of dnrNotes) warn(n);
 
     if (opts.oauthBridge !== false) {

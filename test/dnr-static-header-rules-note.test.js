@@ -17,10 +17,10 @@ const hdr = (id, condition, action = { requestHeaders: [{ header: "x-client", op
   condition,
 });
 
-function notesFor(rules, enabled = true) {
+function notesFor(rules, enabled = true, shim = true) {
   const dir = mkdtempSync(join(tmpdir(), "viaduct-static-hdr-note-"));
   writeFileSync(join(dir, "rules.json"), JSON.stringify(rules), "utf-8");
-  return applyDnr(dir, { declarative_net_request: { rule_resources: [{ id: "hdr", enabled, path: "rules.json" }] } });
+  return applyDnr(dir, { declarative_net_request: { rule_resources: [{ id: "hdr", enabled, path: "rules.json" }] } }, shim);
 }
 
 test("the note splits dropped header rules into own-request and inert ones", () => {
@@ -43,6 +43,13 @@ test("a ruleset of page-only header rules is reported inert, with no own-request
   assert.equal(note,
     'Dropped 1 modifyHeaders rule(s) from DNR ruleset "hdr" (Safari never applies header rules): ' +
       "1 can only affect web pages or response headers and is inert in Safari. Other rules kept.");
+});
+
+test("without the shim (--no-shim) no dropped rule is claimed to still apply", () => {
+  const [note] = notesFor([hdr(1, { urlFilter: "||api.example.com^" })], true, false);
+  assert.equal(note,
+    'Dropped 1 modifyHeaders rule(s) from DNR ruleset "hdr" (Safari never applies header rules); ' +
+      "without the runtime shim (--no-shim) none of them apply. Other rules kept.");
 });
 
 test("rules in a disabled ruleset apply only once the extension enables it", () => {

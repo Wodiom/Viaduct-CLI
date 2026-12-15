@@ -128,7 +128,7 @@ export function stripModifyHeaders(rules: unknown[]): { rules: unknown[]; droppe
  * the only viable path is an out-of-process native-messaging proxy, so no
  * CORS-bypass ruleset is shipped — just a note.
  */
-export function applyDnr(stageDir: string, manifest: Manifest): string[] {
+export function applyDnr(stageDir: string, manifest: Manifest, shim = true): string[] {
   const notes: string[] = [];
   let enabledRuleCount = 0;
 
@@ -143,8 +143,8 @@ export function applyDnr(stageDir: string, manifest: Manifest): string[] {
     const safe = clean.rules as DnrRule[];
     if (clean.dropped) {
       writeFileSync(file, JSON.stringify(safe, null, 2) + "\n", "utf-8");
-      const own = rules.filter(appliesToOwnRequests).length;
-      notes.push(headerRulesNote(id, clean.dropped, own, res.enabled !== false));
+      const own = shim ? rules.filter(appliesToOwnRequests).length : 0;
+      notes.push(headerRulesNote(id, clean.dropped, own, res.enabled !== false, shim));
     }
 
     enabledRuleCount += res.enabled === false ? 0 : safe.length;
