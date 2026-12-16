@@ -73,7 +73,7 @@ test("unsandboxAppTarget drops the sandbox on the app but keeps it on the appex"
   ].join("\n");
   writeFileSync(join(proj, "project.pbxproj"), pbxproj, "utf-8");
   try {
-    unsandboxAppTarget(proj);
+    unsandboxAppTarget(proj, "com.viaduct.App");
     const out = readFileSync(join(proj, "project.pbxproj"), "utf-8");
     // Appex block: sandbox stays YES. App block: flipped to NO.
     assert.match(out, /ENABLE_APP_SANDBOX = YES;\s*PRODUCT_BUNDLE_IDENTIFIER = "com\.viaduct\.App\.Extension"/);

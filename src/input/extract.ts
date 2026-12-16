@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync, lstatSync, writeFileSync, mkdirSync, openSync, readSync, closeSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, fstatSync, lstatSync, writeFileSync, mkdirSync, openSync, readSync, closeSync, realpathSync, rmSync } from "node:fs";
 import { join, extname, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { run } from "../util.js";
@@ -9,7 +9,82 @@ export function cleanExtendedAttributes(path: string): void {
   run("xattr", ["-cr", path]);
 }
 
+// The download cap bounds the archive, not what it expands to: deflate reaches about
+// 1000:1, so a 100 MB file from an arbitrary URL could write ~100 GB to the scratch
+// dir and the same again when staged. The largest real extension we've seen expands
+// to ~130 MB, so refuse anything that declares more than this before extracting.
+const MAX_UNCOMPRESSED_BYTES = 2 * 1024 ** 3;
+
+/**
+ * Total uncompressed size the archive's central directory declares, or undefined
+ * when there's no central directory to read (the extractors then fail on their own).
+ * Offsets are taken relative to the end-of-central-directory record rather than from
+ * its offset field, so a zip with bytes prepended is measured too.
+ */
+function zipUncompressedSize(zipPath: string): number | undefined {
+  const fd = openSync(zipPath, "r");
+  try {
+    const fileSize = fstatSync(fd).size;
+    const read = (pos: number, len: number): Buffer | undefined => {
+      if (pos < 0 || len < 0 || pos + len > fileSize) return undefined;
+      const buf = Buffer.alloc(len);
+      return readSync(fd, buf, 0, len, pos) === len ? buf : undefined;
+    };
+    // End-of-central-directory record: 22 bytes plus a comment of up to 64 KiB.
+    const tailLen = Math.min(fileSize, 22 + 0xffff);
+    const tail = read(fileSize - tailLen, tailLen);
+    if (!tail) return undefined;
+    let eocd = -1;
+    for (let i = tailLen - 22; i >= 0; i--) {
+      if (tail.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) return undefined;
+    let entries = tail.readUInt16LE(eocd + 10);
+    let cdSize = tail.readUInt32LE(eocd + 12);
+    let cdEnd = fileSize - tailLen + eocd;
+    if (entries === 0xffff || cdSize === 0xffffffff) {
+      // Zip64: the 56-byte zip64 record and its 20-byte locator sit just before the EOCD.
+      const rec = read(cdEnd - 20 - 56, 56);
+      if (!rec || rec.readUInt32LE(0) !== 0x06064b50) return undefined;
+      entries = Number(rec.readBigUInt64LE(32));
+      cdSize = Number(rec.readBigUInt64LE(40));
+      cdEnd -= 20 + 56;
+    }
+    const cd = read(cdEnd - cdSize, cdSize);
+    if (!cd) return undefined;
+    let total = 0;
+    let p = 0;
+    for (let n = 0; n < entries && p + 46 <= cd.length && cd.readUInt32LE(p) === 0x02014b50; n++) {
+      let size = cd.readUInt32LE(p + 24);
+      const nameLen = cd.readUInt16LE(p + 28);
+      const extraLen = cd.readUInt16LE(p + 30);
+      const commentLen = cd.readUInt16LE(p + 32);
+      if (size === 0xffffffff) {
+        // The real size is the first field of the zip64 extra block (id 0x0001).
+        for (let e = p + 46 + nameLen; e + 4 <= p + 46 + nameLen + extraLen && e + 4 <= cd.length; ) {
+          const id = cd.readUInt16LE(e);
+          const len = cd.readUInt16LE(e + 2);
+          if (id === 0x0001 && len >= 8 && e + 12 <= cd.length) { size = Number(cd.readBigUInt64LE(e + 4)); break; }
+          e += 4 + len;
+        }
+      }
+      total += size;
+      p += 46 + nameLen + extraLen + commentLen;
+    }
+    return total;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function unzipTo(zipPath: string, destDir: string): void {
+  const expanded = zipUncompressedSize(zipPath);
+  if (expanded !== undefined && expanded > MAX_UNCOMPRESSED_BYTES) {
+    const gb = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
+    throw new Error(
+      `Refusing archive: it expands to ${gb(expanded)} GB, over the ${gb(MAX_UNCOMPRESSED_BYTES)} GB limit for an extension (likely a decompression bomb).`,
+    );
+  }
   mkdirSync(destDir, { recursive: true });
   // ditto preserves structure and is the macOS-native extractor; fall back to unzip.
   const r = run("ditto", ["-x", "-k", "--sequesterRsrc", zipPath, destDir]);

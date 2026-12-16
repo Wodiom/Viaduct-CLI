@@ -1,6 +1,7 @@
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, renameSync, rmSync, lstatSync, readlinkSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, renameSync, rmSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join, dirname, basename, relative, extname, sep } from "node:path";
+import { homedir } from "node:os";
+import { join, dirname, basename, relative, extname, sep, resolve } from "node:path";
 import { readProjectFile, writeProjectFile, type ProjectFile } from "./xcproj.js";
 import { run, info, ok, warn } from "../util.js";
 
@@ -453,15 +454,50 @@ function writeRecord(projectDir: string, xcodeproj: string, developer: Set<strin
   writeFileSync(join(projectDir, RECORD_FILE), JSON.stringify({ viaduct: 1, files }, null, 2) + "\n", "utf-8");
 }
 
+// What a run leaves in its output directory, besides the project.
+const OUTPUT_MARKERS = new Set(["staged_extension", "CONVERSION_REPORT.md", "SAFARI_LOAD_INSTRUCTIONS.md", BACKUP_DIR]);
+
 /**
  * `--clean` empties the output directory but leaves the project, which the packager
  * replaces anyway and whose developer files the run carries over, plus the backups.
+ * Names are compared in NFC: the packager writes the project dir decomposed (NFD),
+ * and an NFC-only compare deleted it, developer files and all.
+ *
+ * Returns why it refused, or null once done. A blank or mistyped -o resolves to the
+ * current directory or somewhere like the home folder, so it never cleans the home
+ * folder or a parent of the home folder or the current directory, and never a
+ * directory with nothing a run leaves in it. The current directory itself is fine
+ * when it is a previous run's output (`cd App_Safari && viaduct ../ext -o . --clean`).
  */
-export function cleanOutputDir(outputDir: string, appName: string): void {
-  const keep = new Set([appName, asideName(appName), BACKUP_DIR]);
-  for (const name of readdirSync(outputDir)) {
-    if (!keep.has(name)) rmSync(join(outputDir, name), { recursive: true, force: true });
+export function cleanOutputDir(outputDir: string, appName: string): string | null {
+  const app = appName.normalize("NFC");
+  const aside = asideName(appName).normalize("NFC");
+  const names = readdirSync(outputDir);
+  const doomed = names.filter((name) => {
+    const n = name.normalize("NFC");
+    return n !== app && n !== aside && n !== BACKUP_DIR;
+  });
+  if (doomed.length === 0) return null;
+
+  const real = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  const dir = real(outputDir);
+  const home = real(homedir());
+  const cwd = real(process.cwd());
+  const contains = (p: string) => p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep);
+  const refuse = (why: string) => `Refusing to --clean ${outputDir}: ${why} Pass -o with the conversion's own output directory.`;
+  if (contains(home)) return refuse(dir === home ? "it is your home folder." : "it holds your home folder.");
+  if (dir !== cwd && contains(cwd)) return refuse("it holds the current directory.");
+
+  const isOutput = names.some((name) => {
+    const n = name.normalize("NFC");
+    if (OUTPUT_MARKERS.has(n) || n === aside) return true;
+    return n === app && (existsSync(join(outputDir, name, RECORD_FILE)) || existsSync(join(outputDir, name, `${appName}.xcodeproj`)));
+  });
+  if (!isOutput) {
+    return refuse(`nothing in it comes from a viaduct run (no staged_extension/, CONVERSION_REPORT.md or ${appName}/ Xcode project), so --clean would delete files that aren't viaduct's.`);
   }
+  for (const name of doomed) rmSync(join(outputDir, name), { recursive: true, force: true });
+  return null;
 }
 
 /**

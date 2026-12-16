@@ -29,7 +29,7 @@ are in place and lists paired iPhones and iPads.
 - macOS with a full Xcode install, not just the Command Line Tools, for the
   packaging and build steps. Both `xcrun safari-web-extension-packager` and
   `xcodebuild` come with Xcode.
-- Node.js 18 or newer.
+- Node.js 18.11 or newer.
 - For installing on an iPhone or iPad: Xcode 15 or newer (for `devicectl`), an
   Apple ID signed in to Xcode, and a paired device with Developer Mode on.
 
@@ -113,7 +113,7 @@ The flags you'll use most:
 | Flag | What it does |
 |---|---|
 | `--install` | Build, sign and install into Safari (`~/Applications`) |
-| `--team [<id>]` | Sign with an Apple Team ID; `auto` (the default with `--install`) finds it in Xcode |
+| `--team <id\|auto>` | Sign with an Apple Team ID; `auto` (the default with `--install`) finds it in Xcode |
 | `--platforms <p>` | `macos` (default), `ios` or `all` |
 | `--device <name\|UDID>` | With `--platforms ios`: which iPhone or iPad to install on |
 | `--ipa <file.ipa>` | With `--platforms ios`: write a signed `.ipa` instead of installing |
@@ -125,7 +125,7 @@ The flags you'll use most:
 | `--watch` | With an extension folder: re-convert on every change until Ctrl-C |
 | `--no-build` | Generate the Xcode project but don't build it |
 | `--ci` | Clean-copy resources (safe for CI and TestFlight) |
-| `--strict` | Treat warnings as blocking (CI gate) |
+| `--strict` | Treat warnings as blocking (CI gate); auto-fixed ones don't count |
 | `--baseline <file>` | With `--analyze`: fail only on issues an earlier `--analyze --json` report doesn't list |
 | `--min-safari <ver>` | Minimum Safari version (default `15.4`) |
 | `-o, --output <dir>` | Output directory (default `./<AppName>_Safari`). Re-running into it keeps your own files in the Xcode project, `ViaductNativeHooks.swift` included |
@@ -161,7 +161,8 @@ untested: [Tested Extensions][tested].
 - Sign-in through `chrome.identity` or a hardcoded `chrome-extension://` OAuth
   redirect can't complete, because the provider registered the Chrome identity.
 - `storage.sync` maps to `storage.local`, so settings persist but don't sync
-  across devices.
+  across devices. `--icloud-sync` syncs them through iCloud, with a paid Apple
+  Developer Program team.
 - APIs with no Safari equivalent are stubbed so the extension loads, but the
   feature behind them doesn't work. The analyzer names each one.
 

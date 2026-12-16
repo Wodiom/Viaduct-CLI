@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import * as shim from "../dist/runtime/shim.js";
+import * as oauthBridge from "../dist/runtime/oauth-bridge.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -15,14 +17,24 @@ test("package.json keeps the contract", () => {
   assert.equal(pkg.optionalDependencies, undefined);
   assert.deepEqual(pkg.bin, { viaduct: "dist/cli.js" });
   assert.deepEqual(pkg.os, ["darwin"]);
-  assert.equal(pkg.engines.node, ">=18");
+  // parseArgs takes a `default` per option from Node 18.11; before that every
+  // run without --platforms fails, and before 18.3 the import itself does.
+  assert.equal(pkg.engines.node, ">=18.11");
 });
 
 test("the tarball carries everything a conversion loads", () => {
   // npm 11 prints an array of packages, npm 12 an object keyed by name.
   const [packed] = Object.values(JSON.parse(execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: ROOT, encoding: "utf8" })));
   const paths = packed.files.map((f) => f.path);
-  for (const f of ["dist/cli.js", "dist/runtime/safari-compat-shim.js", "dist/templates/browser-polyfill.min.js"]) assert.ok(paths.includes(f), f);
+  // Every file read through RUNTIME_DIR or TEMPLATE_DIR at conversion time.
+  const assets = [
+    "dist/cli.js",
+    ...[shim.SHIM_FILENAME, shim.DEBUG_RING_FILENAME, shim.DEBUG_RPC_FILENAME, shim.ICLOUD_SYNC_FILENAME].map((f) => `dist/runtime/${f}`),
+    ...[shim.POLYFILL_FILENAME, shim.CDP_KEEPALIVE_FILENAME, shim.SW_LIFECYCLE_FILENAME, oauthBridge.BRIDGE_POLYFILL, oauthBridge.BRIDGE_PAGE, oauthBridge.BRIDGE_PAGE_CS].map((f) => `dist/templates/${f}`),
+  ];
+  for (const f of assets) assert.ok(paths.includes(f), f);
+  // The TypeScript sources of the runtime modules are compiled; nothing loads them.
+  assert.deepEqual(paths.filter((p) => p.endsWith(".ts")), []);
   // The GitHub Action runs from the repo checkout (uses: Wodiom/Viaduct-CLI@v3),
   // never from the npm package.
   assert.deepEqual(paths.filter((p) => p === "action.yml" || p.startsWith("action/")), []);
