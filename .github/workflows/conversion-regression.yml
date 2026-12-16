@@ -54,7 +54,7 @@ jobs:
         run: |
           xcode-select -p
           xcodebuild -version
-          xcrun --find safari-web-extension-converter
+          xcrun --find safari-web-extension-packager
 
       - run: npm ci
       - run: npm run build
@@ -115,9 +115,9 @@ jobs:
           EOF
 
       # Gate on the analyze exit code plus the machine-readable verdict. --strict
-      # is intentionally not used: the MV2 fixture legitimately reports a warning
-      # (persistent background rewrite), and a warning-level gate would make every
-      # new advisory check a red build.
+      # is not used: it would turn every new advisory warning the analyzer learns
+      # into a red build, while this job only checks that clean fixtures stay
+      # convertible.
       - name: Analyze corpus
         run: |
           set -euo pipefail
