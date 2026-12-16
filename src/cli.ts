@@ -378,19 +378,8 @@ function analyzeOnly(
 ): number {
   const scratch = mkdtempSync(join(tmpdir(), "viaduct-"));
   try {
-    let extPath: string;
-    let manifest;
-    try {
-      extPath = extractExtension(resolve(input), scratch);
-      manifest = loadManifest(extPath);
-    } catch (e) {
-      const msg = (e as Error).message;
-      // In JSON mode always emit parseable output so a CI consumer never gets a
-      // bare stack trace on a corrupt archive / missing manifest.
-      if (json) console.log(JSON.stringify({ error: msg, convertible: false }, null, 2));
-      else fail(msg);
-      return 1;
-    }
+    const extPath = extractExtension(resolve(input), scratch);
+    const manifest = loadManifest(extPath);
     const name = resolveI18nString(manifest.name, extPath, manifest.default_locale) ?? manifest.name ?? "Unknown";
     if (!json) info(`${name} (MV${manifest.manifest_version ?? 3})`);
     const { issues: mIssues, permissionsToRemove } = analyzeManifest(manifest);
@@ -477,6 +466,15 @@ function analyzeOnly(
       }
     }
     return gateCount > 0 ? 1 : 0;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    // In JSON mode always emit parseable output so a CI consumer never gets a bare
+    // stack trace: a corrupt archive, a missing manifest, or a manifest field of the
+    // wrong type that the analysis trips over. Returning (not throwing) also keeps
+    // one bad input from ending the rest of a batch.
+    if (json) console.log(JSON.stringify({ error: msg, convertible: false }, null, 2));
+    else fail(msg);
+    return 1;
   } finally {
     if (existsSync(scratch)) rmSync(scratch, { recursive: true, force: true });
   }
