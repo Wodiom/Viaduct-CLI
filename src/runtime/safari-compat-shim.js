@@ -5695,7 +5695,15 @@ var __C2S_DEBUG__ = false;
             } catch (e) { settle(null); }
           });
         });
-        if (typeof cb === "function") { p.then(function (v) { try { cb(v); } catch (e) {} }, function () {}); return; }
+        // Chrome answers a failed create through the callback with lastError set; a
+        // callback that never runs hangs callers that promisify it.
+        if (typeof cb === "function") {
+          p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (err) {
+            setLastErr({ message: String((err && err.message) || err) });
+            try { cb(); } catch (e) {} finally { setLastErr(null); }
+          });
+          return;
+        }
         return p;
       };
     })();
