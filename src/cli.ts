@@ -10,6 +10,7 @@ import { loadManifest, analyzeManifest, resolveI18nString, transformManifest, DE
 import { scanExtension } from "./analyze/analyze.js";
 import { printIssues, countBlocking, summarizeManifestChanges, buildReportMarkdown } from "./analyze/report.js";
 import { loadBaseline, compareToBaseline, type BaselineIssue } from "./analyze/baseline.js";
+import { hostAppFeatures } from "./analyze/host-app.js";
 import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, stopChildren } from "./util.js";
 import { LSREGISTER, uninstallFromSafari, listSafariExtensions } from "./build/installer.js";
 import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/packager.js";
@@ -428,6 +429,7 @@ function analyzeOnly(
         convertible: blockingCount === 0,
         removedPermissions: permissionsToRemove,
         manifestChanges: changes,
+        hostAppFeatures: hostAppFeatures(manifest, extPath),
         issues: baseline ? issues.map((i) => ({ ...i, new: baseline.newIssues.includes(i) })) : issues,
         ...(baselineInput && baseline
           ? {
