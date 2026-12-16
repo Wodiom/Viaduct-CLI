@@ -264,7 +264,7 @@ OPTIONS
       --test-url <url>      With --test, a page to open (repeatable; default ${DEFAULT_TEST_URL})
       --force               Convert despite blocking errors
       --strict              Treat warnings as blocking too (CI gate). With --analyze,
-                            exit 1 if any warning/error is present.
+                            exit 1 if any warning or error that isn't auto-fixed remains.
       --analyze             Analyze and report only (also previews the manifest rewrites)
       --json                With --analyze, print a machine-readable JSON report.
                             With --devices, print the device list as JSON.
