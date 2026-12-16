@@ -4419,48 +4419,82 @@ var __C2S_DEBUG__ = false;
     chrome.readingList = chrome.readingList || {};
     (function () {
       var KEY = "__viaduct_readinglist__";
-      var entries = null; var loaded = false; var q = [];
       var added = eventList(), removed = eventList(), updated = eventList();
-      var persist = function () { try { if (chrome.storage && chrome.storage.local) { var b = {}; b[KEY] = entries; chrome.storage.local.set(b); } } catch (e) {} };
-      var ensure = function (cb) {
-        if (loaded) { cb(); return; }
-        q.push(cb); if (q.length > 1) return;
-        var fin = function () { loaded = true; var c = q.slice(); q = []; for (var i = 0; i < c.length; i++) try { c[i](); } catch (e) {} };
-        try {
-          if (chrome.storage && chrome.storage.local) { chrome.storage.local.get(KEY, function (g) { entries = (g && g[KEY]) || {}; fin(); }); return; }
-        } catch (e) {}
-        entries = {}; fin();
+      // Every call reads the list from storage and a change writes it straight back,
+      // one call at a time. A copy kept across calls was written back wholesale, so an
+      // entry another context added in between (the popup, next to a background that
+      // had already loaded) was lost everywhere.
+      var memory = {}; // no storage.local: this context only
+      var area = function () { try { return chrome.storage && chrome.storage.local; } catch (e) { return null; } };
+      var settleOnce = function (resolve) {
+        var done = false;
+        return function (v) { if (!done) { done = true; resolve(v); } };
       };
-      var run = function (fn, cb) {
-        if (typeof cb === "function") { ensure(function () { try { var v = fn(); setLastErr(null); cb(v); } catch (e) { setLastErr({ message: e.message }); cb(undefined); } }); return undefined; }
-        return new Promise(function (res, rej) { ensure(function () { try { res(fn()); } catch (e) { rej(e); } }); });
+      var load = function () {
+        return new Promise(function (resolve) {
+          var a = area();
+          if (!a) { resolve(memory); return; }
+          var fin = settleOnce(function (g) { var v = g && g[KEY]; resolve(v && typeof v === "object" ? v : {}); });
+          try {
+            var r = a.get(KEY, function (g) { try { void chrome.runtime.lastError; } catch (e) {} fin(g); });
+            if (r && typeof r.then === "function") r.then(fin, function () { fin(null); });
+          } catch (e) { fin(null); }
+        });
+      };
+      var save = function (entries) {
+        return new Promise(function (resolve) {
+          var a = area();
+          if (!a) { memory = entries; resolve(); return; }
+          var fin = settleOnce(resolve);
+          try {
+            var b = {}; b[KEY] = entries;
+            var r = a.set(b, function () { try { void chrome.runtime.lastError; } catch (e) {} fin(); });
+            if (r && typeof r.then === "function") r.then(fin, fin);
+          } catch (e) { fin(); }
+        });
+      };
+      var chain = Promise.resolve();
+      // fn(entries) returns the call's result; `writes` saves entries afterwards.
+      var run = function (fn, cb, writes) {
+        var p = chain.then(load).then(function (entries) {
+          var v = fn(entries);
+          return writes ? save(entries).then(function () { return v; }) : v;
+        });
+        chain = p.then(function () {}, function () {});
+        if (typeof cb !== "function") return p;
+        p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (e) {
+          setLastErr({ message: e.message });
+          try { cb(undefined); } catch (e2) {}
+          setLastErr(null);
+        });
+        return undefined;
       };
       var norm = function (e) { return { url: e.url, title: e.title || "", hasBeenRead: !!e.hasBeenRead, creationTime: e.creationTime || Date.now(), lastUpdateTime: e.lastUpdateTime || Date.now() }; };
       fill(chrome.readingList, {
         addEntry: function (entry, cb) {
-          return run(function () {
+          return run(function (entries) {
             if (!entry || !entry.url) throw new Error("A URL is required.");
             if (entries[entry.url]) throw new Error("Duplicate URL.");
-            var e = norm(entry); entries[entry.url] = e; persist(); added._emit(Object.assign({}, e)); return undefined;
-          }, cb);
+            var e = norm(entry); entries[entry.url] = e; added._emit(Object.assign({}, e)); return undefined;
+          }, cb, true);
         },
         removeEntry: function (info, cb) {
-          return run(function () {
+          return run(function (entries) {
             var url = info && info.url; var e = url && entries[url]; if (!e) throw new Error("URL not found.");
-            delete entries[url]; persist(); removed._emit(e); return undefined;
-          }, cb);
+            delete entries[url]; removed._emit(e); return undefined;
+          }, cb, true);
         },
         updateEntry: function (info, cb) {
-          return run(function () {
+          return run(function (entries) {
             var url = info && info.url; var e = url && entries[url]; if (!e) throw new Error("URL not found.");
             if (info.title != null) e.title = info.title;
             if (info.hasBeenRead != null) e.hasBeenRead = !!info.hasBeenRead;
-            e.lastUpdateTime = Date.now(); persist(); updated._emit(Object.assign({}, e)); return undefined;
-          }, cb);
+            e.lastUpdateTime = Date.now(); updated._emit(Object.assign({}, e)); return undefined;
+          }, cb, true);
         },
         query: function (info, cb) {
           if (typeof info === "function") { cb = info; info = {}; }
-          return run(function () {
+          return run(function (entries) {
             var out = [];
             for (var u in entries) {
               var e = entries[u];
