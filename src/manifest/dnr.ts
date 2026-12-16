@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { resolve, relative, isAbsolute } from "node:path";
+import { resolve, relative, isAbsolute, sep } from "node:path";
 import type { Manifest } from "../types.js";
 import { parseJsonc } from "./manifest.js";
 import { appliesToOwnRequests, forbiddenHeaderHosts, headerRulesNote, type StaticHeaderRuleset } from "./dnr-header-rules.js";
@@ -9,10 +9,14 @@ import { appliesToOwnRequests, forbiddenHeaderHosts, headerRulesNote, type Stati
 // rewrite below writeFileSync()s back to it: arbitrary file overwrite from a
 // malicious extension. Confirm the resolved path stays under stageDir.
 // String-prefix check via path.relative; fine for a local single root.
+// A leading "/" means the extension root, not the filesystem root: Chrome and
+// WebKit both strip it when loading a resource, and collectReferencedPaths stages
+// "/rules/r.json" as "rules/r.json". Without the strip resolve() returns the
+// absolute path and a valid ruleset reads as escaping.
 function resolveInside(stageDir: string, p: string): string | null {
-  const full = resolve(stageDir, p);
+  const full = resolve(stageDir, p.replace(/^\/+/, ""));
   const rel = relative(resolve(stageDir), full);
-  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
   return full;
 }
 
