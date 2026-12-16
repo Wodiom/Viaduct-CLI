@@ -4,6 +4,26 @@ import type { Issue, Manifest, Severity } from "../types.js";
 import { color } from "../util.js";
 import type { BaselineComparison } from "./baseline.js";
 
+// Report text carries strings the extension controls: its name and version, file
+// paths, and manifest values quoted inside issue messages. Written into Markdown
+// verbatim, a newline in the name forges a Status line or a heading and a `<` opens
+// HTML. Line breaks collapse to a space and Markdown punctuation is escaped.
+function mdText(s: string): string {
+  return s.replace(/\s*[\r\n]+\s*/g, " ").replace(/[\\`*_[\]<>|&]/g, "\\$&");
+}
+
+// An inline code span that holds any text: the fence is one backtick longer than
+// the longest backtick run inside, padded when the text starts or ends with one.
+// Plain values come out as the usual `value`.
+function mdCode(s: string): string {
+  const flat = s.replace(/\s*[\r\n]+\s*/g, " ");
+  let longest = 0;
+  for (const run of flat.match(/`+/g) ?? []) longest = Math.max(longest, run.length);
+  const fence = "`".repeat(longest + 1);
+  const pad = flat.startsWith("`") || flat.endsWith("`") ? " " : "";
+  return `${fence}${pad}${flat}${pad}${fence}`;
+}
+
 /**
  * Human-readable list of what transformManifest() changed, original → transformed.
  * Lets `--analyze` preview the real manifest rewrites (not just compatibility
@@ -17,7 +37,7 @@ export function summarizeManifestChanges(before: Manifest, after: Manifest): str
     if (before[key] !== undefined && after[key] === undefined) out.push(`Dropped \`${key}\` (Chrome-only).`);
   }
 
-  if (before.version !== after.version) out.push(`Version \`${before.version}\` → \`${after.version}\` (Apple format).`);
+  if (before.version !== after.version) out.push(`Version ${mdCode(String(before.version))} → ${mdCode(String(after.version))} (Apple format).`);
 
   // A malformed manifest can set permissions to a non-array (a bare string,
   // an object); guard with Array.isArray so .filter()/.includes() never throw
@@ -25,16 +45,16 @@ export function summarizeManifestChanges(before: Manifest, after: Manifest): str
   const permList = (m: Manifest, key: "permissions" | "optional_permissions"): string[] =>
     Array.isArray(m[key]) ? (m[key] as string[]) : [];
   const removedPerms = permList(before, "permissions").filter((p) => !permList(after, "permissions").includes(p));
-  if (removedPerms.length) out.push(`Removed permission(s): ${removedPerms.map((p) => `\`${p}\``).join(", ")}.`);
+  if (removedPerms.length) out.push(`Removed permission(s): ${removedPerms.map((p) => mdCode(String(p))).join(", ")}.`);
 
   const removedOptPerms = permList(before, "optional_permissions").filter((p) => !permList(after, "optional_permissions").includes(p));
-  if (removedOptPerms.length) out.push(`Removed optional permission(s): ${removedOptPerms.map((p) => `\`${p}\``).join(", ")}.`);
+  if (removedOptPerms.length) out.push(`Removed optional permission(s): ${removedOptPerms.map((p) => mdCode(String(p))).join(", ")}.`);
 
   for (const key of ["host_permissions", "optional_host_permissions"] as const) {
     const beforeHosts = Array.isArray(before[key]) ? (before[key] as unknown[]).filter((p): p is string => typeof p === "string") : [];
     const afterHosts = new Set(Array.isArray(after[key]) ? (after[key] as string[]) : []);
     const removed = beforeHosts.filter((p) => !afterHosts.has(p));
-    if (removed.length) out.push(`Removed invalid \`${key}\` pattern(s): ${removed.map((p) => `\`${p}\``).join(", ")}.`);
+    if (removed.length) out.push(`Removed invalid \`${key}\` pattern(s): ${removed.map(mdCode).join(", ")}.`);
   }
 
   if (before.background?.persistent !== false && after.background?.persistent === false)
@@ -65,7 +85,7 @@ export function summarizeManifestChanges(before: Manifest, after: Manifest): str
 
   const beforePopup = actionPopup(before);
   const afterPopup = actionPopup(after);
-  if (!beforePopup && afterPopup) out.push(`Wired toolbar popup → \`${afterPopup}\`.`);
+  if (!beforePopup && afterPopup) out.push(`Wired toolbar popup → ${mdCode(String(afterPopup))}.`);
 
   return out;
 }
@@ -210,10 +230,10 @@ export function buildReportMarkdown(meta: ReportMeta, issues: Issue[]): string {
   const fresh = baseline ? new Set(baseline.newIssues) : undefined;
 
   const lines: string[] = [
-    `# Conversion report: ${meta.name}`,
+    `# Conversion report: ${mdText(String(meta.name))}`,
     "",
     `- Status: ${status}`,
-    `- Version: ${meta.version ?? "(none)"}`,
+    `- Version: ${meta.version === undefined ? "(none)" : mdText(String(meta.version))}`,
     `- Manifest: MV${meta.manifestVersion}`,
     `- Platforms: ${meta.platforms}`,
     `- Issues: ${counts.error} error(s), ${counts.warning} warning(s), ${counts.info} info` +
@@ -224,7 +244,7 @@ export function buildReportMarkdown(meta: ReportMeta, issues: Issue[]): string {
 
   if (meta.removedPermissions && meta.removedPermissions.length > 0) {
     lines.push(`## Removed permissions (${meta.removedPermissions.length})`, "");
-    for (const p of meta.removedPermissions) lines.push(`- \`${p}\``);
+    for (const p of meta.removedPermissions) lines.push(`- ${mdCode(p)}`);
     lines.push("");
   }
 
@@ -239,18 +259,18 @@ export function buildReportMarkdown(meta: ReportMeta, issues: Issue[]): string {
     if (group.length === 0) continue;
     lines.push(`## ${HEADING[sev]} (${group.length})`, "");
     for (const i of group) {
-      const loc = i.file ? ` \`${i.file}${i.line ? `:${i.line}` : ""}\`` : "";
+      const loc = i.file ? ` ${mdCode(`${i.file}${i.line ? `:${i.line}` : ""}`)}` : "";
       const tag = i.shimmed ? " _(shimmed, handled at runtime)_" : i.autoFixed ? " _(auto-fixed)_" : "";
       const origin = fresh?.has(i) ? " _(new)_" : "";
-      lines.push(`- **[${i.category}]**${loc}${tag}${origin}: ${i.message}`);
-      if (i.fix) lines.push(`  - ${i.autoFixed ? "" : "fix: "}${i.fix}`);
+      lines.push(`- **[${mdText(i.category)}]**${loc}${tag}${origin}: ${mdText(i.message)}`);
+      if (i.fix) lines.push(`  - ${i.autoFixed ? "" : "fix: "}${mdText(i.fix)}`);
     }
     lines.push("");
   }
 
   if (baseline && baseline.fixed.length > 0) {
     lines.push(`## Fixed since the baseline (${baseline.fixed.length})`, "");
-    for (const f of baseline.fixed) lines.push(`- **[${f.category}]**${f.file ? ` \`${f.file}\`` : ""}: ${f.message}`);
+    for (const f of baseline.fixed) lines.push(`- **[${mdText(f.category)}]**${f.file ? ` ${mdCode(f.file)}` : ""}: ${mdText(f.message)}`);
     lines.push("");
   }
 
