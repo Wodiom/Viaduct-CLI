@@ -121,6 +121,23 @@ const BACKGROUND_FILE_RE = /(background|service[-_]?worker)/i;
 // works fine in Safari, so don't warn on it (it fires on most extensions). Only
 // tabs.connect — the tab/frame-targeting side — hits the bug.
 const CONNECT_RE = /tabs\.connect\s*\(/;
+// A listener on one of the events whose blocking response cancels, redirects or
+// rewrites a request, the core of a webRequest content blocker. onAuthRequired is
+// left out: password managers and proxy VPNs block it only to answer HTTP auth.
+const REQUEST_BLOCKING_LISTENER_RE = /\bon(?:BeforeRequest|BeforeSendHeaders|HeadersReceived)\s*\.\s*addListener\s*\(/g;
+
+function registersBlockingRequestListener(content: string): boolean {
+  REQUEST_BLOCKING_LISTENER_RE.lastIndex = 0;
+  for (let m; (m = REQUEST_BLOCKING_LISTENER_RE.exec(content)); ) {
+    const open = m.index + m[0].length - 1;
+    const end = matchBalancedParen(content, open);
+    if (end < 0) continue;
+    if (/["']blocking["']/.test(content.slice(open, end))) return true;
+    REQUEST_BLOCKING_LISTENER_RE.lastIndex = end;
+  }
+  return false;
+}
+
 // A __MSG_name__ token, spelled the way Chrome (and resolveI18nString) accept it.
 const MSG_TOKEN_RE = /__MSG_[A-Za-z0-9@][A-Za-z0-9_@]*?__/g;
 
@@ -461,9 +478,13 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
   // blocking return value. Unlike the generic per-file "blocking webRequest"
   // warning (scanJsContent), this is a class-level ERROR — for an ad/tracker
   // blocker, blocking IS the product, so a bundle that installs but blocks nothing
-  // is a misleading failure. Gate narrowly so a password manager (webRequestBlocking
-  // on a few auth hosts, no web-wide blocking) does not trip it, and skip extensions
-  // that already ship declarativeNetRequest (the DNR path works in Safari).
+  // is a misleading failure. Gate narrowly so a password manager or proxy VPN does
+  // not trip it, and skip extensions that already ship declarativeNetRequest (the
+  // DNR path works in Safari). The manifest alone can't tell them apart: an MV2
+  // password manager asks for webRequestBlocking and injects autofill on every
+  // site, but only blocks onAuthRequired to answer HTTP auth. So the manifest gate
+  // picks candidates here, and the error waits for source that registers a
+  // blocking listener on an event that can cancel or rewrite requests.
   const cbPerms = [
     ...(Array.isArray(manifest.permissions) ? manifest.permissions : []),
     ...(Array.isArray(manifest.optional_permissions) ? manifest.optional_permissions : []),
@@ -472,9 +493,11 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
   // rules at runtime (updateDynamicRules/updateSessionRules) ship no rule_resources at
   // all, and the transform maps the Safari-rejected declarativeNetRequestWithHostAccess
   // token back onto plain declarativeNetRequest, so their blocking path survives too.
+  const ruleResources = manifest.declarative_net_request?.rule_resources;
   const hasDnr =
-    (manifest.declarative_net_request?.rule_resources?.length ?? 0) > 0 ||
+    (Array.isArray(ruleResources) && ruleResources.length > 0) ||
     cbPerms.some((p) => typeof p === "string" && p.startsWith("declarativeNetRequest"));
+  let blockerCandidate = false;
   if (cbPerms.includes("webRequestBlocking") && !hasDnr) {
     // <all_urls> or an http(s)/any-scheme host wildcard = web-wide blocking intent.
     const BROAD_HOST = /^(?:<all_urls>|\*:\/\/\*\/\*|https?:\/\/\*\/\*)$/;
@@ -483,17 +506,12 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
       ...cbPerms, // MV2 carries host patterns in permissions
       ...arr(manifest.content_scripts).flatMap((cs: any) => arr(cs?.matches)),
     ].filter((s): s is string => typeof s === "string");
-    if (hostStrings.some((h) => BROAD_HOST.test(h))) {
-      issues.push({
-        severity: "error",
-        category: "content-blocker",
-        message:
-          "This is a content blocker built on blocking webRequest, and network blocking will NOT work in Safari (WebKit decides each request before extension JS runs and ignores the blocking return). The extension still installs and its cosmetic/element-hiding features still run.",
-        file: "manifest.json",
-        fix: "Blocking webRequest cannot block in Safari and no shim can change that. For real ad/tracker blocking, convert the extension's declarativeNetRequest build instead, such as uBlock Origin Lite (uBOL), which Safari honors.",
-      });
-    }
+    blockerCandidate = hostStrings.some((h) => BROAD_HOST.test(h));
   }
+  // Where the error goes once the source scan confirms it, so it keeps its place
+  // among the manifest-level issues.
+  const blockerAt = issues.length;
+  let blocksRequests = false;
 
   // Manifest-relative SW path, used to gate the importScripts checks to the one
   // file the converter actually rewrites.
@@ -572,7 +590,21 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
       }
     }
 
-    if (isJs) scanJsContent(content, rel, issues, rel.split("\\").join("/") === swRel);
+    if (isJs) {
+      scanJsContent(content, rel, issues, rel.split("\\").join("/") === swRel);
+      if (blockerCandidate && !blocksRequests) blocksRequests = registersBlockingRequestListener(content);
+    }
+  }
+
+  if (blocksRequests) {
+    issues.splice(blockerAt, 0, {
+      severity: "error",
+      category: "content-blocker",
+      message:
+        "This is a content blocker built on blocking webRequest, and network blocking will NOT work in Safari (WebKit decides each request before extension JS runs and ignores the blocking return). The extension still installs and its cosmetic/element-hiding features still run.",
+      file: "manifest.json",
+      fix: "Blocking webRequest cannot block in Safari and no shim can change that. For real ad/tracker blocking, convert the extension's declarativeNetRequest build instead, such as uBlock Origin Lite (uBOL), which Safari honors.",
+    });
   }
 
   if (platforms === "ios" || platforms === "all") {
