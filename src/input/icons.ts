@@ -107,7 +107,9 @@ export function synthesizePlaceholderIcons(stageDir: string, manifest: Manifest,
   const [r, g, b] = colorFor(appName);
   const icons: Record<string, string> = {};
   for (const size of SIZES) {
-    const name = `icon-${size}.png`;
+    // A name no extension ships: undeclared icon-128.png files are common (a popup
+    // or options page logo), and writing over one replaces it with a flat square.
+    const name = `viaduct-placeholder-${size}.png`;
     writeFileSync(join(stageDir, name), solidPng(size, r, g, b));
     icons[String(size)] = name;
   }
