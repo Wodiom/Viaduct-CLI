@@ -465,8 +465,9 @@ const OUTPUT_MARKERS = new Set(["staged_extension", "CONVERSION_REPORT.md", "SAF
  *
  * Returns why it refused, or null once done. A blank or mistyped -o resolves to the
  * current directory or somewhere like the home folder, so it never cleans the home
- * folder, the current directory or a parent of either, and never a directory with
- * nothing a run leaves in it.
+ * folder or a parent of the home folder or the current directory, and never a
+ * directory with nothing a run leaves in it. The current directory itself is fine
+ * when it is a previous run's output (`cd App_Safari && viaduct ../ext -o . --clean`).
  */
 export function cleanOutputDir(outputDir: string, appName: string): string | null {
   const app = appName.normalize("NFC");
@@ -485,7 +486,7 @@ export function cleanOutputDir(outputDir: string, appName: string): string | nul
   const contains = (p: string) => p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep);
   const refuse = (why: string) => `Refusing to --clean ${outputDir}: ${why} Pass -o with the conversion's own output directory.`;
   if (contains(home)) return refuse(dir === home ? "it is your home folder." : "it holds your home folder.");
-  if (contains(cwd)) return refuse(dir === cwd ? "it is the current directory." : "it holds the current directory.");
+  if (dir !== cwd && contains(cwd)) return refuse("it holds the current directory.");
 
   const isOutput = names.some((name) => {
     const n = name.normalize("NFC");
