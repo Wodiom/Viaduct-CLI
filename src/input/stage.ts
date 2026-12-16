@@ -248,10 +248,12 @@ export function guardLocaleTailMessage(stageDir: string): number {
     }
     // Only touch a catalog we can confirm is a non-empty JSON object — a broken or
     // empty one has no last message to lose, and rewriting it could only make things
-    // worse.
+    // worse. A leading BOM is fine (Chrome accepts it, and many catalogs ship one), and
+    // the textual insert below keeps it. Otherwise strict: after a trailing comma the
+    // insert would produce `,,`.
     let parsed: unknown;
     try {
-      parsed = JSON.parse(raw);
+      parsed = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
     } catch {
       continue;
     }
