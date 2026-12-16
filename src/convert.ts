@@ -141,7 +141,11 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     }
 
     if (opts.clean && existsSync(outputDir)) {
-      cleanOutputDir(outputDir, appName);
+      const refusal = cleanOutputDir(outputDir, appName);
+      if (refusal) {
+        fail(refusal);
+        return result;
+      }
       ok(`Cleaned output dir → ${outputDir}`);
     }
     mkdirSync(outputDir, { recursive: true });
