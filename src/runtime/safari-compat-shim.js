@@ -6777,8 +6777,12 @@ var __C2S_DEBUG__ = false;
     var c = rule && rule.condition;
     if (!c) return false;
     // An extension page's own fetch is an xmlhttprequest with the extension as
-    // initiator: a rule keyed on a page's domain or tab can never mean it.
-    if (c.domains || c.initiatorDomains || c.excludedInitiatorDomains || c.tabIds) return false;
+    // initiator, in no tab: a rule keyed on a page's domain or a real tab can never
+    // mean it. tabIds:[-1] (TAB_ID_NONE) is how Chrome scopes a rule to exactly those
+    // requests, and an excluded-initiator list names web domains, never the extension.
+    if (c.domains || c.initiatorDomains) return false;
+    if (c.tabIds && !(Array.isArray(c.tabIds) && c.tabIds.indexOf(-1) >= 0)) return false;
+    if (Array.isArray(c.excludedTabIds) && c.excludedTabIds.indexOf(-1) >= 0) return false;
     if (c.resourceTypes && c.resourceTypes.indexOf("xmlhttprequest") < 0) return false;
     if (c.excludedResourceTypes && c.excludedResourceTypes.indexOf("xmlhttprequest") >= 0) return false;
     var m = String(method || "GET").toLowerCase();
