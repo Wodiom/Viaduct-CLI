@@ -5412,8 +5412,14 @@ var __C2S_DEBUG__ = false;
       function promiseOrCb(fn, cb) {
         if (typeof cb === "function") {
           ensure(function () {
-            try { var v = fn(); setLastErr(null); cb(v); }
-            catch (e) { setLastErr({ message: e.message }); cb(undefined); }
+            var v;
+            try { v = fn(); }
+            catch (e) {
+              setLastErr({ message: e.message });
+              try { cb(undefined); } finally { setLastErr(null); }
+              return;
+            }
+            setLastErr(null); cb(v);
           });
           return undefined;
         }
@@ -7473,7 +7479,10 @@ var __C2S_DEBUG__ = false;
           return r ? r.message : undefined;
         });
         if (typeof cb === "function") {
-          pr.then(function (v) { cb(v); }, function (e) { setLastErr({ message: String((e && e.message) || e) }); cb(undefined); });
+          pr.then(function (v) { setLastErr(null); cb(v); }, function (e) {
+            setLastErr({ message: String((e && e.message) || e) });
+            try { cb(undefined); } finally { setLastErr(null); }
+          });
           return;
         }
         return pr;
@@ -7493,6 +7502,7 @@ var __C2S_DEBUG__ = false;
           if (!open) return; open = false; if (poll) { clearTimeout(poll); poll = null; }
           if (reason) setLastErr({ message: String(reason) });
           for (var j = 0; j < discL.length; j++) { try { discL[j](port); } catch (e) {} }
+          if (reason) setLastErr(null);
         }
         var port = {
           name: host,
