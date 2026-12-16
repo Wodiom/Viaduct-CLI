@@ -995,6 +995,15 @@ var __C2S_DEBUG__ = false;
     // a proxy port that wakes the background and reconnects — WITHOUT the caller
     // noticing (its listeners/queued sends are migrated). If the port behaves
     // (stays open or delivers a message), the wrapper is a pass-through.
+    //
+    // "Early" is bounded in time. Safari's dead port goes within a tick (the proxy
+    // trusts a port that survives 60 ms); a port that lived past EARLY_MS was
+    // accepted by a running background, and when that partner disconnects it (or
+    // Safari unloads it) the caller must see onDisconnect as in Chrome. Unbounded,
+    // a port the partner never answered on (a one-way log stream, a state reporter)
+    // buffered every send forever, absorbed the real disconnect, reconnected
+    // silently and replayed the whole history to a fresh onConnect.
+    var EARLY_MS = 500;
     function withEarlyDisconnectFallback(nativePort, connectArgs) {
       // Caller listeners are held HERE, never attached to the native port directly,
       // so the native port's early disconnect can't reach them (that disconnect is
@@ -1002,19 +1011,18 @@ var __C2S_DEBUG__ = false;
       // first, the proxy after a swap. onMessage/onDisconnect from the active port
       // dispatch to the caller's lists.
       var swapped = null;       // the proxy port, once we fall back
-      var settled = false;      // got a message OR swapped → stop watching for early-disc
-      var gotMessage = false;
+      var settled = false;      // got a message, swapped, or outlived EARLY_MS → stop watching for early-disc
       var closedByCaller = false;
       var msgListeners = [];
       var discListeners = [];
-      var queued = [];          // sends before any real port is usable
+      var queued = [];          // sends inside the early window, replayed after a swap
       function fanMsg() { var a = [].slice.call(arguments); var s = msgListeners.slice(); for (var i = 0; i < s.length; i++) { try { s[i].apply(null, a); } catch (e) {} } }
       function fanDisc() { var s = discListeners.slice(); for (var i = 0; i < s.length; i++) { try { s[i](); } catch (e) {} } }
       function bind(port) {
-        try { port.onMessage.addListener(function () { gotMessage = true; settled = true; fanMsg.apply(null, arguments); }); } catch (e) {}
+        try { port.onMessage.addListener(function () { settled = true; queued = []; fanMsg.apply(null, arguments); }); } catch (e) {}
         try {
           port.onDisconnect.addListener(function () {
-            if (port === nativePort && !gotMessage && !closedByCaller) { onEarlyDisconnect(); return; } // absorb — swap instead
+            if (port === nativePort && !settled && !closedByCaller) { onEarlyDisconnect(); return; } // absorb — swap instead
             fanDisc();
           });
         } catch (e) {}
@@ -1028,14 +1036,15 @@ var __C2S_DEBUG__ = false;
         queued = [];
       }
       try { bind(nativePort); } catch (e) { return nativePort; } // can't observe → pass-through
+      setTimeout(function () { if (!settled) { settled = true; queued = []; } }, EARLY_MS);
       function active() { return swapped || nativePort; }
       return {
         name: nativePort.name,
         postMessage: function (m) {
-          // Before the swap the native port may already be dead; buffer so nothing
-          // is lost, then replay onto the proxy. After a message proves the native
-          // port good, send directly.
-          if (!swapped && !gotMessage && !closedByCaller) { queued.push(m); try { nativePort.postMessage(m); } catch (e) {} return; }
+          // Inside the early window the native port may already be dead; buffer so
+          // nothing is lost, then replay onto the proxy. Once the port has proved
+          // good (a message, or outliving the window), send directly.
+          if (!swapped && !settled && !closedByCaller) { queued.push(m); try { nativePort.postMessage(m); } catch (e) {} return; }
           try { return active().postMessage(m); } catch (e) {}
         },
         disconnect: function () { closedByCaller = true; try { return active().disconnect(); } catch (e) {} },
@@ -1253,6 +1262,22 @@ var __C2S_DEBUG__ = false;
     try { fn.__c2sInternal = true; } catch (e) {}
     return fn;
   }
+  // The same goes for the messages the shim sends itself over runtime.sendMessage: the
+  // background wake ping ({__c2s_wake__}), {__c2sClosePanel}, {__c2sNav}, {__c2sSess…},
+  // {__c2sFrameApi}, {__c2sProxyRelay…}. Chrome would never deliver them to the extension,
+  // and a strict router throws (or answers an error) on every shape it doesn't know, once
+  // per popup open. Only listeners tagged with internalListener() get to see them.
+  function isInternalMessage(msg) {
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return false;
+    try {
+      var ks = Object.keys(msg);
+      for (var i = 0; i < ks.length; i++) if (/^__(c2s|viaduct)/.test(ks[i])) return true;
+    } catch (e) {}
+    return false;
+  }
+  function reachesListener(fn, msg) {
+    return !!(fn && fn.__c2sInternal) || !isInternalMessage(msg);
+  }
   // Canonicalize sender.origin on incoming connections/messages. Some extensions
   // privilege-gate their own pages with `sender.origin === getURL('').slice(0,-1)`; on a
   // mutable-sender browser where the case mismatches, align it. On Safari this is a no-op
@@ -1277,7 +1302,7 @@ var __C2S_DEBUG__ = false;
     // async init, reached the native addListener, and was handed __c2sPanelPort). Fresh
     // wrappers inherit from the shared event prototype, so patch that too, applying the
     // wrap only when `this` is the live event and passing every other event through.
-    var wrapEvent = function (ev, makeWrapper, isLive) {
+    var wrapEvent = function (ev, makeWrapper, isLive, isConnect) {
       if (!ev || typeof ev.addListener !== "function" || ev.__c2sWrapped) return;
       var pairs = [];
       var wrapped = function (fn) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === fn) return pairs[i][1]; return null; };
@@ -1289,7 +1314,7 @@ var __C2S_DEBUG__ = false;
             // onConnect listener Safari delivers every message a content script posts
             // on a port to the background TWICE (measured). The shim's own channels
             // all end in the background or a top-level page, so the frame needs none.
-            if (c2sFramedInWebPage) return;
+            if (isConnect && c2sFramedInWebPage) return;
             return base.call(self, fn);
           }
           if (typeof fn !== "function") return base.call(self, fn);
@@ -1370,9 +1395,10 @@ var __C2S_DEBUG__ = false;
         } catch (e) {}
         return fn.call(this, out);
       };
-    }, function (obj) { try { return obj === rt.onConnect; } catch (e) { return false; } });
-    if (canon) wrapEvent(rt.onMessage, function (fn) {
+    }, function (obj) { try { return obj === rt.onConnect; } catch (e) { return false; } }, true);
+    wrapEvent(rt.onMessage, function (fn) {
       return function (msg, sender, reply) {
+        if (isInternalMessage(msg)) return;
         try { fixSenderOrigin(sender, canon); } catch (e) {}
         try { sender = senderWithFixedUrl(sender, canon); } catch (e) {}
         return fn.call(this, msg, sender, reply);
@@ -1390,6 +1416,15 @@ var __C2S_DEBUG__ = false;
   // needs "the active tab" then throws "No active tab" and the chat/agent dies.
   // Wrap tabs.query: if an active-tab query comes back empty, retry against the
   // last-focused normal window, then any active tab. Supports callback + promise.
+  // Only that exact query is retried: one with any other filter (url, status,
+  // audible…) can be empty by design, and answering it with another window's
+  // active tab says "the current tab is on github.com" when it isn't.
+  var POPOVER_QUERY_KEYS = { active: 1, currentWindow: 1, windowType: 1 };
+  function isPopoverActiveQuery(qi) {
+    if (!qi || typeof qi !== "object" || qi.active !== true || qi.currentWindow !== true) return false;
+    for (var k in qi) if (qi[k] !== undefined && !POPOVER_QUERY_KEYS[k]) return false;
+    return true;
+  }
   function wrapTabsQuery(ns) {
     if (!ns || !ns.tabs || typeof ns.tabs.query !== "function" || ns.tabs.__c2sWrapped) return;
     var _query = ns.tabs.query.bind(ns.tabs);
@@ -1404,9 +1439,9 @@ var __C2S_DEBUG__ = false;
       });
     }
     ns.tabs.query = function (qi, cb) {
-      var wantActive = qi && qi.active;
+      var retry = isPopoverActiveQuery(qi);
       var p = runQuery(qi).then(function (res) {
-        if (res.length || !wantActive) return res;
+        if (res.length || !retry) return res;
         var q2 = Object.assign({}, qi); delete q2.currentWindow; q2.lastFocusedWindow = true;
         return runQuery(q2).then(function (r2) {
           if (r2.length) return r2;
@@ -1648,6 +1683,146 @@ var __C2S_DEBUG__ = false;
   // `viaduct --icloud-sync` splices icloud-sync.js over this marker. It installs a
   // working storage.sync, so the local mapping below then leaves sync alone.
   // __C2S_ICLOUD_SYNC__
+
+  // The shim keeps records of its own in storage.local, every one under a __c2s… or
+  // __viaduct… key: the installed version behind the onInstalled correction, the message
+  // relay's mailbox, the tabGroups/readingList/bookmarks emulations, DNR bookkeeping.
+  // Chrome would show the extension none of them, and a bundle iterating get(null) for a
+  // settings export, or reacting to any storage change, must not trip over them. So
+  // local.get(null) leaves them out, local.clear() leaves them in place (a wiped version
+  // record would turn the next spurious Safari reload into a fresh install and re-run
+  // first-run actions), and the extension's storage.onChanged listeners get "local"
+  // changes with them stripped, or no call when nothing else changed. The shim's own
+  // listeners are tagged with internalListener() and see everything, and its own reads
+  // of the whole area go through localGetAll(). Installed before storage.sync and the
+  // per-area onChanged are derived from local below, so both inherit it.
+  function isInternalKey(k) { return /^__(c2s|viaduct)/.test(k); }
+  function withoutInternalKeys(obj) {
+    if (!obj || typeof obj !== "object") return obj;
+    var out = {}, hidden = false;
+    for (var k in obj) { if (isInternalKey(k)) hidden = true; else out[k] = obj[k]; }
+    return hidden ? out : obj;
+  }
+  // [area, unfiltered get] per patched area; later wrappers of get stack on top.
+  var c2sUnfilteredGets = [];
+  function localGetAll(area, cb) {
+    for (var i = 0; i < c2sUnfilteredGets.length; i++) if (c2sUnfilteredGets[i][0] === area) return c2sUnfilteredGets[i][1].call(area, null, cb);
+    return area.get(null, cb);
+  }
+  function hideInternalStorageKeys(ns) {
+    try {
+      if (!ns || !ns.storage || !ns.storage.local) return;
+      var stg = mutableNamespace(ns, "storage") || ns.storage;
+      var area = mutableNamespace(stg, "local") || stg.local;
+      if (!area || typeof area.get !== "function") return;
+      for (var i = 0; i < c2sUnfilteredGets.length; i++) if (c2sUnfilteredGets[i][0] === area) return;
+      var nGet = area.get, nRemove = area.remove;
+      // Callback or Promise, whichever the caller used; an error reaches the callback
+      // with lastError set for its duration, like Chrome.
+      var settle = function (p, cb) {
+        if (!cb) return p;
+        p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (err) {
+          setLastErr({ message: (err && err.message) || String(err) });
+          try { cb(); } catch (e) {}
+          setLastErr(null);
+        });
+      };
+      var readAll = function () {
+        return new Promise(function (resolve, reject) {
+          var done = false;
+          var ok = function (v) { if (!done) { done = true; resolve(v || {}); } };
+          try {
+            var r = nGet.call(area, null, function (v) {
+              var le = null; try { le = api.runtime && api.runtime.lastError; } catch (e) {}
+              if (le) { if (!done) { done = true; reject(le); } } else ok(v);
+            });
+            if (r && typeof r.then === "function") r.then(ok, function (e) { if (!done) { done = true; reject(e); } });
+          } catch (e) { reject(e); }
+        });
+      };
+      var get = function () {
+        var a = [].slice.call(arguments);
+        var cb = typeof a[a.length - 1] === "function" ? a.pop() : null;
+        if (a.length && a[0] != null) { if (cb) a.push(cb); return nGet.apply(area, a); }
+        return settle(readAll().then(withoutInternalKeys), cb);
+      };
+      if (!installOverride(area, "get", get)) return;
+      c2sUnfilteredGets.push([area, nGet]);
+      if (typeof nRemove === "function") {
+        installOverride(area, "clear", function (cb) {
+          return settle(readAll().then(function (all) {
+            var ks = [];
+            for (var k in all) if (!isInternalKey(k)) ks.push(k);
+            if (!ks.length) return;
+            return new Promise(function (resolve, reject) {
+              var done = false;
+              var fin = function () { if (!done) { done = true; resolve(); } };
+              try {
+                var r = nRemove.call(area, ks, function () {
+                  var le = null; try { le = api.runtime && api.runtime.lastError; } catch (e) {}
+                  if (le) { if (!done) { done = true; reject(le); } } else fin();
+                });
+                if (r && typeof r.then === "function") r.then(fin, function (e) { if (!done) { done = true; reject(e); } });
+              } catch (e) { reject(e); }
+            });
+          }).then(function () {}), typeof cb === "function" ? cb : null);
+        });
+      }
+      var ev = stg.onChanged;
+      if (!ev || typeof ev.addListener !== "function") return;
+      var pairs = [];
+      var wrapperOf = function (fn) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === fn) return pairs[i][1]; return null; };
+      var ops = {
+        addListener: function (base, self, fn) {
+          if (typeof fn !== "function" || fn.__c2sInternal) return base.call(self, fn);
+          var w = wrapperOf(fn);
+          if (!w) {
+            w = function (changes, areaName) {
+              if (areaName === "local" && changes) {
+                changes = withoutInternalKeys(changes);
+                for (var k in changes) return fn.call(this, changes, areaName);
+                return;
+              }
+              return fn.apply(this, arguments);
+            };
+            pairs.push([fn, w]);
+          }
+          return base.call(self, w);
+        },
+        removeListener: function (base, self, fn) {
+          for (var i = 0; i < pairs.length; i++) {
+            if (pairs[i][0] !== fn) continue;
+            var w = pairs[i][1];
+            pairs.splice(i, 1);
+            return base.call(self, w);
+          }
+          return base.call(self, fn);
+        },
+        hasListener: function (base, self, fn) { return base.call(self, wrapperOf(fn) || fn); },
+      };
+      // On the event instance, and, for the fresh wrapper WebKit may hand out on a later
+      // read of storage.onChanged, on the shared event prototype, acting only when `this`
+      // is storage.onChanged (the same two-level patch as the onConnect wrap).
+      Object.keys(ops).forEach(function (name) {
+        var base = ev[name];
+        if (typeof base === "function") installOverride(ev, name, function (fn) { return ops[name](base, ev, fn); });
+      });
+      var proto = Object.getPrototypeOf(ev);
+      while (proto && !Object.prototype.hasOwnProperty.call(proto, "addListener")) proto = Object.getPrototypeOf(proto);
+      if (!proto || proto === Object.prototype) return;
+      Object.keys(ops).forEach(function (name) {
+        var pbase = proto[name];
+        if (typeof pbase !== "function") return;
+        installOverride(proto, name, function (fn) {
+          var live = false;
+          try { live = this !== ev && this === stg.onChanged; } catch (e) {}
+          return live ? ops[name](pbase, this, fn) : pbase.apply(this, arguments);
+        });
+      });
+    } catch (e) {}
+  }
+  hideInternalStorageKeys(api);
+  if (hasChrome && chrome !== api) hideInternalStorageKeys(chrome);
 
   // storage.sync has no iCloud sync in Safari; route it to local so data persists.
   // Only shim when sync is missing or non-functional — never clobber a browser
@@ -2043,6 +2218,24 @@ var __C2S_DEBUG__ = false;
     // waits on c2sGroupsReady, which the prune is what resolves.
     var c2sNativeTabsQuery = null;
     try { if (chrome.tabs && typeof chrome.tabs.query === "function") c2sNativeTabsQuery = chrome.tabs.query.bind(chrome.tabs); } catch (e) {}
+    // The window a tab is in, NONE when it can't be read. Callback in some contexts,
+    // promise in others, and a group() must never hang on it.
+    var c2sWindowOfTab = function (tabId) {
+      return new Promise(function (resolve) {
+        var timer = null;
+        var finish = function (tab) {
+          if (!resolve) return;
+          var r = resolve; resolve = null; clearTimeout(timer);
+          r(tab && typeof tab.windowId === "number" ? tab.windowId : NONE);
+        };
+        timer = setTimeout(function () { finish(null); }, 2000);
+        try {
+          if (tabId == null || !chrome.tabs || typeof chrome.tabs.get !== "function") { finish(null); return; }
+          var gp = chrome.tabs.get(tabId, function (tab) { try { void chrome.runtime.lastError; } catch (e) {} finish(tab); });
+          if (gp && typeof gp.then === "function") gp.then(finish, function () { finish(null); });
+        } catch (e) { finish(null); }
+      });
+    };
     try {
       if (chrome.storage && chrome.storage.local) {
         c2sGroupsReady = new Promise(function (resolve) {
@@ -2077,9 +2270,9 @@ var __C2S_DEBUG__ = false;
           } catch (e) { done(null); }
         });
         if (chrome.storage.onChanged && chrome.storage.onChanged.addListener) {
-          chrome.storage.onChanged.addListener(function (changes, area) {
+          chrome.storage.onChanged.addListener(internalListener(function (changes, area) {
             if (area === "local" && changes && changes[GROUPS_KEY]) c2sGroupsLoad(changes[GROUPS_KEY].newValue);
-          });
+          }));
         }
       }
     } catch (e) {}
@@ -2156,13 +2349,20 @@ var __C2S_DEBUG__ = false;
       if (chrome.tabs && typeof chrome.tabs.group !== "function") {
         chrome.tabs.group = function (opts, cb) {
           opts = opts || {};
+          var ids = opts.tabIds == null ? [] : (Array.isArray(opts.tabIds) ? opts.tabIds.slice() : [opts.tabIds]);
+          var cp = opts.createProperties;
+          // Chrome puts a new group in the window its tabs are in; without that the
+          // group reports windowId -1 and tabGroups.query({windowId}) never finds it.
           var p = c2sGroupsReady.then(function () {
-            var ids = opts.tabIds == null ? [] : (Array.isArray(opts.tabIds) ? opts.tabIds.slice() : [opts.tabIds]);
+            var joins = opts.groupId != null && opts.groupId !== NONE && c2sGroups[opts.groupId];
+            if (joins || (cp && cp.windowId != null)) return null;
+            return c2sWindowOfTab(ids[0]);
+          }).then(function (tabWindow) {
             var gid = opts.groupId;
             var created = false;
             if (gid == null || gid === NONE || !c2sGroups[gid]) {
               gid = c2sNextGid++;
-              c2sGroups[gid] = { id: gid, title: "", color: "grey", collapsed: false, windowId: opts.createProperties && opts.createProperties.windowId != null ? opts.createProperties.windowId : NONE };
+              c2sGroups[gid] = { id: gid, title: "", color: "grey", collapsed: false, windowId: cp && cp.windowId != null ? cp.windowId : (tabWindow == null ? NONE : tabWindow) };
               created = true;
             }
             for (var i = 0; i < ids.length; i++) c2sTabGroup[ids[i]] = gid;
@@ -2480,11 +2680,11 @@ var __C2S_DEBUG__ = false;
     // (content->bg is flaky on Safari, so startKeepAlive is also re-sent on navigation).
     try {
       if (chrome.runtime && chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {
-        chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+        chrome.runtime.onMessage.addListener(internalListener(function (msg, sender, sendResponse) {
           if (!msg || !msg.__c2sCdpKAQuery) return;
           var tid = sender && sender.tab && sender.tab.id;
           try { sendResponse({ active: !!(tid != null && dbgAttached[tid]) }); } catch (e) {}
-        });
+        }));
       }
     } catch (e) {}
     // Background-side keep-alive: ping the runtime on a FIXED 3s cadence to reset Safari's
@@ -3623,6 +3823,7 @@ var __C2S_DEBUG__ = false;
             };
             var willRespond = false;
             for (var i = 0; i < __localMsgFns.length; i++) {
+              if (!reachesListener(__localMsgFns[i], msg)) continue;
               var ret;
               try { ret = __localMsgFns[i](msg, sender || {}, respond); } catch (e) { continue; }
               if (ret === true) willRespond = true;
@@ -4218,48 +4419,82 @@ var __C2S_DEBUG__ = false;
     chrome.readingList = chrome.readingList || {};
     (function () {
       var KEY = "__viaduct_readinglist__";
-      var entries = null; var loaded = false; var q = [];
       var added = eventList(), removed = eventList(), updated = eventList();
-      var persist = function () { try { if (chrome.storage && chrome.storage.local) { var b = {}; b[KEY] = entries; chrome.storage.local.set(b); } } catch (e) {} };
-      var ensure = function (cb) {
-        if (loaded) { cb(); return; }
-        q.push(cb); if (q.length > 1) return;
-        var fin = function () { loaded = true; var c = q.slice(); q = []; for (var i = 0; i < c.length; i++) try { c[i](); } catch (e) {} };
-        try {
-          if (chrome.storage && chrome.storage.local) { chrome.storage.local.get(KEY, function (g) { entries = (g && g[KEY]) || {}; fin(); }); return; }
-        } catch (e) {}
-        entries = {}; fin();
+      // Every call reads the list from storage and a change writes it straight back,
+      // one call at a time. A copy kept across calls was written back wholesale, so an
+      // entry another context added in between (the popup, next to a background that
+      // had already loaded) was lost everywhere.
+      var memory = {}; // no storage.local: this context only
+      var area = function () { try { return chrome.storage && chrome.storage.local; } catch (e) { return null; } };
+      var settleOnce = function (resolve) {
+        var done = false;
+        return function (v) { if (!done) { done = true; resolve(v); } };
       };
-      var run = function (fn, cb) {
-        if (typeof cb === "function") { ensure(function () { try { var v = fn(); setLastErr(null); cb(v); } catch (e) { setLastErr({ message: e.message }); cb(undefined); } }); return undefined; }
-        return new Promise(function (res, rej) { ensure(function () { try { res(fn()); } catch (e) { rej(e); } }); });
+      var load = function () {
+        return new Promise(function (resolve) {
+          var a = area();
+          if (!a) { resolve(memory); return; }
+          var fin = settleOnce(function (g) { var v = g && g[KEY]; resolve(v && typeof v === "object" ? v : {}); });
+          try {
+            var r = a.get(KEY, function (g) { try { void chrome.runtime.lastError; } catch (e) {} fin(g); });
+            if (r && typeof r.then === "function") r.then(fin, function () { fin(null); });
+          } catch (e) { fin(null); }
+        });
+      };
+      var save = function (entries) {
+        return new Promise(function (resolve) {
+          var a = area();
+          if (!a) { memory = entries; resolve(); return; }
+          var fin = settleOnce(resolve);
+          try {
+            var b = {}; b[KEY] = entries;
+            var r = a.set(b, function () { try { void chrome.runtime.lastError; } catch (e) {} fin(); });
+            if (r && typeof r.then === "function") r.then(fin, fin);
+          } catch (e) { fin(); }
+        });
+      };
+      var chain = Promise.resolve();
+      // fn(entries) returns the call's result; `writes` saves entries afterwards.
+      var run = function (fn, cb, writes) {
+        var p = chain.then(load).then(function (entries) {
+          var v = fn(entries);
+          return writes ? save(entries).then(function () { return v; }) : v;
+        });
+        chain = p.then(function () {}, function () {});
+        if (typeof cb !== "function") return p;
+        p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (e) {
+          setLastErr({ message: e.message });
+          try { cb(undefined); } catch (e2) {}
+          setLastErr(null);
+        });
+        return undefined;
       };
       var norm = function (e) { return { url: e.url, title: e.title || "", hasBeenRead: !!e.hasBeenRead, creationTime: e.creationTime || Date.now(), lastUpdateTime: e.lastUpdateTime || Date.now() }; };
       fill(chrome.readingList, {
         addEntry: function (entry, cb) {
-          return run(function () {
+          return run(function (entries) {
             if (!entry || !entry.url) throw new Error("A URL is required.");
             if (entries[entry.url]) throw new Error("Duplicate URL.");
-            var e = norm(entry); entries[entry.url] = e; persist(); added._emit(Object.assign({}, e)); return undefined;
-          }, cb);
+            var e = norm(entry); entries[entry.url] = e; added._emit(Object.assign({}, e)); return undefined;
+          }, cb, true);
         },
         removeEntry: function (info, cb) {
-          return run(function () {
+          return run(function (entries) {
             var url = info && info.url; var e = url && entries[url]; if (!e) throw new Error("URL not found.");
-            delete entries[url]; persist(); removed._emit(e); return undefined;
-          }, cb);
+            delete entries[url]; removed._emit(e); return undefined;
+          }, cb, true);
         },
         updateEntry: function (info, cb) {
-          return run(function () {
+          return run(function (entries) {
             var url = info && info.url; var e = url && entries[url]; if (!e) throw new Error("URL not found.");
             if (info.title != null) e.title = info.title;
             if (info.hasBeenRead != null) e.hasBeenRead = !!info.hasBeenRead;
-            e.lastUpdateTime = Date.now(); persist(); updated._emit(Object.assign({}, e)); return undefined;
-          }, cb);
+            e.lastUpdateTime = Date.now(); updated._emit(Object.assign({}, e)); return undefined;
+          }, cb, true);
         },
         query: function (info, cb) {
           if (typeof info === "function") { cb = info; info = {}; }
-          return run(function () {
+          return run(function (entries) {
             var out = [];
             for (var u in entries) {
               var e = entries[u];
@@ -4603,6 +4838,29 @@ var __C2S_DEBUG__ = false;
     // calls create(name) → the throw aborts its alarm setup. Wrap the native impl to
     // always pass an object. (Only when alarms is native — the polyfill above already
     // normalizes its own args.)
+    //
+    // Both this wrapper and the contextMenus one below retry a native create that threw
+    // without the callback. The callback must still hear back: Chrome always calls it,
+    // with runtime.lastError set when the create failed, and a caller waiting on it
+    // (`new Promise(r => chrome.contextMenus.create(props, r))`) hung forever when the
+    // retry dropped it. `call(cb)` makes the native call, without a callback when cb is
+    // left out.
+    var __createRetryingWithoutCb = function (call, cb) {
+      if (typeof cb !== "function") { try { return call(); } catch (e) { return undefined; } }
+      try { return call(cb); } catch (e) {}
+      var answer = function (err) {
+        setTimeout(function () {
+          setLastErr(err ? { message: (err && err.message) || String(err) } : null);
+          try { cb(); } catch (e) {}
+          if (err) setLastErr(null);
+        }, 0);
+      };
+      var r;
+      try { r = call(); } catch (e2) { answer(e2); return undefined; }
+      if (r && typeof r.then === "function") r.then(function () { answer(null); }, function (e3) { answer(e3 || new Error("create failed")); });
+      else answer(null);
+      return r;
+    };
     try {
       if (chrome.alarms && typeof chrome.alarms.create === "function" && !chrome.alarms.__c2sCreate) {
         var __alarmCreate = chrome.alarms.create.bind(chrome.alarms);
@@ -4611,8 +4869,8 @@ var __C2S_DEBUG__ = false;
           if (typeof name === "object" && name !== null) { cb = info; info = name; name = ""; }
           if (typeof info === "function") { cb = info; info = undefined; }
           if (info == null || typeof info !== "object") info = {};
-          try { return __alarmCreate(name == null ? "" : name, info, cb); }
-          catch (e) { try { return __alarmCreate(name == null ? "" : name, info); } catch (e2) {} }
+          var n = name == null ? "" : name;
+          return __createRetryingWithoutCb(function (c) { return c ? __alarmCreate(n, info, c) : __alarmCreate(n, info); }, cb);
         };
         try { chrome.alarms.create = __wrapAlarmCreate; chrome.alarms.__c2sCreate = true; } catch (e) {
           try { Object.defineProperty(chrome.alarms, "create", { value: __wrapAlarmCreate, writable: true, configurable: true }); chrome.alarms.__c2sCreate = true; } catch (e2) {}
@@ -4679,7 +4937,7 @@ var __C2S_DEBUG__ = false;
               if (props.documentUrlPatterns === undefined) delete props.documentUrlPatterns;
             } catch (e) {}
           }
-          try { return __menuCreate(props, cb); } catch (e) { try { return __menuCreate(props); } catch (e2) {} }
+          return __createRetryingWithoutCb(function (c) { return c ? __menuCreate(props, c) : __menuCreate(props); }, cb);
         };
         try { __menuNs.create = __wrapMenuCreate; __menuNs.__c2sCreate = true; } catch (e) {
           try { Object.defineProperty(__menuNs, "create", { value: __wrapMenuCreate, writable: true, configurable: true }); __menuNs.__c2sCreate = true; } catch (e2) {}
@@ -5590,7 +5848,7 @@ var __C2S_DEBUG__ = false;
 
       try {
         if (__isExtensionCtx && chrome.runtime && chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {
-          chrome.runtime.onMessage.addListener(function (msg, sender, respond) {
+          chrome.runtime.onMessage.addListener(internalListener(function (msg, sender, respond) {
             if (!msg || !msg.__c2sNav || !sender) return;
             var tabId = sender.tab && sender.tab.id != null ? sender.tab.id : -1;
             var next = msg.__c2sNav.url;
@@ -5603,7 +5861,7 @@ var __C2S_DEBUG__ = false;
             if (prev) __emitNav(tabId, prev, next, sender.frameId, sender.documentId);
             // Answered synchronously, so this reply wins over any the bundle might send.
             try { if (typeof respond === "function") respond({ __c2sNavWatch: __navWanted() }); } catch (e) {}
-          });
+          }));
         }
       } catch (e) {}
 
@@ -6907,13 +7165,13 @@ var __C2S_DEBUG__ = false;
           } catch (e) { resolve(); }
         });
         if (api.storage.onChanged && api.storage.onChanged.addListener) {
-          api.storage.onChanged.addListener(function (changes, area) {
+          api.storage.onChanged.addListener(internalListener(function (changes, area) {
             if (area !== "local" || !changes || !changes[DNR_STATIC_KEY]) return;
             var nv = changes[DNR_STATIC_KEY].newValue;
             if (!Array.isArray(nv)) return;
             dnrStaticStored = JSON.stringify(nv.map(String).sort());
             dnrSetStaticEnabled(nv);
-          });
+          }));
         }
       }
       // Safari's own answer outranks the stored copy; read it after the storage
@@ -6982,11 +7240,11 @@ var __C2S_DEBUG__ = false;
       var hp = api.storage.local.get(DNR_HDR_KEY, function (res) { try { void (api.runtime && api.runtime.lastError); } catch (e) {} loadHdr(res); });
       if (hp && typeof hp.then === "function") hp.then(loadHdr, function () {});
       if (api.storage.onChanged && api.storage.onChanged.addListener) {
-        api.storage.onChanged.addListener(function (changes, area) {
+        api.storage.onChanged.addListener(internalListener(function (changes, area) {
           if (area !== "local" || !changes || !changes[DNR_HDR_KEY]) return;
           dnrHeaderRules = Object.create(null);
           var nv = {}; nv[DNR_HDR_KEY] = changes[DNR_HDR_KEY].newValue; loadHdr(nv);
-        });
+        }));
       }
     }
   } catch (e) {}
@@ -7393,14 +7651,14 @@ var __C2S_DEBUG__ = false;
       });
       // A page that registers rules updates storage; the background follows it.
       if (api.storage && api.storage.onChanged && api.storage.onChanged.addListener) {
-        api.storage.onChanged.addListener(function (changes, areaName) {
+        api.storage.onChanged.addListener(internalListener(function (changes, areaName) {
           if (!changes || !changes[DNR_NAV_KEY]) return;
           var store = areaName === "session" ? "session" : areaName === "local" ? "dynamic" : null;
           if (!store) return;
           var nv = changes[DNR_NAV_KEY].newValue, map = Object.create(null);
           if (nv && typeof nv === "object") for (var id in nv) map[id] = nv[id];
           dnrNavRules[store] = map;
-        });
+        }));
       }
       // The target of a redirect we just made is a navigation too; never chase it.
       var dnrNavLast = Object.create(null);
@@ -7931,7 +8189,7 @@ var __C2S_DEBUG__ = false;
       var MBX_TTL = 30000;
       function sweepStale() {
         try {
-          store.local.get(null, function (all) {
+          localGetAll(store.local, function (all) {
             if (!all) return;
             var now = Date.now(), del = [];
             for (var k in all) {
@@ -7972,6 +8230,7 @@ var __C2S_DEBUG__ = false;
         };
         var willAnswer = false;
         for (var i = 0; i < listeners.length; i++) {
+          if (!reachesListener(listeners[i], rec.msg)) continue;
           try {
             var ret = listeners[i](rec.msg, rec.sender || {}, sr);
             if (ret === true) willAnswer = true;
@@ -8012,7 +8271,7 @@ var __C2S_DEBUG__ = false;
       // pending requests that arrived while asleep and dispatch any with listeners now.
       function scanPending() {
         try {
-          store.local.get(null, function (all) {
+          localGetAll(store.local, function (all) {
             if (!all) return;
             for (var k in all) {
               if (k.indexOf(REQ) !== 0) continue;
@@ -8024,7 +8283,7 @@ var __C2S_DEBUG__ = false;
         } catch (e) {}
       }
       try {
-        store.onChanged.addListener(function (changes, area) {
+        store.onChanged.addListener(internalListener(function (changes, area) {
           if (area !== "local") return;
           for (var k in changes) {
             if (k.indexOf(REQ) !== 0) continue;
@@ -8032,7 +8291,7 @@ var __C2S_DEBUG__ = false;
             if (!rec || !rec.id || rec.from === SELF) continue;
             dispatch(rec);
           }
-        });
+        }));
       } catch (e) { return; }
       // Sender: write a request record (+ bump BELL), resolve on the first response
       // record. Safari's cross-context storage.onChanged is unreliable/badly delayed in
@@ -8070,10 +8329,10 @@ var __C2S_DEBUG__ = false;
             finish(nv && nv.has ? nv.resp : undefined);
             return true;
           }
-          var onCh = function (ch, area) {
+          var onCh = internalListener(function (ch, area) {
             if (area !== "local" || done || !ch[rspKey]) return;
             var nv = ch[rspKey].newValue; if (nv) accept(nv);
-          };
+          });
           try { store.onChanged.addListener(onCh); } catch (e) {}
           function poll() {
             if (done) return;
@@ -8385,7 +8644,7 @@ var __C2S_DEBUG__ = false;
         // recorded itself: a listener added earlier reaches the native event alone, and
         // a relayed request from another page would never see it.
         try {
-          chrome.runtime.onMessage.addListener(function (msg, sender, respond) {
+          chrome.runtime.onMessage.addListener(internalListener(function (msg, sender, respond) {
             if (!msg || msg.__c2sSess !== CH) return;
             var op = msg.op, arg = msg.arg;
             return new Promise(function (resolve) {
@@ -8403,7 +8662,7 @@ var __C2S_DEBUG__ = false;
                 } else done(undefined);
               } catch (e) { done(undefined); }
             });
-          });
+          }));
         } catch (e) {}
         return;
       }
@@ -8464,7 +8723,7 @@ var __C2S_DEBUG__ = false;
     // hand it APIs (cookies, scripting) Chrome never gives a content script.
     if (c2sIsBackgroundDoc()) {
       try {
-        chrome.runtime.onMessage.addListener(function (msg, sender, respond) {
+        chrome.runtime.onMessage.addListener(internalListener(function (msg, sender, respond) {
           var req = msg && msg[C2S_FRAME_RELAY];
           if (!req || typeof req.ns !== "string" || typeof req.m !== "string") return;
           var base = "";
@@ -8498,7 +8757,7 @@ var __C2S_DEBUG__ = false;
               else run(undefined);
             } catch (e) { fail(e); }
           });
-        });
+        }));
       } catch (e) {}
     }
 
@@ -8672,7 +8931,7 @@ var __C2S_DEBUG__ = false;
     // SW side: handle proxy-relay messages from page/sidepanel contexts and
     // forward them to the native host. Only registered in the background context.
     if (isBackground && api.runtime && api.runtime.onMessage && proxyHosts.length > 0) {
-      api.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+      api.runtime.onMessage.addListener(internalListener(function (msg, sender, sendResponse) {
         if (!msg || msg.__c2sProxyRelay !== true || !msg.req) return;
         // Safari ignores `return true` for an async sendResponse and drops the reply,
         // hanging the page-side relay (no timeout) until proxyFetch throws "empty reply".
@@ -8683,7 +8942,7 @@ var __C2S_DEBUG__ = false;
           function (r) { try { sendResponse(r); } catch (e) {} return r; },
           function (e) { var p = { error: String((e && e.message) || e) }; try { sendResponse(p); } catch (_) {} return p; }
         );
-      });
+      }));
     }
 
     if (g && typeof g.fetch === "function" && !g.fetch.__c2sPatched) {
@@ -9140,14 +9399,14 @@ var __C2S_DEBUG__ = false;
       window.addEventListener("pageshow", function () { c2sSetPanelOpen(true); c2sOpenPanel(); });
       if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage &&
           typeof chrome.runtime.onMessage.addListener === "function") {
-        chrome.runtime.onMessage.addListener(function (msg) {
+        chrome.runtime.onMessage.addListener(internalListener(function (msg) {
           if (msg && msg.__c2sClosePanel === true) {
             c2sSetPanelOpen(false);
             // window.close() is blocked after history.pushState (DOMWindow::canClose);
             // our panel doc uses replaceState only, so this is safe here.
             try { window.close(); } catch (e) {}
           }
-        });
+        }));
       }
     } catch (e) { /* ignore */ }
   }

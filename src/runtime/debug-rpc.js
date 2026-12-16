@@ -289,14 +289,14 @@
     // excludes the sender's own page from delivery, so a page-to-page request has
     // no racing undefined reply: `call runtime.sendMessage {__viaduct_rpc: req}`.
     try {
-      api.runtime.onMessage.addListener(function (msg) {
+      api.runtime.onMessage.addListener(internalListener(function (msg) {
         if (!msg || typeof msg !== "object" || !msg.__viaduct_rpc) return;
         var req = msg.__viaduct_rpc;
         if (!req || req.token !== TOKEN) return;
         dbg("[rpc] " + here + " message saw target=" + String(req.target));
         if (!matches(req.target)) return;
         return handle(req);
-      });
+      }));
     } catch (e) {}
 
     // A content script is the page's way in: it answers "content" itself and
