@@ -995,6 +995,15 @@ var __C2S_DEBUG__ = false;
     // a proxy port that wakes the background and reconnects — WITHOUT the caller
     // noticing (its listeners/queued sends are migrated). If the port behaves
     // (stays open or delivers a message), the wrapper is a pass-through.
+    //
+    // "Early" is bounded in time. Safari's dead port goes within a tick (the proxy
+    // trusts a port that survives 60 ms); a port that lived past EARLY_MS was
+    // accepted by a running background, and when that partner disconnects it (or
+    // Safari unloads it) the caller must see onDisconnect as in Chrome. Unbounded,
+    // a port the partner never answered on (a one-way log stream, a state reporter)
+    // buffered every send forever, absorbed the real disconnect, reconnected
+    // silently and replayed the whole history to a fresh onConnect.
+    var EARLY_MS = 500;
     function withEarlyDisconnectFallback(nativePort, connectArgs) {
       // Caller listeners are held HERE, never attached to the native port directly,
       // so the native port's early disconnect can't reach them (that disconnect is
@@ -1002,19 +1011,18 @@ var __C2S_DEBUG__ = false;
       // first, the proxy after a swap. onMessage/onDisconnect from the active port
       // dispatch to the caller's lists.
       var swapped = null;       // the proxy port, once we fall back
-      var settled = false;      // got a message OR swapped → stop watching for early-disc
-      var gotMessage = false;
+      var settled = false;      // got a message, swapped, or outlived EARLY_MS → stop watching for early-disc
       var closedByCaller = false;
       var msgListeners = [];
       var discListeners = [];
-      var queued = [];          // sends before any real port is usable
+      var queued = [];          // sends inside the early window, replayed after a swap
       function fanMsg() { var a = [].slice.call(arguments); var s = msgListeners.slice(); for (var i = 0; i < s.length; i++) { try { s[i].apply(null, a); } catch (e) {} } }
       function fanDisc() { var s = discListeners.slice(); for (var i = 0; i < s.length; i++) { try { s[i](); } catch (e) {} } }
       function bind(port) {
-        try { port.onMessage.addListener(function () { gotMessage = true; settled = true; fanMsg.apply(null, arguments); }); } catch (e) {}
+        try { port.onMessage.addListener(function () { settled = true; queued = []; fanMsg.apply(null, arguments); }); } catch (e) {}
         try {
           port.onDisconnect.addListener(function () {
-            if (port === nativePort && !gotMessage && !closedByCaller) { onEarlyDisconnect(); return; } // absorb — swap instead
+            if (port === nativePort && !settled && !closedByCaller) { onEarlyDisconnect(); return; } // absorb — swap instead
             fanDisc();
           });
         } catch (e) {}
@@ -1028,14 +1036,15 @@ var __C2S_DEBUG__ = false;
         queued = [];
       }
       try { bind(nativePort); } catch (e) { return nativePort; } // can't observe → pass-through
+      setTimeout(function () { if (!settled) { settled = true; queued = []; } }, EARLY_MS);
       function active() { return swapped || nativePort; }
       return {
         name: nativePort.name,
         postMessage: function (m) {
-          // Before the swap the native port may already be dead; buffer so nothing
-          // is lost, then replay onto the proxy. After a message proves the native
-          // port good, send directly.
-          if (!swapped && !gotMessage && !closedByCaller) { queued.push(m); try { nativePort.postMessage(m); } catch (e) {} return; }
+          // Inside the early window the native port may already be dead; buffer so
+          // nothing is lost, then replay onto the proxy. Once the port has proved
+          // good (a message, or outliving the window), send directly.
+          if (!swapped && !settled && !closedByCaller) { queued.push(m); try { nativePort.postMessage(m); } catch (e) {} return; }
           try { return active().postMessage(m); } catch (e) {}
         },
         disconnect: function () { closedByCaller = true; try { return active().disconnect(); } catch (e) {} },
