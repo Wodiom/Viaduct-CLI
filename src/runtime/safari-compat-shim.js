@@ -8769,14 +8769,13 @@ var __C2S_DEBUG__ = false;
           };
         } catch (e) {}
 
+        // dispatchEvent on the native XHR runs the on<type> handler as well as the
+        // addEventListener ones, so calling the handler too ran it twice. Call it
+        // directly only when there is no dispatch to do it.
         function fire(type) {
-          try { if (type === "readystatechange" && typeof xhr.onreadystatechange === "function") xhr.onreadystatechange.call(xhr, mkEvt("readystatechange")); } catch (e) {}
-          try { if (type === "load" && typeof xhr.onload === "function") xhr.onload.call(xhr, mkEvt("load")); } catch (e) {}
-          try { if (type === "loadend" && typeof xhr.onloadend === "function") xhr.onloadend.call(xhr, mkEvt("loadend")); } catch (e) {}
-          try { if (type === "error" && typeof xhr.onerror === "function") xhr.onerror.call(xhr, mkEvt("error")); } catch (e) {}
-          try { if (type === "timeout" && typeof xhr.ontimeout === "function") xhr.ontimeout.call(xhr, mkEvt("timeout")); } catch (e) {}
-          // Also honor addEventListener-registered handlers.
-          try { if (typeof xhr.dispatchEvent === "function") xhr.dispatchEvent(mkEvt(type)); } catch (e) {}
+          var ev = mkEvt(type);
+          try { if (typeof xhr.dispatchEvent === "function") { xhr.dispatchEvent(ev); return; } } catch (e) {}
+          try { var h = xhr["on" + type]; if (typeof h === "function") h.call(xhr, ev); } catch (e) {}
         }
         function mkEvt(type) {
           try { return new Event(type); } catch (e) { return { type: type, target: xhr, currentTarget: xhr }; }

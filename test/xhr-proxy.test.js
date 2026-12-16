@@ -40,7 +40,16 @@ function makeXHRClass(sandbox) {
   FakeXHR.prototype.setRequestHeader = function (k, v) { this._reqHeaders[k] = v; };
   FakeXHR.prototype.getResponseHeader = function () { return null; };
   FakeXHR.prototype.getAllResponseHeaders = function () { return ""; };
-  FakeXHR.prototype.dispatchEvent = function () { return true; };
+  // As in WebKit, dispatchEvent runs the on<type> handler and the addEventListener ones,
+  // and a throwing listener is reported, not rethrown.
+  FakeXHR.prototype.addEventListener = function (type, fn) { ((this._ls ||= {})[type] ||= []).push(fn); };
+  FakeXHR.prototype.dispatchEvent = function (ev) {
+    const h = this["on" + ev.type];
+    const run = (fn) => { try { fn.call(this, ev); } catch (e) { /* reported, not rethrown */ } };
+    if (typeof h === "function") run(h);
+    for (const fn of ((this._ls || {})[ev.type] || []).slice()) run(fn);
+    return true;
+  };
   // A native send: a cross-origin proxy host is CORS-blocked → readyState 4, status 0.
   // If the shim short-circuits (proxy path) this is never called.
   FakeXHR.prototype.send = function () {
