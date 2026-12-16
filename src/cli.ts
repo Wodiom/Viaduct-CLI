@@ -639,6 +639,18 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
+  // An empty output path resolves to the current directory, and --clean would then
+  // empty it. A script's unset variable (-o "$OUT") or a blank config field does
+  // exactly that, so a blank value is a usage error, never "here".
+  if (values.output !== undefined && !values.output.trim()) {
+    fail(
+      configApplied.has("output")
+        ? `Config "output" in ${configPath} is empty; set it to a directory or remove the key.`
+        : "--output needs a directory (got an empty value).",
+    );
+    process.exit(2);
+  }
+
   // --watch re-converts the directory it watches: one input, a directory the user
   // edits. An archive or a URL has nothing to watch.
   if (values.watch) {
