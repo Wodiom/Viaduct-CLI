@@ -24,7 +24,7 @@ import { isUrl, downloadExtension } from "./input/download.js";
 import { readDebugLog, formatDebugLog } from "./runtime/debug-logs.js";
 import { DEBUG_RPC_TOKEN_FILENAME } from "./runtime/shim.js";
 import { runSmokeTest, printSmokeReport, smokeJson, findTechnologyPreview, technologyPreviewRunning, STP_RUNNING_MESSAGE, DEFAULT_TEST_URL } from "./build/smoke.js";
-import { watchExtension } from "./watch.js";
+import { watchExtension, snapshotSource } from "./watch.js";
 import type { ConvertOptions, ConvertResult, Platforms } from "./types.js";
 
 // Option keys a config file may set. Mirrors the long-flag names in parseArgs so
@@ -1159,9 +1159,11 @@ async function main(): Promise<void> {
     report({ device, failure: { kind: "other", error } });
     anyFailed = true;
   };
-  // The single conversion --watch starts from, and what it re-runs.
+  // The single conversion --watch starts from, and what it re-runs. The source is
+  // snapshotted before it, so the watch sees edits made while it runs.
   let watchedOptions: ConvertOptions | undefined;
   let watchedResult: ConvertResult | undefined;
+  const watchBefore = values.watch && existsSync(inputs[0]) ? snapshotSource(inputs[0]) : undefined;
   for (const input of inputs) {
     if (batch) console.error(`\n${color("bold", `── ${basename(input)} ──`)}`);
 
@@ -1431,8 +1433,8 @@ async function main(): Promise<void> {
   }
   // A failed first conversion still starts the watch: the edit that fixes it
   // triggers a full conversion. Only a signal (exit 130) or a watcher error ends it.
-  if (values.watch && watchedOptions) {
-    process.exitCode = await watchExtension({ convertOptions: watchedOptions, initial: watchedResult });
+  if (values.watch && watchedOptions && watchBefore) {
+    process.exitCode = await watchExtension({ convertOptions: watchedOptions, initial: watchedResult, before: watchBefore });
     return;
   }
   // process.exit() truncates pending async stdout writes (a piped --analyze
