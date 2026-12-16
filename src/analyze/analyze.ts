@@ -717,6 +717,7 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
           file: rel,
           line: lineAt(m.index),
           fix: "Fetch favicons directly (e.g. <link> from the page) or drop the favicon UI.",
+          extensionWide: true,
         });
       }
     }
@@ -734,6 +735,7 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
           file: rel,
           line: lineAt(m.index),
           fix: "Build extension URLs with chrome.runtime.getURL(path) instead of hardcoding the id.",
+          extensionWide: true,
         });
       }
     }
@@ -748,10 +750,13 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
         issues.push({
           severity: "warning",
           category: "api",
-          message: `Link to "${m[0]}" has no Safari equivalent (no chrome://extensions/shortcuts or settings page).`,
+          // The matched URL stays out of the message: which of the two the scan
+          // meets first is incidental, and the message is part of the baseline key.
+          message: "Link to chrome://extensions or chrome://settings has no Safari equivalent (no chrome://extensions/shortcuts or settings page).",
           file: rel,
           line: lineAt(m.index),
           fix: "Shortcuts are edited in Safari → Settings → Extensions; show that hint instead of linking the chrome:// page (the shim swallows the dead navigation).",
+          extensionWide: true,
         });
       }
     }
