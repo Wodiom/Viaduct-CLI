@@ -1,11 +1,12 @@
 import { writeFileSync, readFileSync, readdirSync, copyFileSync, existsSync, statSync } from "node:fs";
-import { join, dirname, relative, basename } from "node:path";
+import { join, dirname, relative, basename, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import type { Manifest } from "../types.js";
 import type { StaticHeaderRuleset } from "../manifest/dnr-header-rules.js";
 import { TEMPLATE_DIR, RUNTIME_DIR } from "../paths.js";
 import { resolveI18nString } from "../manifest/manifest.js";
 import { walkScripts } from "../input/stage.js";
+import { warn } from "../util.js";
 
 export const SHIM_FILENAME = "safari-compat-shim.js";
 export const POLYFILL_FILENAME = "browser-polyfill.min.js";
@@ -31,6 +32,19 @@ export const DEBUG_RPC_FILENAME = "debug-rpc.js";
 export const ICLOUD_SYNC_FILENAME = "icloud-sync.js";
 /** Where convert() leaves a --debug build's RPC token: next to CONVERSION_REPORT.md. */
 export const DEBUG_RPC_TOKEN_FILENAME = "debug-rpc.token";
+
+/**
+ * Resolve a path the extension supplied (a manifest field, an importScripts literal)
+ * inside the stage, or null when it climbs out of it. These paths come from an
+ * untrusted bundle, and the steps that follow them rewrite the file they land on, so
+ * `../../<anywhere>` would otherwise have a conversion edit files elsewhere on the
+ * user's disk. A leading "/" means the extension root, as it does in Chrome.
+ */
+export function stagePath(dir: string, rel: string): string | null {
+  const root = resolve(dir);
+  const full = resolve(root, rel.replace(/^\/+/, ""));
+  return full.startsWith(root + sep) ? full : null;
+}
 
 /**
  * Copy the bundled webextension-polyfill into the staged extension so Chrome code
@@ -399,12 +413,27 @@ function pageHandlesDarkMode(dir: string, htmlFile: string, html: string): boole
   return false;
 }
 
+/**
+ * Is this .html file a page, rather than a markup partial the extension fetches and
+ * inserts into a live document? A partial (LastPass ships `<div id='alertText'></div>`
+ * dialogs that jQuery `.load()`s into its vault) must be left alone: tags injected into
+ * it are inserted along with it, and jQuery runs each `<script src>` it inserts through
+ * a synchronous XHR plus eval, the shim included, on every dialog open. A page shows
+ * itself by a doctype or any of html/head/body, and pages that omit all of those
+ * (every tag is optional) still load something: React DevTools' popups and offscreen
+ * documents are a bare `<script>` plus markup, so a script, title or meta tag counts too.
+ */
+function isHtmlDocument(html: string): boolean {
+  return /<(?:!doctype|html|head|body|script|title|meta)(?=[\s/>])/i.test(html);
+}
+
 export function injectShimIntoHtmlPages(dir: string, polyfillFile?: string): number {
   const shimTag = `<script src="/${SHIM_FILENAME}"></script>`;
   const polyTag = polyfillFile ? `<script src="/${polyfillFile}"></script>` : "";
   let count = 0;
   for (const file of walkHtmlFiles(dir)) {
     let html = readFileSync(file, "utf-8");
+    if (!isHtmlDocument(html)) continue;
     // A light page needs Chrome's light rendering. `color-scheme:light` alone is not
     // enough: Safari sets the scheme but leaves the canvas transparent and the
     // DEFAULT text color light, so a page that never set its own body
@@ -451,7 +480,7 @@ export function injectPageScript(dir: string, source: string): number {
   let count = 0;
   for (const file of walkHtmlFiles(dir)) {
     let html = readFileSync(file, "utf-8");
-    if (html.includes(tag)) continue;
+    if (html.includes(tag) || !isHtmlDocument(html)) continue;
     const at = html.indexOf(shimTag);
     html = at >= 0 ? html.slice(0, at + shimTag.length) + "\n    " + tag + html.slice(at + shimTag.length) : insertAtHeadStart(html, tag);
     writeFileSync(file, html, "utf-8");
@@ -484,7 +513,11 @@ export function findPageScript(chromeId: string | undefined): string | undefined
  * opens at usable dimensions. style-src allows 'unsafe-inline' in typical MV3 CSPs.
  */
 export function injectPopupSizing(dir: string, popupFile: string, fullHeight = false): void {
-  const file = join(dir, popupFile);
+  const file = stagePath(dir, popupFile);
+  if (!file) {
+    warn(`The action popup "${popupFile}" points outside the extension; left it unsized.`);
+    return;
+  }
   let html: string;
   try {
     html = readFileSync(file, "utf-8");
@@ -548,13 +581,15 @@ export function injectPopupSizing(dir: string, popupFile: string, fullHeight = f
  * uses top-level `import`/`export` statements or `import.meta`. Dynamic `import()` is
  * legal in a classic script and does NOT count. Source is usually minified, so match
  * only at source start or right after `;`/`}`/newline — keeps identifiers and string
- * contents ("important", "reportExport") from false-positiving.
+ * contents ("important", "reportExport") from false-positiving. The end of a block
+ * comment counts as a start too: bundlers emit a license banner and the first import
+ * on one line (`/*! @license MIT *\/import{a}from"./a.js"`).
  */
 function swNeedsModule(src: string): boolean {
   if (/\bimport\s*\.\s*meta\b/.test(src)) return true;
-  if (/(^|[;}\n])\s*import\s*["'`{*]/.test(src)) return true;
-  if (/(^|[;}\n])\s*import\s+[\w$]+\s*(?:,\s*[{*]|from\b)/.test(src)) return true;
-  if (/(^|[;}\n])\s*export\s*(?:default\b|[{*]|(?:const|let|var|function|class|async)\b)/.test(src)) return true;
+  if (/(^|[;}\n]|\*\/)\s*import\s*["'`{*]/.test(src)) return true;
+  if (/(^|[;}\n]|\*\/)\s*import\s+[\w$]+\s*(?:,\s*[{*]|from\b)/.test(src)) return true;
+  if (/(^|[;}\n]|\*\/)\s*export\s*(?:default\b|[{*]|(?:const|let|var|function|class|async)\b)/.test(src)) return true;
   return false;
 }
 
@@ -571,6 +606,11 @@ function swNeedsModule(src: string): boolean {
 export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Manifest, polyfillFile?: string): boolean {
   const sw = manifest.background?.service_worker;
   if (!sw) return false;
+  const swPath = stagePath(dir, sw);
+  if (!swPath) {
+    warn(`background.service_worker "${sw}" points outside the extension; left the background as declared.`);
+    return false;
+  }
 
   const polyTag = polyfillFile && existsSync(join(dir, polyfillFile)) ? `<script src="${polyfillFile}"></script>\n` : "";
   // --no-shim conversions have no shim file; don't reference a missing script.
@@ -636,15 +676,16 @@ export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Mani
   // background, so the click bridge finds no listeners and the toolbar button stays
   // dead. (Also avoids the module-background "silent popup failure" the README notes.)
   // Keep module only for bundles that truly need it (own import/export, import.meta)
-  // or that depend on deferred webpack chunk <script> ordering.
-  const swPath = join(dir, sw);
+  // or that depend on deferred webpack chunk <script> ordering. A background.type
+  // "module" that survived the manifest transform (--keep-module) is the user saying
+  // so explicitly, and wins over the guess.
   let swSrc = existsSync(swPath) ? readFileSync(swPath, "utf-8") : "";
   // The OAuth bridge injected `import "./identity-polyfill.js";`. In an otherwise
   // classic IIFE bundle that lone import is the only module syntax, and it's redundant
   // — identity-polyfill.js already loads as a classic <script> above. Strip it so the
   // bundle can load classic; keep it (and module) when the SW has other ESM syntax.
   const swWithoutInjected = swSrc.replace(/^import\s+["'][^"']*identity-polyfill\.js["'];\s*\n?/, "");
-  const useModule = chunkFiles.length > 0 || swNeedsModule(swWithoutInjected);
+  const useModule = manifest.background?.type === "module" || chunkFiles.length > 0 || swNeedsModule(swWithoutInjected);
   if (!useModule && swSrc !== swWithoutInjected) {
     swSrc = swWithoutInjected;
     writeFileSync(swPath, swSrc, "utf-8");
@@ -683,29 +724,56 @@ function setsNonEmptyPopup(src: string): boolean {
   return /setPopup\s*\(\s*\{[^}]*\bpopup\s*:\s*(["'`])(?!\1)[^"'`]/.test(src);
 }
 
-/** Heuristic: do the manifest's background scripts register an action click handler? */
-function backgroundRegistersActionOnClicked(dir: string, manifest: Manifest): boolean {
+/**
+ * Where the source registers a toolbar-button click: the index of the `(` opening each
+ * `<receiver>.onClicked.addListener(` whose receiver is the action. Other events share
+ * the name (contextMenus.onClicked, notifications.onClicked), and a bundle that uses one
+ * of those while mentioning `msg.action` somewhere is not registering a toolbar click.
+ * A receiver that is neither kind is an alias (Momentum:
+ * `(t=self.isServiceWorker?chrome.action:chrome.browserAction)||t.onClicked.addListener`),
+ * which counts when the file reads the action namespace off chrome/browser. Minifiers
+ * keep property names and the chrome/browser globals, so this holds on bundles.
+ */
+function actionOnClickedRegistrations(src: string): number[] {
+  const re = /([\w$]+)\s*\??\.\s*onClicked\s*\??\.\s*addListener\s*\(/g;
+  const readsAction = /\b(?:chrome|browser)\s*\??\.\s*(?:action|browserAction|pageAction)\b/.test(src);
+  const at: number[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    const receiver = m[1];
+    if (receiver === "contextMenus" || receiver === "menus" || receiver === "notifications") continue;
+    if (receiver === "action" || receiver === "browserAction" || receiver === "pageAction" || readsAction) {
+      at.push(m.index + m[0].length - 1);
+    }
+  }
+  return at;
+}
+
+/** The background files, read from the stage. A path that climbs out of it is skipped. */
+function readBackgroundSources(dir: string, manifest: Manifest): string[] {
   const files: string[] = [];
   const sw = manifest.background?.service_worker;
   if (typeof sw === "string") files.push(sw);
   for (const s of manifest.background?.scripts ?? []) if (typeof s === "string") files.push(s);
-  // Two passes over ALL background files, not a per-file short-circuit: viaduct prepends
-  // its own shim to background.scripts, and the shim references onClicked + action without
-  // any setPopup, so a per-file "onClicked here, no setPopup here → true" would fire on the
-  // shim before ever reaching the bundle's own background.js where the setPopup lives.
-  // A non-empty setPopup ANYWHERE means the button is popup-driven (Safari honors setPopup),
-  // so the bridge must not hijack it — that wins over an onClicked registration elsewhere.
+  const sources: string[] = [];
+  for (const rel of files) {
+    const p = stagePath(dir, rel.replace(/^\.\//, ""));
+    if (!p) continue;
+    try { sources.push(readFileSync(p, "utf-8")); } catch { /* missing → nothing to scan */ }
+  }
+  return sources;
+}
+
+/** Heuristic: do the manifest's background scripts register an action click handler? */
+function backgroundRegistersActionOnClicked(dir: string, manifest: Manifest): boolean {
+  // Scan ALL background files before deciding, not a per-file short-circuit. A non-empty
+  // setPopup ANYWHERE means the button is popup-driven (Safari honors setPopup), so the
+  // bridge must not hijack it — that wins over an onClicked registration in another file.
   // Empty setPopup({popup:""}) clears the popup and does not count. (TWP sets popup/popup.html.)
   let sawOnClicked = false;
-  for (const rel of files) {
-    const p = join(dir, rel.replace(/^\.?\//, ""));
-    if (!existsSync(p)) continue;
-    let src: string;
-    try { src = readFileSync(p, "utf-8"); } catch { continue; }
+  for (const src of readBackgroundSources(dir, manifest)) {
     if (setsNonEmptyPopup(src)) return false;
-    // Loose but effective on minified bundles: an onClicked registration alongside an
-    // action/browserAction reference. Favors wiring a working button over a miss.
-    if (/onClicked/.test(src) && /\b(?:action|browserAction)\b/.test(src)) sawOnClicked = true;
+    if (actionOnClickedRegistrations(src).length > 0) sawOnClicked = true;
   }
   return sawOnClicked;
 }
@@ -780,33 +848,135 @@ export function wireActionClickBridge(dir: string, manifest: Manifest): boolean 
 }
 
 /**
- * Extract the message literal the background's onClicked handler sends to the tab via
+ * Read a JS value at `src[at]` that is a literal all the way down: strings, numbers,
+ * booleans, null, and objects/arrays of the same (terser's `!0`/`!1` included).
+ * Returns the value and the index just past it, or null on anything else: an
+ * identifier, a member access, a call, a template with substitutions, a spread, a
+ * shorthand or computed key. Each of those reads a variable of the code it came from.
+ */
+function readLiteral(src: string, at: number): { value: unknown; end: number } | null {
+  let i = at;
+  const ws = () => { while (i < src.length && /\s/.test(src[i])) i++; };
+  const str = (): string | null => {
+    const q = src[i];
+    let out = "";
+    for (i++; i < src.length; i++) {
+      const c = src[i];
+      if (c === q) { i++; return out; }
+      if (q === "`" && c === "$" && src[i + 1] === "{") return null;
+      if (c !== "\\") { out += c; continue; }
+      const e = src[++i];
+      if (e === "\n") continue;
+      if (e === "x" || e === "u") {
+        const hex = e === "x" ? src.slice(i + 1, i + 3) : src[i + 1] === "{" ? src.slice(i + 2, src.indexOf("}", i)) : src.slice(i + 1, i + 5);
+        if (!/^[0-9a-f]+$/i.test(hex)) return null;
+        out += String.fromCodePoint(parseInt(hex, 16));
+        i += e === "u" && src[i + 1] === "{" ? hex.length + 2 : hex.length;
+        continue;
+      }
+      out += ({ n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", 0: "\0" } as Record<string, string>)[e] ?? e;
+    }
+    return null;
+  };
+  const value = (): { v: unknown } | null => {
+    ws();
+    const c = src[i];
+    if (c === '"' || c === "'" || c === "`") { const s = str(); return s === null ? null : { v: s }; }
+    if (c === "{") {
+      const obj: Record<string, unknown> = Object.create(null);
+      i++;
+      for (;;) {
+        ws();
+        if (src[i] === "}") { i++; return { v: obj }; }
+        let key: string | null;
+        if (src[i] === '"' || src[i] === "'") key = str();
+        else {
+          const m = /^(?:[A-Za-z_$][\w$]*|\d+)/.exec(src.slice(i, i + 256));
+          key = m ? m[0] : null;
+          if (m) i += m[0].length;
+        }
+        if (key === null) return null;
+        ws();
+        if (src[i] !== ":") return null;
+        i++;
+        const v = value();
+        if (!v) return null;
+        obj[key] = v.v;
+        ws();
+        if (src[i] === ",") i++;
+        else if (src[i] !== "}") return null;
+      }
+    }
+    if (c === "[") {
+      const arr: unknown[] = [];
+      i++;
+      for (;;) {
+        ws();
+        if (src[i] === "]") { i++; return { v: arr }; }
+        const v = value();
+        if (!v) return null;
+        arr.push(v.v);
+        ws();
+        if (src[i] === ",") i++;
+        else if (src[i] !== "]") return null;
+      }
+    }
+    const m = /^(?:!0|!1|true\b|false\b|null\b|-?(?:0[xX][0-9a-fA-F]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?![\w$.]))/.exec(src.slice(i, i + 64));
+    if (!m) return null;
+    i += m[0].length;
+    const t = m[0];
+    if (t === "!0" || t === "true") return { v: true };
+    if (t === "!1" || t === "false") return { v: false };
+    if (t === "null") return { v: null };
+    return { v: t.startsWith("-") ? -Number(t.slice(1)) : Number(t) };
+  };
+  const v = value();
+  return v ? { value: v.v, end: i } : null;
+}
+
+/**
+ * Extract the message the background's action.onClicked handler sends to the tab via
  * tabs.sendMessage. That message (e.g. {type:"TOGGLE_SHELL"}) is what actually toggles
  * the in-page UI, so an in-page hotkey can replay it to the content-script listeners the
- * shim captured — no toolbar, no popover. Returns the literal source or null when it
- * can't be determined statically (dynamic message, nested braces, no match).
+ * shim captured — no toolbar, no popover. Returns the message as JSON source, or null
+ * when it can't be determined statically: no sendMessage inside the handler, or a
+ * message that reads anything of the handler's own scope (`{type:o.TOGGLE}`,
+ * `{tabId:e.id}`, the norm in minified code). Pasted into the hotkey script, such a
+ * message throws a ReferenceError the listener loop swallows, and the hotkey is dead;
+ * null lets the click bridge replay the real listener instead.
  */
 function extractActionMessage(dir: string, manifest: Manifest): string | null {
-  const files: string[] = [];
-  const sw = manifest.background?.service_worker;
-  if (typeof sw === "string") files.push(sw);
-  for (const s of manifest.background?.scripts ?? []) if (typeof s === "string") files.push(s);
-  for (const rel of files) {
-    const p = join(dir, rel.replace(/^\.?\//, ""));
-    if (!existsSync(p)) continue;
-    let src: string;
-    try { src = readFileSync(p, "utf-8"); } catch { continue; }
-    const idx = src.search(/onClicked/);
-    if (idx < 0) continue;
-    // Within a window after the onClicked registration, find tabs.sendMessage(tab, {..}).
-    const win = src.slice(idx, idx + 600);
-    const m = win.match(/sendMessage\s*\(\s*[^,]+,\s*(\{[^{}]*\})/);
-    if (m && m[1]) return m[1];
+  for (const src of readBackgroundSources(dir, manifest)) {
+    // The handler is the argument list of the first action.onClicked.addListener call.
+    const open = actionOnClickedRegistrations(src)[0];
+    if (open === undefined) continue;
+    const close = matchBalancedParen(src, open);
+    if (close < 0) continue;
+    const handler = src.slice(open, close);
+    // tabs.sendMessage(tabId, message): runtime.sendMessage goes to the extension's own
+    // pages, never the tab's content scripts.
+    const call = /(?<!runtime\s*\.\s*)\bsendMessage\s*\(/.exec(handler);
+    if (!call) continue;
+    const callOpen = call.index + call[0].length - 1;
+    // Skip the first argument (the tab id) to its top-level comma.
+    let depth = 0;
+    const comma = walkCode(handler, callOpen, (c) => {
+      if (c === "(" || c === "[" || c === "{") depth++;
+      else if (c === ")" || c === "]" || c === "}") return --depth === 0;
+      return c === "," && depth === 1;
+    });
+    if (comma < 0 || handler[comma] !== ",") continue;
+    const lit = readLiteral(handler, comma + 1);
+    if (!lit || typeof lit.value !== "object" || lit.value === null || Array.isArray(lit.value)) continue;
+    // The literal must be the whole argument, not the start of `{…}.x` or `{…}||y`.
+    const after = /^\s*([,)])/.exec(handler.slice(lit.end));
+    if (!after) continue;
+    return JSON.stringify(lit.value);
   }
   return null;
 }
 
-interface HotkeyCombo { meta: boolean; ctrl: boolean; shift: boolean; alt: boolean; key: string; }
+interface HotkeyCombo { meta: boolean; ctrl: boolean; shift: boolean; alt: boolean; key: string; label: string; }
 
 // WebExtensions command key tokens whose DOM KeyboardEvent.key differs from the token
 // (all compared lowercased against `e.key` in the generated hotkey script). The arrow
@@ -821,25 +991,31 @@ const COMMAND_KEY_TO_DOM: Record<string, string> = {
   insert: "insert", delete: "delete", tab: "tab",
 };
 
-/** Parse a WebExtensions command key ("Command+Shift+S", "Ctrl+Shift+Y") into a combo.
+/** Parse a WebExtensions command key ("Command+Shift+S", "Ctrl+Shift+Y") into a combo,
+ *  read the way Chrome reads it on macOS: `Ctrl` is Command there, and the Control key
+ *  is spelled `MacCtrl`. The label names the keys a Mac user actually presses.
  *  Returns null when the key token can't be mapped to a DOM KeyboardEvent.key, so the
  *  caller falls back to a working default instead of wiring a hotkey that never fires. */
 function parseCombo(key: unknown): HotkeyCombo | null {
   if (typeof key !== "string" || !key) return null;
-  const combo: HotkeyCombo = { meta: false, ctrl: false, shift: false, alt: false, key: "" };
+  const combo: HotkeyCombo = { meta: false, ctrl: false, shift: false, alt: false, key: "", label: "" };
+  const names: string[] = [];
   let unmappable = false;
-  for (const part of key.split("+").map((s) => s.trim().toLowerCase())) {
-    if (part === "command" || part === "cmd") combo.meta = true;
-    else if (part === "ctrl" || part === "control" || part === "macctrl") combo.ctrl = true;
-    else if (part === "shift") combo.shift = true;
-    else if (part === "alt" || part === "option") combo.alt = true;
+  for (const raw of key.split("+").map((s) => s.trim())) {
+    const part = raw.toLowerCase();
+    if (part === "command" || part === "cmd" || part === "ctrl" || part === "control") { combo.meta = true; names.push("Command"); }
+    else if (part === "macctrl") { combo.ctrl = true; names.push("Control"); }
+    else if (part === "shift") { combo.shift = true; names.push("Shift"); }
+    else if (part === "alt" || part === "option") { combo.alt = true; names.push("Option"); }
     else if (part) {
       const named = part.replace(/^key/, "");
       if (named.length === 1) combo.key = named;
       else if (COMMAND_KEY_TO_DOM[named]) combo.key = COMMAND_KEY_TO_DOM[named];
       else unmappable = true; // a named key we can't match against e.key → bail
+      names.push(named.length === 1 ? named.toUpperCase() : raw);
     }
   }
+  combo.label = names.join("+");
   return combo.key && !unmappable ? combo : null;
 }
 
@@ -852,8 +1028,13 @@ function parseCombo(key: unknown): HotkeyCombo | null {
  * otherwise dead) and removes that now-inert command. Returns the human shortcut label, or
  * null when it can't be wired (no message, no content scripts). Must run BEFORE the SW→page
  * conversion so the background scripts are still on the manifest for the scan.
+ *
+ * Never wired for an action with a default_popup: Chrome opens the popup and never fires
+ * onClicked there, so the button already works, and the command reuse below would take
+ * away `_execute_action`, the keyboard path Safari gives that popup.
  */
 export function wireActionHotkey(dir: string, manifest: Manifest): string | null {
+  if (manifest[actionSlot(manifest)]?.default_popup) return null;
   if (!backgroundRegistersActionOnClicked(dir, manifest)) return null;
   if (!Array.isArray(manifest.content_scripts) || manifest.content_scripts.length === 0) return null;
   const msg = extractActionMessage(dir, manifest);
@@ -873,10 +1054,9 @@ export function wireActionHotkey(dir: string, manifest: Manifest): string | null
   const names = Object.keys(commands);
   const preferred = names.includes("_execute_action") ? "_execute_action" : names.length === 1 ? names[0] : null;
   let combo: HotkeyCombo | null = preferred ? parseCombo(keyOf(preferred)) : null;
-  let label = "";
-  let usedCmd: string | null = null;
-  if (combo && preferred) { label = String(keyOf(preferred)); usedCmd = preferred; }
-  if (!combo) { combo = { meta: false, ctrl: true, shift: true, alt: false, key: "y" }; label = "Ctrl+Shift+Y"; }
+  const usedCmd = combo ? preferred : null;
+  if (!combo) combo = { meta: false, ctrl: true, shift: true, alt: false, key: "y", label: "Control+Shift+Y" };
+  const label = combo.label;
   if (usedCmd) {
     delete commands[usedCmd];
     if (Object.keys(commands).length === 0) delete manifest.commands;
@@ -886,7 +1066,7 @@ export function wireActionHotkey(dir: string, manifest: Manifest): string | null
   const js = `(function () {
   if (typeof window === "undefined" || self.__viaductHotkeyBound) return;
   self.__viaductHotkeyBound = true;
-  var COMBO = ${JSON.stringify(combo)};
+  var COMBO = ${JSON.stringify({ meta: combo.meta, ctrl: combo.ctrl, shift: combo.shift, alt: combo.alt, key: combo.key })};
   // Safari never fires action.onClicked/commands.onCommand for a converted extension, and
   // draws a popover for any toolbar popup. This page-level keydown is the
   // popover-free path: replay the action's own message to the runtime.onMessage listeners
@@ -992,9 +1172,11 @@ export function wireUserScriptsContentScript(
     if (!m) return null;
     var scheme = m[1] === "*" ? "https?" : escapeRe(m[1]);
     var host = m[2];
+    // A pattern without a port matches every port (http://localhost/* covers
+    // localhost:3000), as in Chrome; "*" already spans one.
     var hostRe = host === "*" ? "[^/]+"
-      : host.indexOf("*.") === 0 ? "(?:[^/]+\\\\.)?" + escapeRe(host.slice(2))
-      : escapeRe(host);
+      : (host.indexOf("*.") === 0 ? "(?:[^/]+\\\\.)?" + escapeRe(host.slice(2)) : escapeRe(host)) +
+        (/:\\d*\$/.test(host) ? "" : "(?::\\\\d+)?");
     var pathRe = escapeRe(m[3]).replace(/\\*/g, ".*");
     try { return new RegExp("^" + scheme + ":\\\\/\\\\/" + hostRe + pathRe + "\$"); } catch (e) { return null; }
   }
@@ -1311,8 +1493,8 @@ interface HoistResult {
 
 function hoistImportScripts(dir: string, swPath: string): HoistResult {
   const none: HoistResult = { tags: "", hoisted: new Set(), dynamic: false };
-  const swFile = join(dir, swPath);
-  if (!existsSync(swFile)) return none;
+  const swFile = stagePath(dir, swPath);
+  if (!swFile || !existsSync(swFile)) return none;
 
   // Hoisted files can THEMSELVES call importScripts (a lib pulled in by the SW
   // pulling in its own dep), so neutralize + hoist depth-first: a file's targets
@@ -1325,7 +1507,7 @@ function hoistImportScripts(dir: string, swPath: string): HoistResult {
   // standard `typeof importScripts === "function"` worker-detection idiom
   // (crxviewer's Prism glue clobbers its own page-loaded Prism when that check
   // lies).
-  const swDir = dirname(swPath); // e.g. "service-worker"
+  const swDir = dirname(swPath.replace(/^\/+/, "")); // e.g. "service-worker"
   const tags: string[] = [];
   const seen = new Set<string>();
   let dynamic = false;
@@ -1361,7 +1543,8 @@ export function rootLiteralsFromGetURL(argList: string): string {
  * plus whether any call had a runtime-computed argument.
  */
 function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: string): { targets: string[]; dynamic: boolean } {
-  const filePath = join(dir, rootRel);
+  const filePath = stagePath(dir, rootRel);
+  if (!filePath) return { targets: [], dynamic: false };
   let src: string;
   try {
     src = readFileSync(filePath, "utf-8");
@@ -1413,8 +1596,15 @@ function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: strin
       // worker in a subdirectory: join(".", "/a.js") normalizes to "a.js" by luck.
       const fromRoot = (literal.startsWith("/") ? literal.slice(1) : join(resolveDir, literal))
         .split("\\").join("/");
+      // A target outside the extension is never read, rewritten or tagged: the hoist
+      // would otherwise neutralize the importScripts calls inside it, in place.
+      const target = stagePath(dir, fromRoot);
+      if (!target) {
+        warn(`importScripts("${literal}") in ${rootRel} points outside the extension; not hoisted.`);
+        continue;
+      }
       // Unresolved, or not a file → skip the tag; the no-op replacement still applies.
-      if (isFile(join(dir, fromRoot))) targets.push(fromRoot);
+      if (isFile(target)) targets.push(fromRoot);
     }
     out += src.slice(last, mm.index) + "void 0 /* importScripts hoisted to background.html */";
     last = end;

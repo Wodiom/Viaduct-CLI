@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { join, dirname, relative } from "node:path";
 import type { Manifest } from "../types.js";
 import { TEMPLATE_DIR } from "../paths.js";
+import { stagePath } from "./shim.js";
 
 export const BRIDGE_POLYFILL = "identity-polyfill.js";
 export const BRIDGE_PAGE = "page-bridge.js";
@@ -72,6 +73,9 @@ export function applyOAuthBridge(stageDir: string, manifest: Manifest, chromeId?
   const rawSw = manifest.background?.service_worker;
   const sw = typeof rawSw === "string" ? rawSw.replace(/^\/+/, "") : rawSw;
   if (!sw) return notes; // only MV3 service-worker extensions have this handshake
+  // A service_worker outside the extension is never edited (the polyfill import below
+  // writes into it); the SW conversion warns about the path and leaves it alone too.
+  if (!stagePath(stageDir, sw)) return notes;
 
   // 1. Emit the identity polyfill — it shims chrome.identity in the SW and is
   //    imported below regardless of whether the page bridge gets wired. Only the

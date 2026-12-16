@@ -79,7 +79,7 @@ test("no hotkey without content scripts (nothing in-page to toggle)", () => {
   }
 });
 
-test("defaults to Ctrl+Shift+Y when the extension declares no command", () => {
+test("defaults to Control+Shift+Y when the extension declares no command", () => {
   const dir = stage({
     "bg.js": "chrome.action.onClicked.addListener(t => chrome.tabs.sendMessage(t.id, {type:'GO'}));",
     "content.js": "chrome.runtime.onMessage.addListener(e => {});",
@@ -91,7 +91,7 @@ test("defaults to Ctrl+Shift+Y when the extension declares no command", () => {
     content_scripts: [{ matches: ["<all_urls>"], js: ["content.js"] }],
   };
   try {
-    assert.equal(wireActionHotkey(dir, manifest), "Ctrl+Shift+Y");
+    assert.equal(wireActionHotkey(dir, manifest), "Control+Shift+Y");
     const js = readFileSync(join(dir, "__viaduct-hotkey.js"), "utf-8");
     assert.match(js, /"ctrl":true/);
     assert.match(js, /"key":"y"/);
@@ -117,7 +117,7 @@ test("with several ambiguous commands, uses the default and leaves commands unto
     },
   };
   try {
-    assert.equal(wireActionHotkey(dir, manifest), "Ctrl+Shift+Y");
+    assert.equal(wireActionHotkey(dir, manifest), "Control+Shift+Y");
     // ambiguous → don't steal a key; both commands remain
     assert.deepEqual(Object.keys(manifest.commands), ["open-settings", "next-tab"]);
   } finally {
@@ -164,7 +164,7 @@ test("maps a named command key (Up) to its DOM e.key form (arrowup), not the bar
     commands: { "_execute_action": { suggested_key: { default: "Ctrl+Shift+Up" } } },
   };
   try {
-    assert.equal(wireActionHotkey(dir, manifest), "Ctrl+Shift+Up");
+    assert.equal(wireActionHotkey(dir, manifest), "Command+Shift+Up");
     const js = readFileSync(join(dir, "__viaduct-hotkey.js"), "utf-8");
     assert.match(js, /"key":"arrowup"/);
     assert.doesNotMatch(js, /"key":"up"/);
@@ -173,7 +173,7 @@ test("maps a named command key (Up) to its DOM e.key form (arrowup), not the bar
   }
 });
 
-test("falls back to the Ctrl+Shift+Y default when the command key is unmappable", () => {
+test("falls back to the Control+Shift+Y default when the command key is unmappable", () => {
   // A named key we can't map to an e.key (e.g. a function key token) must NOT wire a
   // dead shortcut — parseCombo bails and the caller uses its working default.
   const dir = stage({
@@ -188,7 +188,7 @@ test("falls back to the Ctrl+Shift+Y default when the command key is unmappable"
     commands: { "_execute_action": { suggested_key: { default: "Ctrl+Shift+MediaPlayPause" } } },
   };
   try {
-    assert.equal(wireActionHotkey(dir, manifest), "Ctrl+Shift+Y");
+    assert.equal(wireActionHotkey(dir, manifest), "Control+Shift+Y");
     const js = readFileSync(join(dir, "__viaduct-hotkey.js"), "utf-8");
     assert.match(js, /"key":"y"/);
     // the unmappable command was NOT reused, so it stays on the manifest
