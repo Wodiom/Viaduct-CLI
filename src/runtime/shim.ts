@@ -1,11 +1,12 @@
 import { writeFileSync, readFileSync, readdirSync, copyFileSync, existsSync, statSync } from "node:fs";
-import { join, dirname, relative, basename } from "node:path";
+import { join, dirname, relative, basename, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import type { Manifest } from "../types.js";
 import type { StaticHeaderRuleset } from "../manifest/dnr-header-rules.js";
 import { TEMPLATE_DIR, RUNTIME_DIR } from "../paths.js";
 import { resolveI18nString } from "../manifest/manifest.js";
 import { walkScripts } from "../input/stage.js";
+import { warn } from "../util.js";
 
 export const SHIM_FILENAME = "safari-compat-shim.js";
 export const POLYFILL_FILENAME = "browser-polyfill.min.js";
@@ -31,6 +32,19 @@ export const DEBUG_RPC_FILENAME = "debug-rpc.js";
 export const ICLOUD_SYNC_FILENAME = "icloud-sync.js";
 /** Where convert() leaves a --debug build's RPC token: next to CONVERSION_REPORT.md. */
 export const DEBUG_RPC_TOKEN_FILENAME = "debug-rpc.token";
+
+/**
+ * Resolve a path the extension supplied (a manifest field, an importScripts literal)
+ * inside the stage, or null when it climbs out of it. These paths come from an
+ * untrusted bundle, and the steps that follow them rewrite the file they land on, so
+ * `../../<anywhere>` would otherwise have a conversion edit files elsewhere on the
+ * user's disk. A leading "/" means the extension root, as it does in Chrome.
+ */
+export function stagePath(dir: string, rel: string): string | null {
+  const root = resolve(dir);
+  const full = resolve(root, rel.replace(/^\/+/, ""));
+  return full.startsWith(root + sep) ? full : null;
+}
 
 /**
  * Copy the bundled webextension-polyfill into the staged extension so Chrome code
@@ -484,7 +498,11 @@ export function findPageScript(chromeId: string | undefined): string | undefined
  * opens at usable dimensions. style-src allows 'unsafe-inline' in typical MV3 CSPs.
  */
 export function injectPopupSizing(dir: string, popupFile: string, fullHeight = false): void {
-  const file = join(dir, popupFile);
+  const file = stagePath(dir, popupFile);
+  if (!file) {
+    warn(`The action popup "${popupFile}" points outside the extension; left it unsized.`);
+    return;
+  }
   let html: string;
   try {
     html = readFileSync(file, "utf-8");
@@ -571,6 +589,11 @@ function swNeedsModule(src: string): boolean {
 export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Manifest, polyfillFile?: string): boolean {
   const sw = manifest.background?.service_worker;
   if (!sw) return false;
+  const swPath = stagePath(dir, sw);
+  if (!swPath) {
+    warn(`background.service_worker "${sw}" points outside the extension; left the background as declared.`);
+    return false;
+  }
 
   const polyTag = polyfillFile && existsSync(join(dir, polyfillFile)) ? `<script src="${polyfillFile}"></script>\n` : "";
   // --no-shim conversions have no shim file; don't reference a missing script.
@@ -637,7 +660,6 @@ export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Mani
   // dead. (Also avoids the module-background "silent popup failure" the README notes.)
   // Keep module only for bundles that truly need it (own import/export, import.meta)
   // or that depend on deferred webpack chunk <script> ordering.
-  const swPath = join(dir, sw);
   let swSrc = existsSync(swPath) ? readFileSync(swPath, "utf-8") : "";
   // The OAuth bridge injected `import "./identity-polyfill.js";`. In an otherwise
   // classic IIFE bundle that lone import is the only module syntax, and it's redundant
@@ -1311,8 +1333,8 @@ interface HoistResult {
 
 function hoistImportScripts(dir: string, swPath: string): HoistResult {
   const none: HoistResult = { tags: "", hoisted: new Set(), dynamic: false };
-  const swFile = join(dir, swPath);
-  if (!existsSync(swFile)) return none;
+  const swFile = stagePath(dir, swPath);
+  if (!swFile || !existsSync(swFile)) return none;
 
   // Hoisted files can THEMSELVES call importScripts (a lib pulled in by the SW
   // pulling in its own dep), so neutralize + hoist depth-first: a file's targets
@@ -1325,7 +1347,7 @@ function hoistImportScripts(dir: string, swPath: string): HoistResult {
   // standard `typeof importScripts === "function"` worker-detection idiom
   // (crxviewer's Prism glue clobbers its own page-loaded Prism when that check
   // lies).
-  const swDir = dirname(swPath); // e.g. "service-worker"
+  const swDir = dirname(swPath.replace(/^\/+/, "")); // e.g. "service-worker"
   const tags: string[] = [];
   const seen = new Set<string>();
   let dynamic = false;
@@ -1361,7 +1383,8 @@ export function rootLiteralsFromGetURL(argList: string): string {
  * plus whether any call had a runtime-computed argument.
  */
 function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: string): { targets: string[]; dynamic: boolean } {
-  const filePath = join(dir, rootRel);
+  const filePath = stagePath(dir, rootRel);
+  if (!filePath) return { targets: [], dynamic: false };
   let src: string;
   try {
     src = readFileSync(filePath, "utf-8");
@@ -1413,8 +1436,15 @@ function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: strin
       // worker in a subdirectory: join(".", "/a.js") normalizes to "a.js" by luck.
       const fromRoot = (literal.startsWith("/") ? literal.slice(1) : join(resolveDir, literal))
         .split("\\").join("/");
+      // A target outside the extension is never read, rewritten or tagged: the hoist
+      // would otherwise neutralize the importScripts calls inside it, in place.
+      const target = stagePath(dir, fromRoot);
+      if (!target) {
+        warn(`importScripts("${literal}") in ${rootRel} points outside the extension; not hoisted.`);
+        continue;
+      }
       // Unresolved, or not a file → skip the tag; the no-op replacement still applies.
-      if (isFile(join(dir, fromRoot))) targets.push(fromRoot);
+      if (isFile(target)) targets.push(fromRoot);
     }
     out += src.slice(last, mm.index) + "void 0 /* importScripts hoisted to background.html */";
     last = end;
