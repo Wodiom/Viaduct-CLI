@@ -705,29 +705,56 @@ function setsNonEmptyPopup(src: string): boolean {
   return /setPopup\s*\(\s*\{[^}]*\bpopup\s*:\s*(["'`])(?!\1)[^"'`]/.test(src);
 }
 
-/** Heuristic: do the manifest's background scripts register an action click handler? */
-function backgroundRegistersActionOnClicked(dir: string, manifest: Manifest): boolean {
+/**
+ * Where the source registers a toolbar-button click: the index of the `(` opening each
+ * `<receiver>.onClicked.addListener(` whose receiver is the action. Other events share
+ * the name (contextMenus.onClicked, notifications.onClicked), and a bundle that uses one
+ * of those while mentioning `msg.action` somewhere is not registering a toolbar click.
+ * A receiver that is neither kind is an alias (Momentum:
+ * `(t=self.isServiceWorker?chrome.action:chrome.browserAction)||t.onClicked.addListener`),
+ * which counts when the file reads the action namespace off chrome/browser. Minifiers
+ * keep property names and the chrome/browser globals, so this holds on bundles.
+ */
+function actionOnClickedRegistrations(src: string): number[] {
+  const re = /([\w$]+)\s*\??\.\s*onClicked\s*\??\.\s*addListener\s*\(/g;
+  const readsAction = /\b(?:chrome|browser)\s*\??\.\s*(?:action|browserAction|pageAction)\b/.test(src);
+  const at: number[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    const receiver = m[1];
+    if (receiver === "contextMenus" || receiver === "menus" || receiver === "notifications") continue;
+    if (receiver === "action" || receiver === "browserAction" || receiver === "pageAction" || readsAction) {
+      at.push(m.index + m[0].length - 1);
+    }
+  }
+  return at;
+}
+
+/** The background files, read from the stage. A path that climbs out of it is skipped. */
+function readBackgroundSources(dir: string, manifest: Manifest): string[] {
   const files: string[] = [];
   const sw = manifest.background?.service_worker;
   if (typeof sw === "string") files.push(sw);
   for (const s of manifest.background?.scripts ?? []) if (typeof s === "string") files.push(s);
-  // Two passes over ALL background files, not a per-file short-circuit: viaduct prepends
-  // its own shim to background.scripts, and the shim references onClicked + action without
-  // any setPopup, so a per-file "onClicked here, no setPopup here → true" would fire on the
-  // shim before ever reaching the bundle's own background.js where the setPopup lives.
-  // A non-empty setPopup ANYWHERE means the button is popup-driven (Safari honors setPopup),
-  // so the bridge must not hijack it — that wins over an onClicked registration elsewhere.
+  const sources: string[] = [];
+  for (const rel of files) {
+    const p = stagePath(dir, rel.replace(/^\.\//, ""));
+    if (!p) continue;
+    try { sources.push(readFileSync(p, "utf-8")); } catch { /* missing → nothing to scan */ }
+  }
+  return sources;
+}
+
+/** Heuristic: do the manifest's background scripts register an action click handler? */
+function backgroundRegistersActionOnClicked(dir: string, manifest: Manifest): boolean {
+  // Scan ALL background files before deciding, not a per-file short-circuit. A non-empty
+  // setPopup ANYWHERE means the button is popup-driven (Safari honors setPopup), so the
+  // bridge must not hijack it — that wins over an onClicked registration in another file.
   // Empty setPopup({popup:""}) clears the popup and does not count. (TWP sets popup/popup.html.)
   let sawOnClicked = false;
-  for (const rel of files) {
-    const p = join(dir, rel.replace(/^\.?\//, ""));
-    if (!existsSync(p)) continue;
-    let src: string;
-    try { src = readFileSync(p, "utf-8"); } catch { continue; }
+  for (const src of readBackgroundSources(dir, manifest)) {
     if (setsNonEmptyPopup(src)) return false;
-    // Loose but effective on minified bundles: an onClicked registration alongside an
-    // action/browserAction reference. Favors wiring a working button over a miss.
-    if (/onClicked/.test(src) && /\b(?:action|browserAction)\b/.test(src)) sawOnClicked = true;
+    if (actionOnClickedRegistrations(src).length > 0) sawOnClicked = true;
   }
   return sawOnClicked;
 }
@@ -802,27 +829,21 @@ export function wireActionClickBridge(dir: string, manifest: Manifest): boolean 
 }
 
 /**
- * Extract the message literal the background's onClicked handler sends to the tab via
+ * Extract the message the background's action.onClicked handler sends to the tab via
  * tabs.sendMessage. That message (e.g. {type:"TOGGLE_SHELL"}) is what actually toggles
  * the in-page UI, so an in-page hotkey can replay it to the content-script listeners the
  * shim captured — no toolbar, no popover. Returns the literal source or null when it
  * can't be determined statically (dynamic message, nested braces, no match).
  */
 function extractActionMessage(dir: string, manifest: Manifest): string | null {
-  const files: string[] = [];
-  const sw = manifest.background?.service_worker;
-  if (typeof sw === "string") files.push(sw);
-  for (const s of manifest.background?.scripts ?? []) if (typeof s === "string") files.push(s);
-  for (const rel of files) {
-    const p = join(dir, rel.replace(/^\.?\//, ""));
-    if (!existsSync(p)) continue;
-    let src: string;
-    try { src = readFileSync(p, "utf-8"); } catch { continue; }
-    const idx = src.search(/onClicked/);
-    if (idx < 0) continue;
-    // Within a window after the onClicked registration, find tabs.sendMessage(tab, {..}).
-    const win = src.slice(idx, idx + 600);
-    const m = win.match(/sendMessage\s*\(\s*[^,]+,\s*(\{[^{}]*\})/);
+  for (const src of readBackgroundSources(dir, manifest)) {
+    // The handler is the argument list of the first action.onClicked.addListener call.
+    const open = actionOnClickedRegistrations(src)[0];
+    if (open === undefined) continue;
+    const close = matchBalancedParen(src, open);
+    if (close < 0) continue;
+    // Find tabs.sendMessage(tab, {..}) inside that handler.
+    const m = src.slice(open, close).match(/sendMessage\s*\(\s*[^,]+,\s*(\{[^{}]*\})/);
     if (m && m[1]) return m[1];
   }
   return null;
@@ -874,8 +895,13 @@ function parseCombo(key: unknown): HotkeyCombo | null {
  * otherwise dead) and removes that now-inert command. Returns the human shortcut label, or
  * null when it can't be wired (no message, no content scripts). Must run BEFORE the SW→page
  * conversion so the background scripts are still on the manifest for the scan.
+ *
+ * Never wired for an action with a default_popup: Chrome opens the popup and never fires
+ * onClicked there, so the button already works, and the command reuse below would take
+ * away `_execute_action`, the keyboard path Safari gives that popup.
  */
 export function wireActionHotkey(dir: string, manifest: Manifest): string | null {
+  if (manifest[actionSlot(manifest)]?.default_popup) return null;
   if (!backgroundRegistersActionOnClicked(dir, manifest)) return null;
   if (!Array.isArray(manifest.content_scripts) || manifest.content_scripts.length === 0) return null;
   const msg = extractActionMessage(dir, manifest);

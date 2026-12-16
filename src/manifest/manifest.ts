@@ -924,10 +924,12 @@ function backgroundRegistersActionOnClicked(manifest: Manifest, extPath: string)
   for (const s of manifest.background?.scripts ?? []) if (typeof s === "string") files.push(s);
   // Collective scan over all background files (not a per-file short-circuit): a non-empty
   // setPopup ANYWHERE makes the button popup-driven, which wins over an onClicked
-  // registration in another file. Mirrors the shim's detector (runtime/shim.ts); the shim
-  // there is prepended to background.scripts and references onClicked without setPopup, so
-  // a per-file return-true would fire on it before reaching the bundle's own setPopup.
-  // Empty setPopup({popup:""}) clears the popup and doesn't count.
+  // registration in another file. Mirrors the shim's detector (runtime/shim.ts).
+  // Empty setPopup({popup:""}) clears the popup and doesn't count. The click is matched on
+  // the action's own event: contextMenus.onClicked and notifications.onClicked share the
+  // name, and a bundle using one of those does not drive its toolbar button from code. An
+  // aliased receiver (`t.onClicked.addListener`, t being chrome.action) counts when the
+  // file reads the action namespace off chrome/browser.
   let sawOnClicked = false;
   for (const rel of files) {
     const p = join(extPath, rel.replace(/^\.?\//, ""));
@@ -935,7 +937,11 @@ function backgroundRegistersActionOnClicked(manifest: Manifest, extPath: string)
     let src: string;
     try { src = readFileSync(p, "utf-8"); } catch { continue; }
     if (/setPopup\s*\(\s*\{[^}]*\bpopup\s*:\s*(["'`])(?!\1)[^"'`]/.test(src)) return false;
-    if (/onClicked/.test(src) && /\b(?:action|browserAction)\b/.test(src)) sawOnClicked = true;
+    const readsAction = /\b(?:chrome|browser)\s*\??\.\s*(?:action|browserAction|pageAction)\b/.test(src);
+    for (const m of src.matchAll(/([\w$]+)\s*\??\.\s*onClicked\s*\??\.\s*addListener\s*\(/g)) {
+      if (m[1] === "contextMenus" || m[1] === "menus" || m[1] === "notifications") continue;
+      if (m[1] === "action" || m[1] === "browserAction" || m[1] === "pageAction" || readsAction) sawOnClicked = true;
+    }
   }
   return sawOnClicked;
 }
