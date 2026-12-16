@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, existsSync, realpathSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, posix } from "node:path";
 import type { Issue, Manifest, Platforms } from "../types.js";
 import { UNSUPPORTED_APIS, parseJsonc, resolveI18nStringStrict } from "../manifest/manifest.js";
 import { matchBalancedParen, rootLiteralsFromGetURL, importScriptsTargets } from "../runtime/shim.js";
@@ -80,19 +80,106 @@ const API_PATTERNS = Object.entries(UNSUPPORTED_APIS).map(([api, info]) => {
   if (api.includes("\\")) {
     // Widen a chrome. prefix to (?:chrome|browser). — polyfill code says browser.*.
     const source = api.replace(/\./g, "\\.").replace(/^chrome\\\./, "(?:chrome|browser)\\.");
-    return { name, literal: null as string | null, re: new RegExp(source), info };
+    return { name, literal: null as string | null, re: new RegExp(source, "g"), info };
   }
   return { name, literal: api, re: null as RegExp | null, info };
 });
 
+// The first occurrence of an API pattern at or after `from`.
 // webextension-polyfill extensions write browser.identity etc. — probe both prefixes.
-function indexOfApi(content: string, literal: string): number {
-  const a = content.indexOf(literal);
+function indexOfApi(content: string, pattern: (typeof API_PATTERNS)[number], from: number): number {
+  const { literal, re } = pattern;
+  if (literal === null) {
+    re!.lastIndex = from;
+    return re!.exec(content)?.index ?? -1;
+  }
+  const a = content.indexOf(literal, from);
   if (!literal.startsWith("chrome.")) return a;
-  const b = content.indexOf("browser." + literal.slice("chrome.".length));
+  const b = content.indexOf("browser." + literal.slice("chrome.".length), from);
   if (a === -1) return b;
   if (b === -1) return a;
   return Math.min(a, b);
+}
+
+const enum LexState { Code, LineComment, BlockComment, Literal }
+
+/**
+ * Where content[to] lands when content[from, to) is lexed as code: in code, in a
+ * // or /* comment, or inside a string, template or regex literal. Strings and
+ * regex literals are skipped so "https://…" or "*\/*" don't read as comments; a
+ * `/` after an operator or opener starts a regex, anything else is division.
+ */
+function lexState(content: string, from: number, to: number): LexState {
+  let prev = ""; // last significant code character
+  for (let i = from; i < to; i++) {
+    const c = content[i];
+    if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      while (j < to && content[j] !== c) j += content[j] === "\\" ? 2 : 1;
+      if (j >= to) return LexState.Literal;
+      i = j;
+      prev = c;
+      continue;
+    }
+    if (c === "/") {
+      const next = content[i + 1];
+      if (next === "/") return LexState.LineComment;
+      if (next === "*") {
+        const close = content.indexOf("*/", i + 2);
+        if (close < 0 || close + 2 > to) return LexState.BlockComment;
+        i = close + 1;
+        continue;
+      }
+      if (prev === "" || "(,=:[!&|?{};+-*%^~<>".includes(prev)) {
+        let j = i + 1;
+        for (let inClass = false; j < to; j++) {
+          const r = content[j];
+          if (r === "\\") j++;
+          else if (r === "[") inClass = true;
+          else if (r === "]") inClass = false;
+          else if (r === "/" && !inClass) break;
+        }
+        if (j >= to) return LexState.Literal;
+        i = j;
+        prev = "/";
+        continue;
+      }
+    }
+    if (c !== " " && c !== "\t" && c !== "\r") prev = c;
+  }
+  return LexState.Code;
+}
+
+// Lines longer than this before the match are minified code. Minifiers keep only
+// closed /*! license */ style comments, and lexing megabytes of one line is both
+// slow and sure to lose track somewhere (nested templates, regex after `return`),
+// so such a prefix is taken as code.
+const MAX_LEXED_PREFIX = 2000;
+
+/**
+ * Does the match at content[at] sit in a comment? Lexes only the match's own line,
+ * plus the line of a block comment opened earlier and still open, so the cost stays
+ * on files that hit.
+ */
+function inComment(content: string, at: number): boolean {
+  const lineStart = content.lastIndexOf("\n", at - 1) + 1;
+  let from = lineStart;
+  const open = lineStart > 0 ? content.lastIndexOf("/*", lineStart - 1) : -1;
+  if (open >= 0) {
+    const close = content.indexOf("*/", open + 2);
+    const openLine = content.lastIndexOf("\n", open - 1) + 1;
+    if ((close < 0 || close >= lineStart) && open - openLine <= MAX_LEXED_PREFIX) {
+      const state = lexState(content, openLine, open);
+      if (state === LexState.Code || state === LexState.BlockComment) {
+        if (close < 0 || close + 2 > at) return true;
+        from = close + 2;
+      }
+    }
+  }
+  if (at - from > MAX_LEXED_PREFIX) return false;
+  if (content.lastIndexOf("//", at - 1) < from && content.lastIndexOf("/*", at - 1) < from) return false;
+  const state = lexState(content, from, at);
+  return state === LexState.LineComment || state === LexState.BlockComment;
 }
 const FAVICON_RE = /chrome:\/\/favicon|[/'"]_favicon\//;
 // A hardcoded chrome-extension://<32-char-id>/ URL. Chrome's id is stable; Safari
@@ -106,29 +193,121 @@ const HARDCODED_EXT_URL_RE = /chrome-extension:\/\/[a-p]{32}\b/;
 // author still needs to add their own "edit in Safari → Settings → Extensions" UI.
 const CHROME_SETTINGS_URL_RE = /chrome:\/\/(extensions|settings)\b/;
 const BLOCKING_WEBREQUEST_RE = /(?:chrome|browser)\.webRequest\.on\w+/;
-// Detect code that pulls a Chrome version token out of the UA string — the telltale
+// Detect code that pulls a Chrome version number out of the UA string, the telltale
 // of UA version sniffing (e.g. /Chrome\/(\d+)/, /Chrom(e|ium)\/([0-9]+)\./). The
-// version capture is what breaks on Safari (no Chrome token). We match two robust
-// source signals: a `Chrome/` or `Chromium/` literal where the slash may be escaped
-// (`Chrome\/` in a regex literal), and the `Chrom(e|ium)` regex alternation in bare
-// or non-capturing form. Info-only/shimmed, so a slightly loose match is fine; the
-// prior pattern only matched one exact literal spelling and was near-dead.
-const UA_CHROME_SNIFF_RE = /Chrom(?:e|ium)\\?\/|Chrom\((?:\?:)?e\|ium\)/;
+// version capture is what breaks on Safari: there's no Chrome token, so the match is
+// null and whatever was built from the number dies. So the pattern needs the token
+// (Chrome, Chromium, or a Chrom(e|ium) / (?:e|ium) alternation), its slash (escaped
+// in a regex literal, double-escaped in a RegExp string) and then a capture group
+// opening on a digit class. That leaves out what merely detects Chrome and is right
+// in Safari because the token is absent (/Chrome/.test(ua), !/(Chrome\/|Edge\/)/,
+// indexOf(" Chrome/")), and URLs (github.com/GoogleChrome/…: never followed by a
+// capture group, and a name glued to a preceding word or dot isn't the token).
+// A warning fails --strict builds, so the match has to be this narrow.
+const UA_CHROME_SNIFF_RE = /(?:(?<=\\b)|(?<![\w.-]))(?:Chrom(?:e|ium)\)?|Chrom\((?:\?:)?e\|ium\))\\{0,2}\/\((?:\?:|\?<\w+>)?\(*(?:\\{1,2}d|\[(?:\\{1,2}d|0-9))/g;
+// core-js engine-v8-version reads Chrome/(\d+) only after ruling out Edge, and a
+// missing token means "not V8" there by design: Safari is simply not V8.
+const V8_VERSION_PROBE = "Edge\\/(\\d+)";
 const TIMER_RE = /(setTimeout|setInterval)\s*\(/;
-const BACKGROUND_FILE_RE = /(background|service[-_]?worker)/i;
+const IMPORT_SCRIPTS_RE = /\bimportScripts\s*\(/g;
+// A static ES import or re-export of a path (bare package names can't be files).
+const STATIC_IMPORT_RE = /(?:^|[;}\s])(?:import|export)\s*(?:[\w$*{}\s,]+?\s*from\s*)?["']((?:\.{1,2})?\/[^"'\n]+)["']/g;
+
+/**
+ * The manifest-relative paths of the extension's background code: the service
+ * worker, background.scripts and the scripts background.page loads, plus what
+ * those statically import (ES imports relative to the importing file;
+ * importScripts relative to the worker's directory, as the worker resolves it).
+ * File names say nothing reliable: a worker can be called main_compiled.js
+ * (or be a one-line loader that imports the real bundle) and a content script
+ * background-color.js.
+ */
+function backgroundScriptPaths(extPath: string, manifest: Manifest): Set<string> {
+  const files = new Set<string>();
+  const bg = manifest.background;
+  if (!bg || typeof bg !== "object") return files;
+  // Adds one script reference; returns its path when it is new.
+  const add = (ref: unknown, baseDir: string): string | undefined => {
+    if (typeof ref !== "string" || !ref || /^[a-z][a-z0-9+.-]*:/i.test(ref)) return undefined;
+    const path = ref.split(/[?#]/)[0];
+    const rel = posix.normalize(path.startsWith("/") ? path.slice(1) : posix.join(baseDir, path));
+    if (files.has(rel)) return undefined;
+    files.add(rel);
+    return rel;
+  };
+  const queue: string[] = [];
+  const push = (rel: string | undefined) => rel && queue.push(rel);
+  for (const s of Array.isArray(bg.scripts) ? bg.scripts : []) push(add(s, ""));
+  if (typeof bg.page === "string") {
+    const page = posix.normalize(bg.page.split(/[?#]/)[0].replace(/^\//, ""));
+    let html = "";
+    try {
+      html = readFileSync(join(extPath, page), "utf-8");
+    } catch {
+      // A missing page is reported with the other missing manifest references.
+    }
+    for (const m of html.matchAll(/<script\b[^>]*?\bsrc\s*=\s*["']?([^"'\s>]+)/gi)) push(add(m[1], posix.dirname(page)));
+  }
+  const sw = add(bg.service_worker, "");
+  push(sw);
+  const swDir = sw === undefined ? undefined : posix.dirname(sw);
+  for (let file; (file = queue.pop()) !== undefined; ) {
+    let src: string;
+    try {
+      src = readFileSync(join(extPath, file), "utf-8");
+    } catch {
+      continue;
+    }
+    for (const m of src.matchAll(STATIC_IMPORT_RE)) push(add(m[1], posix.dirname(file)));
+    // importScripts only exists in the worker and what it loads.
+    if (swDir === undefined) continue;
+    IMPORT_SCRIPTS_RE.lastIndex = 0;
+    for (let m; (m = IMPORT_SCRIPTS_RE.exec(src)); ) {
+      const open = m.index + m[0].length - 1;
+      const end = matchBalancedParen(src, open);
+      if (end < 0) break;
+      IMPORT_SCRIPTS_RE.lastIndex = end;
+      const argList = rootLiteralsFromGetURL(src.slice(open + 1, end - 1));
+      for (const literal of importScriptsTargets(src, m.index, argList).literals) push(add(literal, swDir));
+    }
+  }
+  return files;
+}
+
 // The Safari 18 port bug is specific to iframe ↔ content-script ports, reached
 // via tabs.connect(tabId, {frameId}). Plain runtime.onConnect for popup↔background
 // works fine in Safari, so don't warn on it (it fires on most extensions). Only
 // tabs.connect — the tab/frame-targeting side — hits the bug.
 const CONNECT_RE = /tabs\.connect\s*\(/;
+// A listener on one of the events whose blocking response cancels, redirects or
+// rewrites a request, the core of a webRequest content blocker. onAuthRequired is
+// left out: password managers and proxy VPNs block it only to answer HTTP auth.
+const REQUEST_BLOCKING_LISTENER_RE = /\bon(?:BeforeRequest|BeforeSendHeaders|HeadersReceived)\s*\.\s*addListener\s*\(/g;
 
-function scanJsContent(content: string, rel: string, issues: Issue[], isServiceWorker: boolean): void {
+function registersBlockingRequestListener(content: string): boolean {
+  REQUEST_BLOCKING_LISTENER_RE.lastIndex = 0;
+  for (let m; (m = REQUEST_BLOCKING_LISTENER_RE.exec(content)); ) {
+    const open = m.index + m[0].length - 1;
+    const end = matchBalancedParen(content, open);
+    if (end < 0) continue;
+    if (/["']blocking["']/.test(content.slice(open, end))) return true;
+    REQUEST_BLOCKING_LISTENER_RE.lastIndex = end;
+  }
+  return false;
+}
+
+// A __MSG_name__ token, spelled the way Chrome (and resolveI18nString) accept it.
+const MSG_TOKEN_RE = /__MSG_[A-Za-z0-9@][A-Za-z0-9_@]*?__/g;
+
+function scanJsContent(content: string, rel: string, issues: Issue[], isServiceWorker: boolean, isBackground: boolean): void {
   const lineAt = makeLineResolver(content);
 
   const hits: Array<{ name: string; at: number; info: (typeof API_PATTERNS)[number]["info"] }> = [];
-  for (const { name, literal, re, info } of API_PATTERNS) {
-    const at = literal !== null ? indexOfApi(content, literal) : re!.exec(content)?.index ?? -1;
-    if (at >= 0) hits.push({ name, at, info });
+  for (const pattern of API_PATTERNS) {
+    // A mention in a comment never runs; report the first one in code.
+    let at = indexOfApi(content, pattern, 0);
+    while (at >= 0 && inComment(content, at)) at = indexOfApi(content, pattern, at + 1);
+    if (at >= 0) hits.push({ name: pattern.name, at, info: pattern.info });
   }
   for (const h of hits) {
     // A more specific match (chrome.identity.launchWebAuthFlow) subsumes the
@@ -152,7 +331,12 @@ function scanJsContent(content: string, rel: string, issues: Issue[], isServiceW
   // deliberately leaves popup/options/background UAs truthful (see safari-compat-shim
   // §UA spoof, guarded by `!__isExtPage`). So a sniff in extension-page code is NOT
   // resolved; flag it as a warning that still fails there.
-  const ua = UA_CHROME_SNIFF_RE.exec(content);
+  let ua: RegExpExecArray | null;
+  UA_CHROME_SNIFF_RE.lastIndex = 0;
+  while ((ua = UA_CHROME_SNIFF_RE.exec(content))) {
+    const v8Probe = content.slice(Math.max(0, ua.index - 120), ua.index).includes(V8_VERSION_PROBE);
+    if (!v8Probe && !inComment(content, ua.index)) break;
+  }
   if (ua) {
     issues.push({
       severity: "warning",
@@ -188,7 +372,7 @@ function scanJsContent(content: string, rel: string, issues: Issue[], isServiceW
     });
   }
 
-  if (BACKGROUND_FILE_RE.test(rel)) {
+  if (isBackground) {
     const m = TIMER_RE.exec(content);
     if (m) {
       issues.push({
@@ -376,8 +560,21 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
     }
   }
 
+  // A non-string default_locale (a number, an object) is a manifest Chrome refuses to
+  // load; report it rather than hand it to path joins below, which would throw.
+  const defaultLocale = typeof manifest.default_locale === "string" ? manifest.default_locale : undefined;
+  if (manifest.default_locale !== undefined && defaultLocale === undefined) {
+    issues.push({
+      severity: "error",
+      category: "i18n",
+      message: `default_locale must be a string naming a _locales subfolder, not ${JSON.stringify(manifest.default_locale)}.`,
+      file: "manifest.json",
+      fix: 'Set default_locale to a locale folder name such as "en".',
+    });
+  }
+
   // _locales dir present but no default_locale → Chrome AND Safari reject the load.
-  if (existsSync(join(extPath, "_locales")) && !manifest.default_locale) {
+  if (existsSync(join(extPath, "_locales")) && (manifest.default_locale === undefined || defaultLocale === "")) {
     issues.push({
       severity: "error",
       category: "i18n",
@@ -389,13 +586,13 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
 
   // default_locale set → its _locales/<locale>/messages.json must exist and parse,
   // or the load fails with an opaque error.
-  if (manifest.default_locale) {
-    const msgs = join(extPath, "_locales", manifest.default_locale, "messages.json");
+  if (defaultLocale) {
+    const msgs = join(extPath, "_locales", defaultLocale, "messages.json");
     if (!existsSync(msgs)) {
       issues.push({
         severity: "error",
         category: "i18n",
-        message: `default_locale "${manifest.default_locale}" has no _locales/${manifest.default_locale}/messages.json.`,
+        message: `default_locale "${defaultLocale}" has no _locales/${defaultLocale}/messages.json.`,
         file: "manifest.json",
         fix: "Create the messages.json for the default locale, or change default_locale to an existing one.",
       });
@@ -406,8 +603,8 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
         issues.push({
           severity: "error",
           category: "i18n",
-          message: `_locales/${manifest.default_locale}/messages.json is not valid JSON; the extension will fail to load.`,
-          file: `_locales/${manifest.default_locale}/messages.json`,
+          message: `_locales/${defaultLocale}/messages.json is not valid JSON; the extension will fail to load.`,
+          file: `_locales/${defaultLocale}/messages.json`,
           fix: "Fix the JSON syntax.",
         });
       }
@@ -424,17 +621,20 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
     ["name", manifest.name],
     ["description", manifest.description],
   ] as const) {
-    if (typeof raw === "string" && /^__MSG_.+__$/.test(raw)) {
-      const resolved = resolveI18nStringStrict(raw, extPath, manifest.default_locale);
-      if (resolved === undefined || resolved === raw) {
-        issues.push({
-          severity: "error",
-          category: "i18n",
-          message: `manifest.${field} uses "${raw}" but no matching message exists in _locales; Safari shows the literal placeholder.`,
-          file: "manifest.json",
-          fix: `Add the "${raw.slice(6, -2)}" key to _locales/<default_locale>/messages.json, or use a plain string.`,
-        });
-      }
+    // Chrome substitutes a token anywhere in the string ("__MSG_appName__ Beta"),
+    // so check every token, not only a whole-string placeholder.
+    if (typeof raw !== "string") continue;
+    const missing = [...new Set(raw.match(MSG_TOKEN_RE) ?? [])].filter(
+      (token) => resolveI18nStringStrict(token, extPath, defaultLocale) === undefined,
+    );
+    if (missing.length > 0) {
+      issues.push({
+        severity: "error",
+        category: "i18n",
+        message: `manifest.${field} uses "${raw}" but no matching message exists in _locales; Safari shows the literal placeholder.`,
+        file: "manifest.json",
+        fix: `Add the ${missing.map((t) => `"${t.slice(6, -2)}"`).join(", ")} key${missing.length > 1 ? "s" : ""} to _locales/<default_locale>/messages.json, or use a plain string.`,
+      });
     }
   }
 
@@ -443,9 +643,13 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
   // blocking return value. Unlike the generic per-file "blocking webRequest"
   // warning (scanJsContent), this is a class-level ERROR — for an ad/tracker
   // blocker, blocking IS the product, so a bundle that installs but blocks nothing
-  // is a misleading failure. Gate narrowly so a password manager (webRequestBlocking
-  // on a few auth hosts, no web-wide blocking) does not trip it, and skip extensions
-  // that already ship declarativeNetRequest (the DNR path works in Safari).
+  // is a misleading failure. Gate narrowly so a password manager or proxy VPN does
+  // not trip it, and skip extensions that already ship declarativeNetRequest (the
+  // DNR path works in Safari). The manifest alone can't tell them apart: an MV2
+  // password manager asks for webRequestBlocking and injects autofill on every
+  // site, but only blocks onAuthRequired to answer HTTP auth. So the manifest gate
+  // picks candidates here, and the error waits for source that registers a
+  // blocking listener on an event that can cancel or rewrite requests.
   const cbPerms = [
     ...(Array.isArray(manifest.permissions) ? manifest.permissions : []),
     ...(Array.isArray(manifest.optional_permissions) ? manifest.optional_permissions : []),
@@ -454,9 +658,11 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
   // rules at runtime (updateDynamicRules/updateSessionRules) ship no rule_resources at
   // all, and the transform maps the Safari-rejected declarativeNetRequestWithHostAccess
   // token back onto plain declarativeNetRequest, so their blocking path survives too.
+  const ruleResources = manifest.declarative_net_request?.rule_resources;
   const hasDnr =
-    (manifest.declarative_net_request?.rule_resources?.length ?? 0) > 0 ||
+    (Array.isArray(ruleResources) && ruleResources.length > 0) ||
     cbPerms.some((p) => typeof p === "string" && p.startsWith("declarativeNetRequest"));
+  let blockerCandidate = false;
   if (cbPerms.includes("webRequestBlocking") && !hasDnr) {
     // <all_urls> or an http(s)/any-scheme host wildcard = web-wide blocking intent.
     const BROAD_HOST = /^(?:<all_urls>|\*:\/\/\*\/\*|https?:\/\/\*\/\*)$/;
@@ -465,23 +671,19 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
       ...cbPerms, // MV2 carries host patterns in permissions
       ...arr(manifest.content_scripts).flatMap((cs: any) => arr(cs?.matches)),
     ].filter((s): s is string => typeof s === "string");
-    if (hostStrings.some((h) => BROAD_HOST.test(h))) {
-      issues.push({
-        severity: "error",
-        category: "content-blocker",
-        message:
-          "This is a content blocker built on blocking webRequest, and network blocking will NOT work in Safari (WebKit decides each request before extension JS runs and ignores the blocking return). The extension still installs and its cosmetic/element-hiding features still run.",
-        file: "manifest.json",
-        fix: "Blocking webRequest cannot block in Safari and no shim can change that. For real ad/tracker blocking, convert the extension's declarativeNetRequest build instead, such as uBlock Origin Lite (uBOL), which Safari honors.",
-      });
-    }
+    blockerCandidate = hostStrings.some((h) => BROAD_HOST.test(h));
   }
+  // Where the error goes once the source scan confirms it, so it keeps its place
+  // among the manifest-level issues.
+  const blockerAt = issues.length;
+  let blocksRequests = false;
 
   // Manifest-relative SW path, used to gate the importScripts checks to the one
   // file the converter actually rewrites.
   const swRel = typeof manifest.background?.service_worker === "string"
     ? manifest.background.service_worker.replace(/^\.?\//, "")
     : undefined;
+  const backgroundFiles = backgroundScriptPaths(extPath, manifest);
 
   let faviconNoted = false;
   let extUrlNoted = false;
@@ -515,6 +717,7 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
           file: rel,
           line: lineAt(m.index),
           fix: "Fetch favicons directly (e.g. <link> from the page) or drop the favicon UI.",
+          extensionWide: true,
         });
       }
     }
@@ -532,6 +735,7 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
           file: rel,
           line: lineAt(m.index),
           fix: "Build extension URLs with chrome.runtime.getURL(path) instead of hardcoding the id.",
+          extensionWide: true,
         });
       }
     }
@@ -546,15 +750,33 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
         issues.push({
           severity: "warning",
           category: "api",
-          message: `Link to "${m[0]}" has no Safari equivalent (no chrome://extensions/shortcuts or settings page).`,
+          // The matched URL stays out of the message: which of the two the scan
+          // meets first is incidental, and the message is part of the baseline key.
+          message: "Link to chrome://extensions or chrome://settings has no Safari equivalent (no chrome://extensions/shortcuts or settings page).",
           file: rel,
           line: lineAt(m.index),
           fix: "Shortcuts are edited in Safari → Settings → Extensions; show that hint instead of linking the chrome:// page (the shim swallows the dead navigation).",
+          extensionWide: true,
         });
       }
     }
 
-    if (isJs) scanJsContent(content, rel, issues, rel.split("\\").join("/") === swRel);
+    if (isJs) {
+      const relPosix = rel.split("\\").join("/");
+      scanJsContent(content, rel, issues, relPosix === swRel, backgroundFiles.has(relPosix));
+      if (blockerCandidate && !blocksRequests) blocksRequests = registersBlockingRequestListener(content);
+    }
+  }
+
+  if (blocksRequests) {
+    issues.splice(blockerAt, 0, {
+      severity: "error",
+      category: "content-blocker",
+      message:
+        "This is a content blocker built on blocking webRequest, and network blocking will NOT work in Safari (WebKit decides each request before extension JS runs and ignores the blocking return). The extension still installs and its cosmetic/element-hiding features still run.",
+      file: "manifest.json",
+      fix: "Blocking webRequest cannot block in Safari and no shim can change that. For real ad/tracker blocking, convert the extension's declarativeNetRequest build instead, such as uBlock Origin Lite (uBOL), which Safari honors.",
+    });
   }
 
   if (platforms === "ios" || platforms === "all") {

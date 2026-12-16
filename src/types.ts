@@ -13,6 +13,9 @@ export interface Issue {
   /** The runtime shim emulates this call, so it won't throw — flagged so the
    * report can reassure rather than alarm the author. */
   shimmed?: boolean;
+  /** Reported once for the whole extension; `file`/`line` point at the first
+   * occurrence the scan met, which moves when that one is fixed. */
+  extensionWide?: boolean;
 }
 
 export interface Manifest {
