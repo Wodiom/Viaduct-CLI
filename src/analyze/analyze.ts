@@ -193,14 +193,21 @@ const HARDCODED_EXT_URL_RE = /chrome-extension:\/\/[a-p]{32}\b/;
 // author still needs to add their own "edit in Safari → Settings → Extensions" UI.
 const CHROME_SETTINGS_URL_RE = /chrome:\/\/(extensions|settings)\b/;
 const BLOCKING_WEBREQUEST_RE = /(?:chrome|browser)\.webRequest\.on\w+/;
-// Detect code that pulls a Chrome version token out of the UA string — the telltale
+// Detect code that pulls a Chrome version number out of the UA string, the telltale
 // of UA version sniffing (e.g. /Chrome\/(\d+)/, /Chrom(e|ium)\/([0-9]+)\./). The
-// version capture is what breaks on Safari (no Chrome token). We match two robust
-// source signals: a `Chrome/` or `Chromium/` literal where the slash may be escaped
-// (`Chrome\/` in a regex literal), and the `Chrom(e|ium)` regex alternation in bare
-// or non-capturing form. Info-only/shimmed, so a slightly loose match is fine; the
-// prior pattern only matched one exact literal spelling and was near-dead.
-const UA_CHROME_SNIFF_RE = /Chrom(?:e|ium)\\?\/|Chrom\((?:\?:)?e\|ium\)/;
+// version capture is what breaks on Safari: there's no Chrome token, so the match is
+// null and whatever was built from the number dies. So the pattern needs the token
+// (Chrome, Chromium, or a Chrom(e|ium) / (?:e|ium) alternation), its slash (escaped
+// in a regex literal, double-escaped in a RegExp string) and then a capture group
+// opening on a digit class. That leaves out what merely detects Chrome and is right
+// in Safari because the token is absent (/Chrome/.test(ua), !/(Chrome\/|Edge\/)/,
+// indexOf(" Chrome/")), and URLs (github.com/GoogleChrome/…: never followed by a
+// capture group, and a name glued to a preceding word or dot isn't the token).
+// A warning fails --strict builds, so the match has to be this narrow.
+const UA_CHROME_SNIFF_RE = /(?:(?<=\\b)|(?<![\w.-]))(?:Chrom(?:e|ium)\)?|Chrom\((?:\?:)?e\|ium\))\\{0,2}\/\((?:\?:|\?<\w+>)?\(*(?:\\{1,2}d|\[(?:\\{1,2}d|0-9))/g;
+// core-js engine-v8-version reads Chrome/(\d+) only after ruling out Edge, and a
+// missing token means "not V8" there by design: Safari is simply not V8.
+const V8_VERSION_PROBE = "Edge\\/(\\d+)";
 const TIMER_RE = /(setTimeout|setInterval)\s*\(/;
 const BACKGROUND_FILE_RE = /(background|service[-_]?worker)/i;
 // The Safari 18 port bug is specific to iframe ↔ content-script ports, reached
@@ -260,7 +267,12 @@ function scanJsContent(content: string, rel: string, issues: Issue[], isServiceW
   // deliberately leaves popup/options/background UAs truthful (see safari-compat-shim
   // §UA spoof, guarded by `!__isExtPage`). So a sniff in extension-page code is NOT
   // resolved; flag it as a warning that still fails there.
-  const ua = UA_CHROME_SNIFF_RE.exec(content);
+  let ua: RegExpExecArray | null;
+  UA_CHROME_SNIFF_RE.lastIndex = 0;
+  while ((ua = UA_CHROME_SNIFF_RE.exec(content))) {
+    const v8Probe = content.slice(Math.max(0, ua.index - 120), ua.index).includes(V8_VERSION_PROBE);
+    if (!v8Probe && !inComment(content, ua.index)) break;
+  }
   if (ua) {
     issues.push({
       severity: "warning",
