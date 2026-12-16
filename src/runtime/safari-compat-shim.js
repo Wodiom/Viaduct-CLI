@@ -5375,9 +5375,17 @@ var __C2S_DEBUG__ = false;
         move: function (id, dest, cb) {
           return promiseOrCb(function () {
             id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
+            if (id === "0" || id === "1" || id === "2") throw new Error("Can't modify the root bookmark folders.");
             var oldParent = n.parentId, oldIndex = n.index;
             var newParent = dest && dest.parentId != null ? String(dest.parentId) : oldParent;
             if (!nodes[newParent]) throw new Error("Can't find parent bookmark for new bookmark.");
+            if (newParent === "0") throw new Error("Can't modify the root bookmark folders.");
+            if (nodes[newParent].url != null) throw new Error("Parameter 'parentId' does not specify a folder.");
+            // Moving a folder under itself would cut it and its subtree off the root and
+            // leave a parent cycle that subtree() recurses on forever. Chrome refuses it.
+            for (var up = newParent; up != null && nodes[up]; up = nodes[up].parentId) {
+              if (up === id) throw new Error("Can't move a folder to itself or its descendant.");
+            }
             var count = childIds(newParent).filter(function (c) { return c !== id; }).length;
             var newIndex = dest && dest.index != null ? Math.max(0, Math.min(dest.index, count)) : count;
             n.parentId = newParent; n.index = newIndex;
