@@ -587,6 +587,20 @@ async function main(): Promise<void> {
   const { path: configPath, applied: configApplied } = applyConfig(values as Record<string, unknown>, values.config, process.argv.slice(2));
   if (configPath) info(`Using config ${configPath}`);
 
+  // Config keys are defaults and CLI flags override them, conflicts included. When a
+  // mode the config turned on can't run with one typed on the command line, the
+  // config side gives way with a note (like "team" under --unsigned) rather than an
+  // error telling the user to remove a flag they never typed. Two typed flags, or two
+  // config keys, stay a usage error: the caller fails when this returns false.
+  const configYields = (a: string, b: string): boolean => {
+    const drop = configApplied.has(a) && !configApplied.has(b) ? a : configApplied.has(b) && !configApplied.has(a) ? b : null;
+    if (drop === null || !BOOLEAN_CONFIG_KEYS.has(drop)) return false;
+    const kept = drop === a ? b : a;
+    warn(`Config "${drop}" ignored: it can't run with --${kept}${kept === "platforms" ? ` ${values.platforms}` : ""}.`);
+    (values as Record<string, unknown>)[drop] = false;
+    return true;
+  };
+
   if (values.doctor) process.exit(await doctor());
   if (values.devices) process.exit(await devices(values.json));
   if (values.list) {
@@ -673,18 +687,38 @@ async function main(): Promise<void> {
   }
 
   if (values.install && (values["no-build"] || values["temp-load"])) {
-    fail("--install requires a build; remove --no-build / --temp-load.");
-    process.exit(2);
+    if (!configYields("install", values["temp-load"] ? "temp-load" : "no-build")) {
+      fail("--install requires a build; remove --no-build / --temp-load.");
+      process.exit(2);
+    }
   }
 
   // A release archive for distribution, built instead of the dev build. --export
   // implies --archive; --upload sends the export to App Store Connect.
   const exportMethod = values.export as ExportMethod | undefined;
-  const archiveMode = values.archive || exportMethod !== undefined;
   if (exportMethod !== undefined && !EXPORT_METHODS.includes(exportMethod)) {
     fail(`Invalid --export "${values.export}". Use ${EXPORT_METHODS.join(" | ")}.`);
     process.exit(2);
   }
+  // Each pass either drops a config side of the conflict or fails, so this ends.
+  while (values.archive || exportMethod !== undefined) {
+    const conflict = values.install ? "install"
+      : values["temp-load"] ? "temp-load"
+      : values["no-build"] ? "no-build"
+      : values.unsigned ? "unsigned"
+      : values.ipa !== undefined ? "ipa"
+      : values.device !== undefined ? "device"
+      : values.watch ? "watch"
+      : null;
+    if (!conflict) break;
+    const mode = values.archive ? "archive" : "export";
+    if (configYields(mode, conflict)) continue;
+    fail(`--${mode} builds a team-signed release archive instead of a dev build; remove --${conflict}.`);
+    process.exit(2);
+  }
+  let archiveMode = values.archive || exportMethod !== undefined;
+  // A config's category is the default for the runs that archive; the others ignore it.
+  if (configApplied.has("app-category") && !archiveMode) values["app-category"] = undefined;
   if (values.upload && exportMethod !== "app-store" && exportMethod !== "testflight") {
     fail(
       exportMethod === undefined
@@ -699,24 +733,11 @@ async function main(): Promise<void> {
   }
   let appCategory = DEFAULT_APP_CATEGORY;
   if (archiveMode) {
-    const flag = values.archive ? "--archive" : "--export";
-    const conflict = values.install ? "--install"
-      : values["temp-load"] ? "--temp-load"
-      : values["no-build"] ? "--no-build"
-      : values.unsigned ? "--unsigned"
-      : values.ipa !== undefined ? "--ipa"
-      : values.device !== undefined ? "--device"
-      : values.watch ? "--watch"
-      : null;
-    if (conflict) {
-      fail(`${flag} builds a team-signed release archive instead of a dev build; remove ${conflict}.`);
-      process.exit(2);
-    }
     if (exportMethod === "developer-id" && platforms !== "macos") {
       fail("--export developer-id signs Mac apps only; add --platforms macos.");
       process.exit(2);
     }
-    if (values.debug && exportMethod !== undefined && exportMethod !== "development") {
+    if (values.debug && exportMethod !== undefined && exportMethod !== "development" && !configYields("debug", "export")) {
       fail("A --debug build must never be distributed; remove --debug, or use --export development.");
       process.exit(2);
     }
@@ -751,7 +772,7 @@ async function main(): Promise<void> {
       fail(`--ipa names the file to write and must end in .ipa (got "${values.ipa}").`);
       process.exit(2);
     }
-    if (values.install) {
+    if (values.install && !configYields("install", "ipa")) {
       fail("--ipa writes the app to a file instead of installing it; pass --ipa or --install, not both.");
       process.exit(2);
     }
@@ -799,67 +820,64 @@ async function main(): Promise<void> {
   // iCloud entitlements are restricted: only a team-signed app with a provisioning
   // profile may carry one, so every path that can't produce that is refused here.
   if (values["icloud-sync"] && !values.analyze) {
-    if (values["temp-load"]) {
+    if (values["temp-load"] && !configYields("icloud-sync", "temp-load")) {
       fail("--icloud-sync needs an Xcode build signed with the iCloud entitlement; --temp-load has none. Remove one of them.");
       process.exit(2);
     }
-    if (values.unsigned) {
+    if (values["icloud-sync"] && values.unsigned && !configYields("icloud-sync", "unsigned")) {
       fail("--icloud-sync needs a team-signed app; an unsigned one can't carry the iCloud entitlement. Remove --unsigned.");
       process.exit(2);
     }
-    if (values["no-shim"]) {
+    if (values["icloud-sync"] && values["no-shim"] && !configYields("icloud-sync", "no-shim")) {
       fail("--icloud-sync routes storage.sync through the shim; remove --no-shim.");
       process.exit(2);
     }
-    if (values.team === undefined && !values.install && !iosSigned && !values["no-build"]) {
+    if (values["icloud-sync"] && values.team === undefined && !values.install && !iosSigned && !values["no-build"]) {
       fail("--icloud-sync needs a team-signed build; an ad-hoc one can't carry the iCloud entitlement. Add --team <TEAMID> or --team auto.");
       process.exit(2);
     }
   }
 
   if (values.verify && !values.install) {
-    fail("--verify requires --install (it checks the installed extension).");
-    process.exit(2);
+    // A config's verify means "check the install when there is one".
+    if (configApplied.has("verify")) {
+      warn('Config "verify" ignored: it checks an install, and this run installs nothing.');
+      values.verify = false;
+    } else {
+      fail("--verify requires --install (it checks the installed extension).");
+      process.exit(2);
+    }
   }
 
-  if (values.debug && values["no-shim"]) {
+  if (values.debug && values["no-shim"] && !configYields("debug", "no-shim")) {
     fail("--debug enables the shim's debug tracing; remove --no-shim.");
     process.exit(2);
   }
 
+  if (values.test) {
+    const clashes: [boolean, string, string][] = [
+      [values.analyze, "analyze", "--test runs the converted build; remove --analyze."],
+      [values["no-build"] || values["temp-load"], values["temp-load"] ? "temp-load" : "no-build", "--test requires a build; remove --no-build / --temp-load."],
+      [platforms === "ios", "platforms", "--test runs the extension in Safari Technology Preview on this Mac; use --platforms macos or all."],
+      [values.install, "install", "--test registers its own build with Safari Technology Preview and removes it afterwards; remove --install (convert again without --test to install)."],
+      [values["no-shim"], "no-shim", "--test drives the extension through the shim's debug bridge; remove --no-shim."],
+      [archiveMode, values.archive ? "archive" : "export", `--test runs the dev build in Safari Technology Preview; remove ${values.archive ? "--archive" : "--export"}.`],
+      [values.watch, "watch", "--test runs once, after one build; remove --watch."],
+    ];
+    for (const [clash, other, message] of clashes) {
+      // Once the config's test has given way, nothing is left to clash with.
+      if (!clash || !values.test) continue;
+      if (configYields("test", other)) continue;
+      fail(message);
+      process.exit(2);
+    }
+    archiveMode = values.archive || exportMethod !== undefined;
+  }
   if (values["test-url"] !== undefined && !values.test) {
     fail("--test-url picks the pages for --test; add --test.");
     process.exit(2);
   }
   if (values.test) {
-    if (values.analyze) {
-      fail("--test runs the converted build; remove --analyze.");
-      process.exit(2);
-    }
-    if (values["no-build"] || values["temp-load"]) {
-      fail("--test requires a build; remove --no-build / --temp-load.");
-      process.exit(2);
-    }
-    if (platforms === "ios") {
-      fail("--test runs the extension in Safari Technology Preview on this Mac; use --platforms macos or all.");
-      process.exit(2);
-    }
-    if (values.install) {
-      fail("--test registers its own build with Safari Technology Preview and removes it afterwards; remove --install (convert again without --test to install).");
-      process.exit(2);
-    }
-    if (values["no-shim"]) {
-      fail("--test drives the extension through the shim's debug bridge; remove --no-shim.");
-      process.exit(2);
-    }
-    if (archiveMode) {
-      fail(`--test runs the dev build in Safari Technology Preview; remove ${values.archive ? "--archive" : "--export"}.`);
-      process.exit(2);
-    }
-    if (values.watch) {
-      fail("--test runs once, after one build; remove --watch.");
-      process.exit(2);
-    }
     for (const u of values["test-url"] ?? []) {
       let scheme = "";
       try { scheme = new URL(u).protocol; } catch {}
