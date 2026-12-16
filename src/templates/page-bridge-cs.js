@@ -111,6 +111,9 @@
         if (done || area !== "local" || !ch || !ch[rspKey]) return;
         accept(ch[rspKey].newValue);
       };
+      // The compat shim strips its own __c2s… keys from the storage changes extension
+      // listeners see; this flag tells it the listener is part of the mailbox protocol.
+      onCh.__c2sInternal = true;
       function finish(v) {
         if (done) return; done = true;
         clearTimeout(pollT);

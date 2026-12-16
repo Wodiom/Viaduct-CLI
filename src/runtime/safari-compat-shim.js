@@ -1684,6 +1684,146 @@ var __C2S_DEBUG__ = false;
   // working storage.sync, so the local mapping below then leaves sync alone.
   // __C2S_ICLOUD_SYNC__
 
+  // The shim keeps records of its own in storage.local, every one under a __c2s… or
+  // __viaduct… key: the installed version behind the onInstalled correction, the message
+  // relay's mailbox, the tabGroups/readingList/bookmarks emulations, DNR bookkeeping.
+  // Chrome would show the extension none of them, and a bundle iterating get(null) for a
+  // settings export, or reacting to any storage change, must not trip over them. So
+  // local.get(null) leaves them out, local.clear() leaves them in place (a wiped version
+  // record would turn the next spurious Safari reload into a fresh install and re-run
+  // first-run actions), and the extension's storage.onChanged listeners get "local"
+  // changes with them stripped, or no call when nothing else changed. The shim's own
+  // listeners are tagged with internalListener() and see everything, and its own reads
+  // of the whole area go through localGetAll(). Installed before storage.sync and the
+  // per-area onChanged are derived from local below, so both inherit it.
+  function isInternalKey(k) { return /^__(c2s|viaduct)/.test(k); }
+  function withoutInternalKeys(obj) {
+    if (!obj || typeof obj !== "object") return obj;
+    var out = {}, hidden = false;
+    for (var k in obj) { if (isInternalKey(k)) hidden = true; else out[k] = obj[k]; }
+    return hidden ? out : obj;
+  }
+  // [area, unfiltered get] per patched area; later wrappers of get stack on top.
+  var c2sUnfilteredGets = [];
+  function localGetAll(area, cb) {
+    for (var i = 0; i < c2sUnfilteredGets.length; i++) if (c2sUnfilteredGets[i][0] === area) return c2sUnfilteredGets[i][1].call(area, null, cb);
+    return area.get(null, cb);
+  }
+  function hideInternalStorageKeys(ns) {
+    try {
+      if (!ns || !ns.storage || !ns.storage.local) return;
+      var stg = mutableNamespace(ns, "storage") || ns.storage;
+      var area = mutableNamespace(stg, "local") || stg.local;
+      if (!area || typeof area.get !== "function") return;
+      for (var i = 0; i < c2sUnfilteredGets.length; i++) if (c2sUnfilteredGets[i][0] === area) return;
+      var nGet = area.get, nRemove = area.remove;
+      // Callback or Promise, whichever the caller used; an error reaches the callback
+      // with lastError set for its duration, like Chrome.
+      var settle = function (p, cb) {
+        if (!cb) return p;
+        p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (err) {
+          setLastErr({ message: (err && err.message) || String(err) });
+          try { cb(); } catch (e) {}
+          setLastErr(null);
+        });
+      };
+      var readAll = function () {
+        return new Promise(function (resolve, reject) {
+          var done = false;
+          var ok = function (v) { if (!done) { done = true; resolve(v || {}); } };
+          try {
+            var r = nGet.call(area, null, function (v) {
+              var le = null; try { le = api.runtime && api.runtime.lastError; } catch (e) {}
+              if (le) { if (!done) { done = true; reject(le); } } else ok(v);
+            });
+            if (r && typeof r.then === "function") r.then(ok, function (e) { if (!done) { done = true; reject(e); } });
+          } catch (e) { reject(e); }
+        });
+      };
+      var get = function () {
+        var a = [].slice.call(arguments);
+        var cb = typeof a[a.length - 1] === "function" ? a.pop() : null;
+        if (a.length && a[0] != null) { if (cb) a.push(cb); return nGet.apply(area, a); }
+        return settle(readAll().then(withoutInternalKeys), cb);
+      };
+      if (!installOverride(area, "get", get)) return;
+      c2sUnfilteredGets.push([area, nGet]);
+      if (typeof nRemove === "function") {
+        installOverride(area, "clear", function (cb) {
+          return settle(readAll().then(function (all) {
+            var ks = [];
+            for (var k in all) if (!isInternalKey(k)) ks.push(k);
+            if (!ks.length) return;
+            return new Promise(function (resolve, reject) {
+              var done = false;
+              var fin = function () { if (!done) { done = true; resolve(); } };
+              try {
+                var r = nRemove.call(area, ks, function () {
+                  var le = null; try { le = api.runtime && api.runtime.lastError; } catch (e) {}
+                  if (le) { if (!done) { done = true; reject(le); } } else fin();
+                });
+                if (r && typeof r.then === "function") r.then(fin, function (e) { if (!done) { done = true; reject(e); } });
+              } catch (e) { reject(e); }
+            });
+          }).then(function () {}), typeof cb === "function" ? cb : null);
+        });
+      }
+      var ev = stg.onChanged;
+      if (!ev || typeof ev.addListener !== "function") return;
+      var pairs = [];
+      var wrapperOf = function (fn) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === fn) return pairs[i][1]; return null; };
+      var ops = {
+        addListener: function (base, self, fn) {
+          if (typeof fn !== "function" || fn.__c2sInternal) return base.call(self, fn);
+          var w = wrapperOf(fn);
+          if (!w) {
+            w = function (changes, areaName) {
+              if (areaName === "local" && changes) {
+                changes = withoutInternalKeys(changes);
+                for (var k in changes) return fn.call(this, changes, areaName);
+                return;
+              }
+              return fn.apply(this, arguments);
+            };
+            pairs.push([fn, w]);
+          }
+          return base.call(self, w);
+        },
+        removeListener: function (base, self, fn) {
+          for (var i = 0; i < pairs.length; i++) {
+            if (pairs[i][0] !== fn) continue;
+            var w = pairs[i][1];
+            pairs.splice(i, 1);
+            return base.call(self, w);
+          }
+          return base.call(self, fn);
+        },
+        hasListener: function (base, self, fn) { return base.call(self, wrapperOf(fn) || fn); },
+      };
+      // On the event instance, and, for the fresh wrapper WebKit may hand out on a later
+      // read of storage.onChanged, on the shared event prototype, acting only when `this`
+      // is storage.onChanged (the same two-level patch as the onConnect wrap).
+      Object.keys(ops).forEach(function (name) {
+        var base = ev[name];
+        if (typeof base === "function") installOverride(ev, name, function (fn) { return ops[name](base, ev, fn); });
+      });
+      var proto = Object.getPrototypeOf(ev);
+      while (proto && !Object.prototype.hasOwnProperty.call(proto, "addListener")) proto = Object.getPrototypeOf(proto);
+      if (!proto || proto === Object.prototype) return;
+      Object.keys(ops).forEach(function (name) {
+        var pbase = proto[name];
+        if (typeof pbase !== "function") return;
+        installOverride(proto, name, function (fn) {
+          var live = false;
+          try { live = this !== ev && this === stg.onChanged; } catch (e) {}
+          return live ? ops[name](pbase, this, fn) : pbase.apply(this, arguments);
+        });
+      });
+    } catch (e) {}
+  }
+  hideInternalStorageKeys(api);
+  if (hasChrome && chrome !== api) hideInternalStorageKeys(chrome);
+
   // storage.sync has no iCloud sync in Safari; route it to local so data persists.
   // Only shim when sync is missing or non-functional — never clobber a browser
   // that exposes a real, working storage.sync.
@@ -2112,9 +2252,9 @@ var __C2S_DEBUG__ = false;
           } catch (e) { done(null); }
         });
         if (chrome.storage.onChanged && chrome.storage.onChanged.addListener) {
-          chrome.storage.onChanged.addListener(function (changes, area) {
+          chrome.storage.onChanged.addListener(internalListener(function (changes, area) {
             if (area === "local" && changes && changes[GROUPS_KEY]) c2sGroupsLoad(changes[GROUPS_KEY].newValue);
-          });
+          }));
         }
       }
     } catch (e) {}
@@ -6891,13 +7031,13 @@ var __C2S_DEBUG__ = false;
           } catch (e) { resolve(); }
         });
         if (api.storage.onChanged && api.storage.onChanged.addListener) {
-          api.storage.onChanged.addListener(function (changes, area) {
+          api.storage.onChanged.addListener(internalListener(function (changes, area) {
             if (area !== "local" || !changes || !changes[DNR_STATIC_KEY]) return;
             var nv = changes[DNR_STATIC_KEY].newValue;
             if (!Array.isArray(nv)) return;
             dnrStaticStored = JSON.stringify(nv.map(String).sort());
             dnrSetStaticEnabled(nv);
-          });
+          }));
         }
       }
       // Safari's own answer outranks the stored copy; read it after the storage
@@ -6966,11 +7106,11 @@ var __C2S_DEBUG__ = false;
       var hp = api.storage.local.get(DNR_HDR_KEY, function (res) { try { void (api.runtime && api.runtime.lastError); } catch (e) {} loadHdr(res); });
       if (hp && typeof hp.then === "function") hp.then(loadHdr, function () {});
       if (api.storage.onChanged && api.storage.onChanged.addListener) {
-        api.storage.onChanged.addListener(function (changes, area) {
+        api.storage.onChanged.addListener(internalListener(function (changes, area) {
           if (area !== "local" || !changes || !changes[DNR_HDR_KEY]) return;
           dnrHeaderRules = Object.create(null);
           var nv = {}; nv[DNR_HDR_KEY] = changes[DNR_HDR_KEY].newValue; loadHdr(nv);
-        });
+        }));
       }
     }
   } catch (e) {}
@@ -7377,14 +7517,14 @@ var __C2S_DEBUG__ = false;
       });
       // A page that registers rules updates storage; the background follows it.
       if (api.storage && api.storage.onChanged && api.storage.onChanged.addListener) {
-        api.storage.onChanged.addListener(function (changes, areaName) {
+        api.storage.onChanged.addListener(internalListener(function (changes, areaName) {
           if (!changes || !changes[DNR_NAV_KEY]) return;
           var store = areaName === "session" ? "session" : areaName === "local" ? "dynamic" : null;
           if (!store) return;
           var nv = changes[DNR_NAV_KEY].newValue, map = Object.create(null);
           if (nv && typeof nv === "object") for (var id in nv) map[id] = nv[id];
           dnrNavRules[store] = map;
-        });
+        }));
       }
       // The target of a redirect we just made is a navigation too; never chase it.
       var dnrNavLast = Object.create(null);
@@ -7911,7 +8051,7 @@ var __C2S_DEBUG__ = false;
       var MBX_TTL = 30000;
       function sweepStale() {
         try {
-          store.local.get(null, function (all) {
+          localGetAll(store.local, function (all) {
             if (!all) return;
             var now = Date.now(), del = [];
             for (var k in all) {
@@ -7971,7 +8111,7 @@ var __C2S_DEBUG__ = false;
       // pending requests that arrived while asleep and dispatch any with listeners now.
       function scanPending() {
         try {
-          store.local.get(null, function (all) {
+          localGetAll(store.local, function (all) {
             if (!all) return;
             for (var k in all) {
               if (k.indexOf(REQ) !== 0) continue;
@@ -7983,7 +8123,7 @@ var __C2S_DEBUG__ = false;
         } catch (e) {}
       }
       try {
-        store.onChanged.addListener(function (changes, area) {
+        store.onChanged.addListener(internalListener(function (changes, area) {
           if (area !== "local") return;
           for (var k in changes) {
             if (k.indexOf(REQ) !== 0) continue;
@@ -7991,7 +8131,7 @@ var __C2S_DEBUG__ = false;
             if (!rec || !rec.id || rec.from === SELF) continue;
             dispatch(rec);
           }
-        });
+        }));
       } catch (e) { return; }
       // Sender: write a request record (+ bump BELL), resolve on the first response
       // record. Safari's cross-context storage.onChanged is unreliable/badly delayed in
@@ -8022,10 +8162,10 @@ var __C2S_DEBUG__ = false;
             finish(nv && nv.has ? nv.resp : undefined);
             return true;
           }
-          var onCh = function (ch, area) {
+          var onCh = internalListener(function (ch, area) {
             if (area !== "local" || done || !ch[rspKey]) return;
             var nv = ch[rspKey].newValue; if (nv) accept(nv);
-          };
+          });
           try { store.onChanged.addListener(onCh); } catch (e) {}
           function poll() {
             if (done) return;
