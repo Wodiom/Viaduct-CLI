@@ -376,8 +376,21 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
     }
   }
 
+  // A non-string default_locale (a number, an object) is a manifest Chrome refuses to
+  // load; report it rather than hand it to path joins below, which would throw.
+  const defaultLocale = typeof manifest.default_locale === "string" ? manifest.default_locale : undefined;
+  if (manifest.default_locale !== undefined && defaultLocale === undefined) {
+    issues.push({
+      severity: "error",
+      category: "i18n",
+      message: `default_locale must be a string naming a _locales subfolder, not ${JSON.stringify(manifest.default_locale)}.`,
+      file: "manifest.json",
+      fix: 'Set default_locale to a locale folder name such as "en".',
+    });
+  }
+
   // _locales dir present but no default_locale → Chrome AND Safari reject the load.
-  if (existsSync(join(extPath, "_locales")) && !manifest.default_locale) {
+  if (existsSync(join(extPath, "_locales")) && (manifest.default_locale === undefined || defaultLocale === "")) {
     issues.push({
       severity: "error",
       category: "i18n",
@@ -389,13 +402,13 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
 
   // default_locale set → its _locales/<locale>/messages.json must exist and parse,
   // or the load fails with an opaque error.
-  if (manifest.default_locale) {
-    const msgs = join(extPath, "_locales", manifest.default_locale, "messages.json");
+  if (defaultLocale) {
+    const msgs = join(extPath, "_locales", defaultLocale, "messages.json");
     if (!existsSync(msgs)) {
       issues.push({
         severity: "error",
         category: "i18n",
-        message: `default_locale "${manifest.default_locale}" has no _locales/${manifest.default_locale}/messages.json.`,
+        message: `default_locale "${defaultLocale}" has no _locales/${defaultLocale}/messages.json.`,
         file: "manifest.json",
         fix: "Create the messages.json for the default locale, or change default_locale to an existing one.",
       });
@@ -406,8 +419,8 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
         issues.push({
           severity: "error",
           category: "i18n",
-          message: `_locales/${manifest.default_locale}/messages.json is not valid JSON; the extension will fail to load.`,
-          file: `_locales/${manifest.default_locale}/messages.json`,
+          message: `_locales/${defaultLocale}/messages.json is not valid JSON; the extension will fail to load.`,
+          file: `_locales/${defaultLocale}/messages.json`,
           fix: "Fix the JSON syntax.",
         });
       }
