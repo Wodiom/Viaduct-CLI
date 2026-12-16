@@ -31,6 +31,7 @@ interface HeaderRule {
     initiatorDomains?: unknown;
     excludedInitiatorDomains?: unknown;
     tabIds?: unknown;
+    excludedTabIds?: unknown;
   };
 }
 
@@ -47,16 +48,20 @@ function requestHeaderOps(rule: HeaderRule): HeaderOp[] {
  * True when the rule can touch the extension's own fetch/XHR: it changes a request
  * header, and its condition can match a request an extension page sends (an
  * `xmlhttprequest` with the extension as initiator, in no tab). A rule scoped to a
- * page's domain or tab, to navigations or subresources only, or one that only edits
- * response headers can only ever have meant web pages, which nothing in Safari
- * rewrites.
+ * page's domain or a real tab, to navigations or subresources only, or one that only
+ * edits response headers can only ever have meant web pages, which nothing in Safari
+ * rewrites. `tabIds: [-1]` (TAB_ID_NONE) scopes a rule to requests from no tab, the
+ * extension's own among them, and an excluded-initiator list names web domains,
+ * never the extension.
  */
 export function appliesToOwnRequests(rule: unknown): boolean {
   const r = rule as HeaderRule;
   if (!r || r.action?.type !== "modifyHeaders" || requestHeaderOps(r).length === 0) return false;
   const c = r.condition;
   if (!c || typeof c !== "object") return false;
-  if (c.domains || c.initiatorDomains || c.excludedInitiatorDomains || c.tabIds) return false;
+  if (c.domains || c.initiatorDomains) return false;
+  if (c.tabIds && !(Array.isArray(c.tabIds) && c.tabIds.includes(-1))) return false;
+  if (Array.isArray(c.excludedTabIds) && c.excludedTabIds.includes(-1)) return false;
   if (c.resourceTypes && !(Array.isArray(c.resourceTypes) && c.resourceTypes.includes("xmlhttprequest"))) return false;
   if (Array.isArray(c.excludedResourceTypes) && c.excludedResourceTypes.includes("xmlhttprequest")) return false;
   return true;
