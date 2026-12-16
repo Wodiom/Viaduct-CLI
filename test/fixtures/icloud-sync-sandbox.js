@@ -126,10 +126,12 @@ export function makeDevice(icloud) {
     }
     const chrome = { runtime, storage };
     // Short delays run almost at once so a test doesn't wait out the shim's debounce;
-    // the long native-call timeout keeps its length.
+    // the long native-call timeout keeps its length. Only the long ones are unref'd:
+    // a test awaiting a short sandbox timer needs it to hold the event loop open,
+    // or the test runner on Node 18 and 20 cancels it once nothing else is pending.
     const sandbox = {
       console,
-      setTimeout: (fn, ms, ...a) => { const t = setTimeout(fn, ms >= 10000 ? ms : Math.min(ms || 0, 5), ...a); t.unref?.(); return t; },
+      setTimeout: (fn, ms, ...a) => { const t = setTimeout(fn, ms >= 10000 ? ms : Math.min(ms || 0, 5), ...a); if (ms >= 10000) t.unref?.(); return t; },
       setInterval: (fn, ms, ...a) => { const t = setInterval(fn, ms, ...a); t.unref?.(); return t; },
       clearTimeout, clearInterval,
       URL, URLSearchParams,
