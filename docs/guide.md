@@ -172,8 +172,8 @@ viaduct ./my-extension.zip --temp-load
 ```
 
 Then, in Safari: under Settings, Advanced, turn on "Show features for web
-developers"; under Settings, Developer, turn on "Allow Unsigned Extensions";
-then use the Develop menu, "Add Temporary Extension", and pick the staged
+developers"; under Settings, Developer, turn on "Allow Unsigned Extensions",
+then click "Add Temporary Extension…" on the same tab and pick the staged
 folder. Temporary extensions have to be re-added every time Safari restarts.
 
 Generate an Xcode project without building it:
