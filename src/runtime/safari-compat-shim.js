@@ -4909,7 +4909,7 @@ var __C2S_DEBUG__ = false;
     // input events — both signals below would misreport it as forever-"idle"
     // (auto-lock extensions then lock constantly). Machine idle is unknowable
     // there, so report "active", matching Chrome's answer for an active user.
-    var __idleBgPage = typeof location !== "undefined" && /(^|\/)background\.html$/.test((location && location.pathname) || "");
+    var __idleBgPage = c2sIsBackgroundDoc();
     var __idleInterval = 60; // seconds; Chrome's minimum is 15, default detection 60
     var __idleLastActivity = Date.now();
     var __idleCur = "active";
@@ -8154,8 +8154,7 @@ var __C2S_DEBUG__ = false;
       // neither sendMessage nor storage.onChanged wakes it. Keep it awake while running
       // (20s activity < the idle window) so storage.onChanged fires live; an alarm
       // recovers it if it ever suspends, and each wake re-scans pending requests.
-      var __bgPath = (typeof location !== "undefined" && location.pathname) || "";
-      if (/background\.html$/.test(__bgPath)) {
+      if (c2sIsBackgroundDoc()) {
         try {
           if (probe.alarms && probe.alarms.create) {
             probe.alarms.create("__c2sKeepAlive", { periodInMinutes: 0.34 });
@@ -8275,7 +8274,7 @@ var __C2S_DEBUG__ = false;
         if (s === chrome.storage.local || s === chrome.storage.sync) return;
       } catch (e) { return; }
       var CH = "__c2sSessionStore";
-      var isBg = /background\.html$/.test((typeof location !== "undefined" && location.pathname) || "");
+      var isBg = c2sIsBackgroundDoc();
 
       if (isBg) {
         // Safari hands every PAGE LOAD its own session store, so the background's own
