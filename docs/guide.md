@@ -486,5 +486,11 @@ Viaduct.app installs the npm `latest` tag and never downgrades, so a bad
    ```sh
    npm dist-tag add @wodiom/viaduct@<version> latest
    gh release edit v<version> --prerelease=false --latest
+   git tag -f v3 v<version> && git push -f origin v3
    ```
+
+   The last line moves the major-version tag that the GitHub Action is pinned
+   to (`uses: Wodiom/Viaduct-CLI@v3`), so workflows pick up the release. Move it
+   only on promotion, never for a pre-release. After a major bump, create the
+   new `v<major>` tag the same way.
 
