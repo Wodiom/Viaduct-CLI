@@ -370,7 +370,7 @@ function analyzeOnly(
         convertible: blockingCount === 0,
         removedPermissions: permissionsToRemove,
         manifestChanges: changes,
-        hostAppFeatures: hostAppFeatures(manifest, extPath),
+        hostAppFeatures: hostAppFeatures(manifest),
         issues,
       };
       const out = JSON.stringify(payload, null, 2);
