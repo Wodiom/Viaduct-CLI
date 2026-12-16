@@ -413,12 +413,27 @@ function pageHandlesDarkMode(dir: string, htmlFile: string, html: string): boole
   return false;
 }
 
+/**
+ * Is this .html file a page, rather than a markup partial the extension fetches and
+ * inserts into a live document? A partial (LastPass ships `<div id='alertText'></div>`
+ * dialogs that jQuery `.load()`s into its vault) must be left alone: tags injected into
+ * it are inserted along with it, and jQuery runs each `<script src>` it inserts through
+ * a synchronous XHR plus eval, the shim included, on every dialog open. A page shows
+ * itself by a doctype or any of html/head/body, and pages that omit all of those
+ * (every tag is optional) still load something: React DevTools' popups and offscreen
+ * documents are a bare `<script>` plus markup, so a script, title or meta tag counts too.
+ */
+function isHtmlDocument(html: string): boolean {
+  return /<(?:!doctype|html|head|body|script|title|meta)(?=[\s/>])/i.test(html);
+}
+
 export function injectShimIntoHtmlPages(dir: string, polyfillFile?: string): number {
   const shimTag = `<script src="/${SHIM_FILENAME}"></script>`;
   const polyTag = polyfillFile ? `<script src="/${polyfillFile}"></script>` : "";
   let count = 0;
   for (const file of walkHtmlFiles(dir)) {
     let html = readFileSync(file, "utf-8");
+    if (!isHtmlDocument(html)) continue;
     // A light page needs Chrome's light rendering. `color-scheme:light` alone is not
     // enough: Safari sets the scheme but leaves the canvas transparent and the
     // DEFAULT text color light, so a page that never set its own body
@@ -465,7 +480,7 @@ export function injectPageScript(dir: string, source: string): number {
   let count = 0;
   for (const file of walkHtmlFiles(dir)) {
     let html = readFileSync(file, "utf-8");
-    if (html.includes(tag)) continue;
+    if (html.includes(tag) || !isHtmlDocument(html)) continue;
     const at = html.indexOf(shimTag);
     html = at >= 0 ? html.slice(0, at + shimTag.length) + "\n    " + tag + html.slice(at + shimTag.length) : insertAtHeadStart(html, tag);
     writeFileSync(file, html, "utf-8");
