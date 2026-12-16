@@ -674,14 +674,16 @@ export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Mani
   // background, so the click bridge finds no listeners and the toolbar button stays
   // dead. (Also avoids the module-background "silent popup failure" the README notes.)
   // Keep module only for bundles that truly need it (own import/export, import.meta)
-  // or that depend on deferred webpack chunk <script> ordering.
+  // or that depend on deferred webpack chunk <script> ordering. A background.type
+  // "module" that survived the manifest transform (--keep-module) is the user saying
+  // so explicitly, and wins over the guess.
   let swSrc = existsSync(swPath) ? readFileSync(swPath, "utf-8") : "";
   // The OAuth bridge injected `import "./identity-polyfill.js";`. In an otherwise
   // classic IIFE bundle that lone import is the only module syntax, and it's redundant
   // — identity-polyfill.js already loads as a classic <script> above. Strip it so the
   // bundle can load classic; keep it (and module) when the SW has other ESM syntax.
   const swWithoutInjected = swSrc.replace(/^import\s+["'][^"']*identity-polyfill\.js["'];\s*\n?/, "");
-  const useModule = chunkFiles.length > 0 || swNeedsModule(swWithoutInjected);
+  const useModule = manifest.background?.type === "module" || chunkFiles.length > 0 || swNeedsModule(swWithoutInjected);
   if (!useModule && swSrc !== swWithoutInjected) {
     swSrc = swWithoutInjected;
     writeFileSync(swPath, swSrc, "utf-8");
