@@ -1027,14 +1027,19 @@ export function transformManifest(
     else out[key] = kept as string[];
   }
 
+  const mv = out.manifest_version ?? 2;
+
   // CDP attaches to any tab, so ensure broad host access. Placed after the match-
   // pattern filter above (<all_urls> passes matchPatternError) so it is never dropped.
+  // Safari reads host_permissions only for MV3; an MV2 manifest takes its match
+  // patterns from permissions, so <all_urls> in host_permissions would grant nothing.
   if (opts.cdpShim) {
-    if (!Array.isArray(out.host_permissions)) out.host_permissions = [];
-    if (!(out.host_permissions as string[]).includes("<all_urls>")) (out.host_permissions as string[]).push("<all_urls>");
+    const hostKey = mv === 3 ? "host_permissions" : "permissions";
+    if (!Array.isArray(out[hostKey])) out[hostKey] = [];
+    const hosts = out[hostKey] as string[];
+    if (!hosts.includes("<all_urls>")) hosts.push("<all_urls>");
   }
 
-  const mv = out.manifest_version ?? 2;
   // Guard the type, not just truthiness: a hand-edited manifest can set background to
   // a primitive, and assigning .persistent on a string throws in strict mode (ESM).
   if (mv === 2 && out.background && typeof out.background === "object") {
