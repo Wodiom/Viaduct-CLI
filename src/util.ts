@@ -65,9 +65,10 @@ export function commandExists(cmd: string): boolean {
 
 // Children started by runKillable that have not exited yet.
 const liveChildren = new Set<ChildProcess>();
-// Signals passed on to them. SIGINT and SIGTERM are what a cancel sends: Ctrl-C in a
-// terminal, Process.terminate() from the Viaduct app, viaduct forwarding either one.
-const FORWARDED_SIGNALS: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+// Signals that cancel a run, passed on to them: Ctrl-C in a terminal (SIGINT),
+// Process.terminate() from the Viaduct app (SIGTERM), a closed terminal or a dropped
+// ssh session (SIGHUP). The run's own cleanup handlers listen for the same list.
+export const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 let stopping: Promise<void> | null = null;
 
 function signalGroup(child: ChildProcess, signal: NodeJS.Signals): void {

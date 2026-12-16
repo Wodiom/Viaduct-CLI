@@ -38,7 +38,7 @@ import { writeICloudSyncEntitlements, kvstoreIdentifier, KVSTORE_ENTITLEMENT, gr
 import { setAsidePreviousProject, hadNativeHooks, finishProject, settlePreviousProject, cleanOutputDir, type PreviousProject } from "./build/developer-files.js";
 import { archiveAndExport } from "./build/archive.js";
 import { printIssues, countBlocking, writeReportFile } from "./analyze/report.js";
-import { info, ok, warn, fail, moveBundle, run, stopChildren } from "./util.js";
+import { info, ok, warn, fail, moveBundle, run, stopChildren, FORWARDED_SIGNALS } from "./util.js";
 
 export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
   const result: ConvertResult = {
@@ -66,8 +66,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       process.exit(130);
     });
   };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
+  for (const s of FORWARDED_SIGNALS) process.on(s, onSignal);
 
   try {
     info(`Extracting ${basename(opts.input)} …`);
@@ -734,8 +733,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     printIssues(issues);
     return result;
   } finally {
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
+    for (const s of FORWARDED_SIGNALS) process.off(s, onSignal);
     cleanup();
   }
 }

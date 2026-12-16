@@ -3,7 +3,7 @@ import { basename, join, relative, resolve, sep } from "node:path";
 import type { ConvertOptions, ConvertResult } from "./types.js";
 import { convert } from "./convert.js";
 import { resolveExtensionRoot } from "./input/extract.js";
-import { info, ok, fail } from "./util.js";
+import { info, ok, fail, FORWARDED_SIGNALS } from "./util.js";
 
 // --watch: convert once, then re-run the cheapest stage that gets a source edit
 // into Safari. Staging is always part of it: the staged dir is a transformed copy
@@ -293,8 +293,7 @@ export function watchExtension({ convertOptions, initial }: WatchOptions): Promi
       watcher.close();
       info("Stopped watching.");
     };
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
+    for (const s of FORWARDED_SIGNALS) process.once(s, stop);
     info(`Watching ${root} (Ctrl-C to stop) …`);
   });
 }

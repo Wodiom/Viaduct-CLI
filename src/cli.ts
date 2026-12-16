@@ -11,7 +11,7 @@ import { scanExtension } from "./analyze/analyze.js";
 import { printIssues, countBlocking, summarizeManifestChanges, buildReportMarkdown } from "./analyze/report.js";
 import { loadBaseline, compareToBaseline, type BaselineIssue } from "./analyze/baseline.js";
 import { hostAppFeatures } from "./analyze/host-app.js";
-import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, stopChildren } from "./util.js";
+import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, stopChildren, FORWARDED_SIGNALS } from "./util.js";
 import { LSREGISTER, uninstallFromSafari, listSafariExtensions } from "./build/installer.js";
 import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/packager.js";
 import { isFreeTeam } from "./build/icloud-sync.js";
@@ -1115,8 +1115,7 @@ async function main(): Promise<void> {
     void stopChildren(signal).then(() => setImmediate(() => process.exit(130)));
     if (resultPath) report({ device, failure: { kind: "other", error: `Stopped by ${signal}.` } });
   };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
+  for (const s of FORWARDED_SIGNALS) process.on(s, onSignal);
 
   // Find the device before converting anything: a run that can only fail at the
   // install step should fail before the build, not after it.
