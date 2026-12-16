@@ -1094,9 +1094,9 @@ async function main(): Promise<void> {
     const choice = selectDevice(found.devices, values.device);
     if ("error" in choice) {
       fail(choice.error);
-      const q = values.device?.trim().toLowerCase();
-      const named = q ? found.devices.find((d) => d.udid.toLowerCase() === q || d.name.toLowerCase() === q) : undefined;
-      report({ device: named, failure: { kind: classifyIosError("device", "", named), error: choice.error } });
+      // Several devices to choose from is for the user to settle, not a device to wait for.
+      const kind = choice.several ? "other" : classifyIosError("device", "", choice.refused);
+      report({ device: choice.refused, failure: { kind, error: choice.error } });
       process.exit(1);
     }
     device = choice.device;

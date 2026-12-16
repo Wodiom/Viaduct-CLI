@@ -154,7 +154,12 @@ export function devicesJson(devices: IosDevice[]): DeviceJson[] {
   }));
 }
 
-export type DeviceChoice = { device: IosDevice } | { error: string };
+/**
+ * A refusal carries the one device it was about when there is one (`refused`: the
+ * device --device named, or the only one paired), so --result can say why that
+ * device can't take the install. `several` marks a choice the user has to make.
+ */
+export type DeviceChoice = { device: IosDevice } | { error: string; refused?: IosDevice; several?: true };
 
 /**
  * Pick the device to install on. `query` (--device) matches a name (any case), a
@@ -177,24 +182,29 @@ export function selectDevice(devices: IosDevice[], query?: string): DeviceChoice
       };
     }
     if (matches.length > 1) {
-      return { error: `--device "${query}" matches more than one device: ${list(matches)}. Pass the UDID instead.` };
+      return { error: `--device "${query}" matches more than one device: ${list(matches)}. Pass the UDID instead.`, several: true };
     }
     const d = matches[0];
-    if (!d.paired) return { error: `${describeDevice(d, false)} is not paired with this Mac. Pair it in Xcode → Window → Devices and Simulators, then re-run.` };
-    if (!d.available) return { error: `${describeDevice(d, false)} is paired but not reachable. Connect it by USB or to this Mac's Wi-Fi network, unlock it, and re-run.` };
-    if (d.locked) return { error: `${describeDevice(d, false)} is locked. Unlock it and re-run.` };
+    if (!d.paired) return { error: `${describeDevice(d, false)} is not paired with this Mac. Pair it in Xcode → Window → Devices and Simulators, then re-run.`, refused: d };
+    if (!d.available) return { error: `${describeDevice(d, false)} is paired but not reachable. Connect it by USB or to this Mac's Wi-Fi network, unlock it, and re-run.`, refused: d };
+    if (d.locked) return { error: `${describeDevice(d, false)} is locked. Unlock it and re-run.`, refused: d };
     return { device: d };
   }
   const candidates = devices.filter((d) => d.paired && d.available && d.locked !== true);
   if (candidates.length === 1) return { device: candidates[0] };
   if (candidates.length > 1) {
-    return { error: `More than one iPhone or iPad is connected: ${list(candidates)}. Pick one with --device <name|UDID>.` };
+    return { error: `More than one iPhone or iPad is connected: ${list(candidates)}. Pick one with --device <name|UDID>.`, several: true };
   }
   if (devices.length === 0) {
     return { error: "No iPhone or iPad is paired with this Mac. Connect one by USB and pair it in Xcode → Window → Devices and Simulators, then re-run." };
   }
+  // The one device in reach is locked, or only one is paired at all: that's the one
+  // the user means.
+  const reachable = devices.filter((d) => d.paired && d.available);
+  const paired = devices.filter((d) => d.paired);
   return {
     error: `No connected, unlocked iPhone or iPad. Paired with this Mac: ${list(devices)}. Connect one by USB or to this Mac's Wi-Fi network, unlock it, and re-run.`,
+    refused: reachable.length === 1 ? reachable[0] : paired.length === 1 ? paired[0] : undefined,
   };
 }
 
