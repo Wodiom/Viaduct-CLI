@@ -1,5 +1,5 @@
 import { cpSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync, lstatSync, statSync, realpathSync, copyFileSync } from "node:fs";
-import { basename, join, dirname, resolve, relative, sep } from "node:path";
+import { basename, join, dirname, resolve, relative, sep, posix } from "node:path";
 import { cleanExtendedAttributes } from "./extract.js";
 import type { Manifest } from "../types.js";
 
@@ -38,6 +38,96 @@ function shouldExclude(name: string): boolean {
   return false;
 }
 
+const isExcludedPath = (rel: string): boolean => rel.split("/").some(shouldExclude);
+
+// The exclusion list goes by name, but an unbundled extension can load files under
+// those names at runtime: popup.html with
+// <script src="node_modules/webextension-polyfill/dist/browser-polyfill.js">, the same
+// file through importScripts in the worker, or a "what's new" page fetching
+// getURL("CHANGELOG.md"). Dropping them breaks the extension (importScripts throwing
+// kills the worker) with nothing at build time to say why. So the extension's own
+// pages, scripts and stylesheets are scanned for literal references, and an excluded
+// file they name is kept. Files kept this way are scanned too, so a kept ES module's
+// own imports come along.
+//
+// Literal matching, not a parser: HTML src/href, string-literal importScripts,
+// import/export specifiers, getURL/fetch/import() with a literal argument, CSS url()
+// and @import. A computed path is missed. A false match only keeps a file that exists
+// and was literally named, which costs a few bytes.
+const SCANNED_EXTS = [".html", ".htm", ".js", ".mjs", ".css"];
+const LIT = `("[^"\\n]*"|'[^'\\n]*'|\`[^\`$\\n]*\`)`;
+const HTML_ATTR_REF_RE = /\b(?:src|href)\s*=\s*("[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi;
+const JS_REF_RES = [
+  new RegExp(String.raw`\b(?:getURL|fetch|import)\s*\(\s*` + LIT, "g"),
+  new RegExp(String.raw`(?:\bfrom|\bimport)\s*` + LIT, "g"),
+];
+const IMPORT_SCRIPTS_RE = /\bimportScripts\s*\(([^()]*)\)/g;
+const STRING_LIT_RE = new RegExp(LIT, "g");
+const CSS_REF_RES = [/\burl\(\s*("[^"\n]*"|'[^'\n]*'|[^)\s"'`]+)\s*\)/gi, new RegExp(String.raw`@import\s+` + LIT, "g")];
+
+function literalRefs(text: string, ext: string): string[] {
+  const refs: string[] = [];
+  const collect = (re: RegExp) => { for (const m of text.matchAll(re)) refs.push(m[1]); };
+  const isHtml = ext === ".html" || ext === ".htm";
+  if (isHtml) collect(HTML_ATTR_REF_RE);
+  if (isHtml || ext === ".css") CSS_REF_RES.forEach(collect);
+  if (ext !== ".css") {
+    JS_REF_RES.forEach(collect);
+    for (const m of text.matchAll(IMPORT_SCRIPTS_RE)) for (const s of m[1].matchAll(STRING_LIT_RE)) refs.push(s[1]);
+  }
+  return refs.map((r) => (/^["'`]/.test(r) ? r.slice(1, -1) : r));
+}
+
+/** Root-relative paths a literal reference from `fromRel` could point at (its dir, then the root). */
+function refCandidates(fromRel: string, ref: string): string[] {
+  let p = ref.trim();
+  if (!p || p.includes("${") || p.startsWith("#") || p.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(p)) return [];
+  p = p.split(/[?#]/)[0].replace(/\\/g, "/");
+  try { p = decodeURIComponent(p); } catch { /* keep it raw */ }
+  const bases = p.startsWith("/") ? [""] : [posix.dirname(fromRel), ""];
+  p = p.replace(/^\/+/, "");
+  const out: string[] = [];
+  for (const base of bases) {
+    const c = posix.normalize(posix.join(base, p));
+    if (c === "." || c === ".." || c.startsWith("../") || c.endsWith("/")) continue;
+    out.push(c);
+  }
+  return out;
+}
+
+/** Excluded-by-name files that the extension's own pages, scripts or stylesheets reference. */
+function referencedExcludedPaths(root: string, keep: Set<string>): string[] {
+  const scanned = (rel: string) => SCANNED_EXTS.includes(posix.extname(rel).toLowerCase());
+  const queue: string[] = [];
+  const walk = (dir: string, relDir: string): void => {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || shouldExclude(entry.name)) continue;
+      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(join(dir, entry.name), rel);
+      else if (entry.isFile() && scanned(rel)) queue.push(rel);
+    }
+  };
+  walk(root, "");
+  for (const k of keep) if (isExcludedPath(k) && scanned(k)) queue.push(k);
+
+  const found = new Set<string>();
+  for (let rel = queue.pop(); rel !== undefined; rel = queue.pop()) {
+    let text: string;
+    try { text = readFileSync(join(root, rel), "utf-8"); } catch { continue; }
+    for (const ref of literalRefs(text, posix.extname(rel).toLowerCase())) {
+      for (const c of refCandidates(rel, ref)) {
+        if (found.has(c) || keep.has(c) || !isExcludedPath(c)) continue;
+        try { if (!statSync(join(root, c)).isFile()) continue; } catch { continue; }
+        found.add(c);
+        if (scanned(c)) queue.push(c);
+      }
+    }
+  }
+  return [...found];
+}
+
 /**
  * Copy the extension into stageDir, dropping dev cruft and store metadata.
  * The manifest + shim are written separately by the caller afterward.
@@ -46,23 +136,27 @@ function shouldExclude(name: string): boolean {
  * `keep` is a set of manifest-relative paths (forward-slash) that the manifest
  * declares as runtime assets; these are copied even if their name matches an
  * exclusion rule — otherwise a web-accessible LICENSE.txt or a .map served to a
- * page would be dropped and 404 in Safari.
+ * page would be dropped and 404 in Safari. Excluded files the extension's own code
+ * references are kept the same way (see referencedExcludedPaths).
  */
-// Returns the manifest-referenced asset paths that could NOT be staged (a kept symlink
+// Returns the referenced asset paths that could NOT be staged (a kept symlink
 // whose target escaped the tree, vanished, or failed to copy). The caller warns on
 // these — otherwise they 404 in Safari with no build-time signal.
-export function stageExtension(sourceDir: string, stageDir: string, keep: Set<string> = new Set()): string[] {
+export function stageExtension(sourceDir: string, stageDir: string, manifestKeep: Set<string> = new Set()): string[] {
   if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(stageDir, { recursive: true });
 
-  const root = resolve(sourceDir);
-  // Realpath'd root for the kept-symlink containment check below. resolve() doesn't
-  // collapse symlinked ancestors, but realpathSync(srcLink) does — so on macOS where
+  // Copy from the realpath'd root. resolve() doesn't collapse symlinks, and when the
+  // input directory itself is a link (or the manifest subdir it was resolved to),
+  // cpSync copies the link instead of its contents and fails with EEXIST on the
+  // stage dir. It is also what the kept-symlink containment check below compares
+  // against: realpathSync(srcLink) collapses symlinked ancestors, so on macOS where
   // scratch dirs live under /tmp (a symlink to /private/tmp), an in-tree target would
-  // realpath to /private/... and fail `startsWith(root)`, silently dropping the asset.
-  let realRoot = root;
-  try { realRoot = realpathSync(root); } catch { /* source missing → cpSync errors anyway */ }
-  cpSync(sourceDir, stageDir, {
+  // realpath to /private/... and fail a check against the unresolved root.
+  let root = resolve(sourceDir);
+  try { root = realpathSync(root); } catch { /* source missing → cpSync errors anyway */ }
+  const keep = new Set([...manifestKeep, ...referencedExcludedPaths(root, manifestKeep)]);
+  cpSync(root, stageDir, {
     recursive: true,
     filter: (src) => {
       const rel = relative(root, resolve(src)).split(sep).join("/");
@@ -80,8 +174,7 @@ export function stageExtension(sourceDir: string, stageDir: string, keep: Set<st
       // Excluded if its own name OR any ancestor segment is excluded — this stops a
       // file like _metadata/junk.js (parent excluded) from riding in just because
       // its own basename is clean.
-      const segments = rel.split("/");
-      if (segments.some(shouldExclude)) {
+      if (isExcludedPath(rel)) {
         // Still allow an excluded directory to be entered when a kept path lives
         // inside it; cpSync won't recurse otherwise and the kept child is lost.
         const asDir = rel + "/";
@@ -110,10 +203,8 @@ export function stageExtension(sourceDir: string, stageDir: string, keep: Set<st
     let target;
     try {
       target = realpathSync(srcLink);
-      // Only follow links whose target stays inside the source tree (compare against
-      // the realpath'd root so a symlinked ancestor like /tmp→/private/tmp doesn't
-      // make an in-tree target look external).
-      if (target !== realRoot && !target.startsWith(realRoot + sep)) { dropped.push(rel); continue; }
+      // Only follow links whose target stays inside the source tree.
+      if (target !== root && !target.startsWith(root + sep)) { dropped.push(rel); continue; }
       if (!statSync(target).isFile()) { dropped.push(rel); continue; }
     } catch { dropped.push(rel); continue; }
     const dest = join(stageDir, rel);
@@ -157,10 +248,12 @@ export function guardLocaleTailMessage(stageDir: string): number {
     }
     // Only touch a catalog we can confirm is a non-empty JSON object — a broken or
     // empty one has no last message to lose, and rewriting it could only make things
-    // worse.
+    // worse. A leading BOM is fine (Chrome accepts it, and many catalogs ship one), and
+    // the textual insert below keeps it. Otherwise strict: after a trailing comma the
+    // insert would produce `,,`.
     let parsed: unknown;
     try {
-      parsed = JSON.parse(raw);
+      parsed = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
     } catch {
       continue;
     }
@@ -333,9 +426,20 @@ export function rewriteChromeSchemeLiterals(stageDir: string): number {
 // must stay native or WebKit skips the frame at message dispatch (Safari Quirks
 // E15). So the shim publishes its native-messaging bridge under two NEW members
 // the extensible native runtime accepts, and the bundle's call sites are pointed
-// at them here. Token substitution on the `.method(` form; a destructured or
-// bracket-accessed call is left alone and reaches Safari's native slot.
-const NATIVE_MESSAGING_CALL_RE = /\.(connectNative|sendNativeMessage)\s*\(/g;
+// at them here. Token substitution on the `runtime.method(` form; a destructured
+// or bracket-accessed method is left alone and reaches Safari's native slot.
+//
+// The receiver has to be spelled `runtime` (dotted, optional-chained or
+// ["runtime"]). Bundles wrap native messaging in their own classes with methods of
+// the same name, and only runtime gets the bridge members: Bitwarden's
+// `static connectNative(e){return …browser.runtime.connectNative(e)…}` is called as
+// `WD.connectNative("com.8bit.bitwarden")`, and renaming that outer call left
+// `WD.__viaductConnectNative is not a function`. An aliased runtime
+// (`const r = chrome.runtime; r.connectNative()`) is missed and reaches the native
+// slot, which only costs the bridge; renaming every receiver breaks wrappers outright.
+// An optional call (`runtime.connectNative?.(…)`) is rewritten too.
+const NATIVE_MESSAGING_CALL_RE =
+  /((?<![\w$])runtime\s*(?:\?\.|\.)\s*|\[\s*(["'])runtime\2\s*\]\s*(?:\?\.|\.)\s*)(connectNative|sendNativeMessage)(\s*(?:\?\.\s*)?\()/g;
 
 export function rewriteNativeMessagingCalls(stageDir: string): number {
   let modified = 0;
@@ -348,7 +452,15 @@ export function rewriteNativeMessagingCalls(stageDir: string): number {
     }
     if (!NATIVE_MESSAGING_CALL_RE.test(content)) continue;
     NATIVE_MESSAGING_CALL_RE.lastIndex = 0;
-    writeFileSync(file, content.replace(NATIVE_MESSAGING_CALL_RE, (_m, name: string) => `.__viaduct${name[0].toUpperCase()}${name.slice(1)}(`), "utf-8");
+    writeFileSync(
+      file,
+      content.replace(
+        NATIVE_MESSAGING_CALL_RE,
+        (_m, receiver: string, _q: string, name: string, call: string) =>
+          `${receiver}__viaduct${name[0].toUpperCase()}${name.slice(1)}${call}`,
+      ),
+      "utf-8",
+    );
     modified++;
   }
   return modified;
