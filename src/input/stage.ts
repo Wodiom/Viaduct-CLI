@@ -55,14 +55,16 @@ export function stageExtension(sourceDir: string, stageDir: string, keep: Set<st
   if (existsSync(stageDir)) rmSync(stageDir, { recursive: true, force: true });
   mkdirSync(stageDir, { recursive: true });
 
-  const root = resolve(sourceDir);
-  // Realpath'd root for the kept-symlink containment check below. resolve() doesn't
-  // collapse symlinked ancestors, but realpathSync(srcLink) does — so on macOS where
+  // Copy from the realpath'd root. resolve() doesn't collapse symlinks, and when the
+  // input directory itself is a link (or the manifest subdir it was resolved to),
+  // cpSync copies the link instead of its contents and fails with EEXIST on the
+  // stage dir. It is also what the kept-symlink containment check below compares
+  // against: realpathSync(srcLink) collapses symlinked ancestors, so on macOS where
   // scratch dirs live under /tmp (a symlink to /private/tmp), an in-tree target would
-  // realpath to /private/... and fail `startsWith(root)`, silently dropping the asset.
-  let realRoot = root;
-  try { realRoot = realpathSync(root); } catch { /* source missing → cpSync errors anyway */ }
-  cpSync(sourceDir, stageDir, {
+  // realpath to /private/... and fail a check against the unresolved root.
+  let root = resolve(sourceDir);
+  try { root = realpathSync(root); } catch { /* source missing → cpSync errors anyway */ }
+  cpSync(root, stageDir, {
     recursive: true,
     filter: (src) => {
       const rel = relative(root, resolve(src)).split(sep).join("/");
@@ -110,10 +112,8 @@ export function stageExtension(sourceDir: string, stageDir: string, keep: Set<st
     let target;
     try {
       target = realpathSync(srcLink);
-      // Only follow links whose target stays inside the source tree (compare against
-      // the realpath'd root so a symlinked ancestor like /tmp→/private/tmp doesn't
-      // make an in-tree target look external).
-      if (target !== realRoot && !target.startsWith(realRoot + sep)) { dropped.push(rel); continue; }
+      // Only follow links whose target stays inside the source tree.
+      if (target !== root && !target.startsWith(root + sep)) { dropped.push(rel); continue; }
       if (!statSync(target).isFile()) { dropped.push(rel); continue; }
     } catch { dropped.push(rel); continue; }
     const dest = join(stageDir, rel);
