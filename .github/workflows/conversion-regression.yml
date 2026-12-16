@@ -10,11 +10,18 @@ permissions:
 
 jobs:
   test:
-    name: Build, typecheck, test
+    name: Build, typecheck, test (Node ${{ matrix.node-version }})
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The engines floor, the Node Viaduct.app bundles, and current.
+        node-version: ["18.20", 20, 24]
     steps:
       - uses: actions/checkout@v4
 
+      # Install, typecheck and build on Node 24, then run the tests on each
+      # matrix Node against that build, the way the published dist/ runs.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -22,8 +29,13 @@ jobs:
 
       - run: npm ci
       - run: npm run typecheck
-      # npm test rebuilds dist and runs the full node --test suite.
-      - run: npm test
+      - run: npm run build
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - run: node --test test/*.test.js
 
   corpus:
     name: Corpus analyze
@@ -42,7 +54,7 @@ jobs:
         run: |
           xcode-select -p
           xcodebuild -version
-          xcrun --find safari-web-extension-converter
+          xcrun --find safari-web-extension-packager
 
       - run: npm ci
       - run: npm run build
@@ -103,9 +115,9 @@ jobs:
           EOF
 
       # Gate on the analyze exit code plus the machine-readable verdict. --strict
-      # is intentionally not used: the MV2 fixture legitimately reports a warning
-      # (persistent background rewrite), and a warning-level gate would make every
-      # new advisory check a red build.
+      # is not used: it would turn every new advisory warning the analyzer learns
+      # into a red build, while this job only checks that clean fixtures stay
+      # convertible.
       - name: Analyze corpus
         run: |
           set -euo pipefail

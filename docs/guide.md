@@ -27,7 +27,9 @@ bundle id and name.
 
 ### Manifest rewrite
 
-- Removes Chrome-only keys (`update_url`, `key`, `minimum_chrome_version`).
+- Removes Chrome-only keys (`key`, `minimum_chrome_version`). `update_url`
+  stays: Safari never fetches it, but some extensions read it back at runtime
+  to find out whether they update themselves.
 - Strips permissions Safari does not implement, such as `tabGroups`,
   `offscreen`, `sidePanel`, and `debugger`.
 - Converts an MV3 service worker into a non-persistent background page, and
@@ -96,7 +98,8 @@ made while the popover is still opening.
 The shim is injected into content scripts and into every extension HTML page:
 popup, options, side panel. It:
 
-- Routes `storage.sync` to `storage.local`, since Safari has no iCloud sync.
+- Routes `storage.sync` to `storage.local`, since Safari doesn't sync it
+  between devices. With `--icloud-sync` it syncs through iCloud instead.
 - Stubs `sidePanel`, `identity`, `notifications`, `tabGroups`, `debugger`, and
   `offscreen` so evaluating a module does not throw and leave you a blank page.
   The `sidePanel` fallback opens whichever panel page the extension actually
@@ -186,8 +189,10 @@ TestFlight:
 viaduct ./my-extension.zip --ci
 ```
 
-Without `--ci`, resources are symlinked instead, so your edits show up live
-during development. Use `--ci` to clean-copy them into the project.
+Without `--ci`, the Xcode project references the staged files in place. Xcode
+still copies them into the app when it builds, so an edit shows up only after a
+rebuild; `--watch` restages and rebuilds for you. Use `--ci` to clean-copy the
+files into the project.
 
 Convert several extensions in one go:
 
@@ -202,91 +207,138 @@ single-extension flags and are rejected here.
 ## Options
 
 ```
--o, --output <dir>       Output directory (default: ./<AppName>_Safari)
-    --bundle-id <id>     Reverse-DNS bundle id (default: com.viaduct.<app>)
-    --app-name <name>    Host app name (default: extension name)
-    --min-safari <ver>   Safari strict_min_version (default: 15.4; use 18.4 for world:MAIN)
-    --platforms <p>      all | macos | ios            (default: macos)
-    --ci                 Clean-copy resources (CI/TestFlight-safe)
-    --temp-load          Stage only, for Safari 18 "Add Temporary Extension"
-    --zip                Also emit a distributable .zip of the staged extension
-    --clean              Wipe the output directory before staging
-    --no-build           Generate the Xcode project but do not run xcodebuild
-    --open-xcode         Open the generated .xcodeproj in Xcode when done
-    --install            Install the built app to ~/Applications + register w/ Safari.
-                         With --platforms ios: build for a device, sign it with
-                         your team, and install it on a paired iPhone or iPad
-    --verify             After --install, check Safari registered/enabled it
-                         (iOS: check the app is on the device)
-    --device <name|UDID> With --platforms ios: the iPhone or iPad to install on.
-                         Default: the one paired device that is connected and
-                         unlocked
-    --ipa <file.ipa>     With --platforms ios: write a signed .ipa instead of
-                         installing
-    --unsigned           With --ipa: skip signing, for an .ipa you sign yourself
-    --archive            Build a team-signed release .xcarchive per platform
-                         (<output>/<AppName>-macOS.xcarchive, -iOS) instead of the
-                         dev build, carrying the manifest's version
-    --export <method>    Archive, then export: app-store | testflight |
-                         developer-id | development
-                         (<output>/<AppName>-<platform>-<method>/)
-    --upload             With --export app-store or testflight: upload to App
-                         Store Connect with the account signed in to Xcode
-    --build-number <n>   With --archive: the build number (default: Unix time)
-    --app-category <c>   With --archive: the Mac app's category (default:
-                         productivity)
-    --result <file>      With --platforms ios --install: write how the install
-                         went to <file> as JSON
-    --install-dir <dir>  Install target directory (default: ~/Applications)
-    --uninstall <name>   Remove the installed <name>.app + unregister it
-    --no-safari-restart  With --install, don't quit/relaunch Safari or set the toggle
-    --background-launch  With --install, launch the host app hidden: the extension
-                         still registers, but no window opens over your work
-    --team [<id>]        Sign with an Apple Team ID. --team auto (or plain
-                         --install) auto-detects it from Xcode, a provisioning
-                         profile, or your signing certificate. Omit for ad-hoc.
-    --no-shim            Do not generate/inject the compatibility shim
-    --no-oauth-bridge    Do not wire the Safari OAuth/externally_connectable bridge
-    --keep-module        Keep background.type:"module" (default strips it)
-    --panel-query <q>    Override the query the side-panel page gets when Safari
-                         opens it as a popover. By default it is derived from the
-                         bundle: the query the extension itself uses to open that
-                         page as a standalone window (e.g. mode=window), since a
-                         popover is one. Pass "" to open the page bare; a page the
-                         extension opened with its own query is left untouched.
-    --page-script <file> Load <file> in every HTML page the extension ships (popup,
-                         side panel, options), after the shim and before the page's
-                         own scripts. For a fix only one extension needs. Without
-                         the flag, ~/.viaduct/page-scripts/<chrome-id>.js is loaded
-                         when it exists, so the fix sticks across re-conversions.
-    --debug              Emit the shim with debug tracing enabled. Traces persist
-                         to a bounded ring buffer (last 2000 entries) in
-                         storage.local under __viaduct_debug_log__; read it with
-                         --logs. Dev builds only — never ship a --debug build.
-    --force              Convert despite blocking errors
-    --strict             Treat warnings as blocking too (CI gate). With --analyze,
-                         exit 1 if any warning or error is present.
-    --analyze            Analyze and report only (also previews the manifest rewrites)
-    --json               With --analyze, print a machine-readable JSON report
-    --report <file>      With --analyze, also write the report to <file>
-                         (.json if --json, else Markdown)
-    --baseline <file>    With --analyze, compare against an earlier --analyze --json
-                         report and gate only on issues it doesn't list (matched by
-                         category, message and file, so moved lines still match)
-    --config <file>      Load defaults from <file> (default: ./viaduct.config.json
-                         if present). JSON keyed by long-flag name; CLI flags win.
-    --doctor             Verify xcrun/packager/xcodebuild availability; list paired
-                         iPhones and iPads
-    --devices            List paired iPhones and iPads with their connection, lock
-                         state and Developer Mode (--json for machine-readable)
-    --list               List Safari Web Extensions registered with pluginkit
-    --logs <name>        Dump the persisted debug log of an installed --debug
-                         build. <name> matches the app name or bundle id; reads
-                         Safari's on-disk storage, so Safari can stay open.
--q, --quiet              Suppress progress messages (warnings/errors still print)
--v, --verbose            Verbose output
--h, --help               Show this help
-    --version            Print the viaduct version and exit
+-o, --output <dir>        Output directory (default: ./<AppName>_Safari)
+    --bundle-id <id>      Reverse-DNS bundle id (default: com.viaduct.<app>)
+    --app-name <name>     Host app name (default: extension name)
+    --min-safari <ver>    Safari strict_min_version (default: 15.4; use 18.4 for world:MAIN)
+    --platforms <p>       all | macos | ios            (default: macos)
+    --browser safari      Accepted so viaduct 2 command lines keep working. Firefox
+                          conversion moved to lavaduct (npm install -g @wodiom/lavaduct).
+    --ci                  Clean-copy resources into the project (CI/TestFlight-safe).
+                          Default references the staged files in place; the app still
+                          needs a rebuild to pick up an edit (--watch does both).
+    --temp-load           Stage only, for Safari 18 "Add Temporary Extension…" (no Xcode)
+    --watch               With an extension directory: convert, then keep watching it and
+                          re-run on every change (restage only with --temp-load or for a
+                          content edit under --no-build; rebuild/reinstall for a build).
+                          Ctrl-C to stop
+    --zip                 Also emit a distributable .zip of the staged extension
+    --clean               Wipe the output directory before staging (drop stale leftovers).
+                          Your files in the Xcode project are kept, as on any re-run
+    --no-build            Generate the Xcode project but do not run xcodebuild
+    --open-xcode          Open the generated .xcodeproj in Xcode when done
+    --install             Install the built app to ~/Applications + register it with Safari
+                          With --platforms ios: build for a device, team-sign it and install
+                          it on a connected iPhone or iPad instead (see --device)
+    --verify              After --install, check Safari registered/enabled the extension
+                          (with --platforms ios: check the app is on the device)
+    --device <name|UDID>  With --platforms ios: the iPhone or iPad to install on. Default:
+                          the one paired device that is connected and unlocked; none or
+                          several fails and lists them (--doctor lists them too)
+    --ipa <file.ipa>      With --platforms ios: write a team-signed .ipa instead of
+                          installing. --device also registers that device with the team.
+    --unsigned            With --ipa: build without signing, for an .ipa you sign yourself.
+                          No iPhone or iPad installs it as is.
+    --archive             Build a release archive for each --platforms target instead of
+                          the dev build: <output>/<AppName>-macOS.xcarchive (and -iOS).
+                          Needs a team (detected when --team is omitted). Carries the
+                          manifest's version, and copies resources as --ci does.
+                          Open it in Xcode → Window → Organizer to distribute it.
+    --export <method>     Archive, then export it for distribution: app-store |
+                          testflight | developer-id | development. Writes
+                          <output>/<AppName>-<platform>-<method>/ (.pkg, .ipa or .app).
+                          testflight: internal testers only. developer-id: macOS only,
+                          and still needs notarizing before you share it.
+    --upload              With --export app-store or testflight: upload the build to App
+                          Store Connect with the Apple account signed in to Xcode
+    --build-number <n>    With --archive: the build number, 1 to 3 dotted numbers. App
+                          Store Connect needs it higher for every upload of a version.
+                          Default: the current Unix time
+    --app-category <c>    With --archive: the Mac app's category, e.g. utilities or
+                          public.app-category.developer-tools (default: productivity)
+    --install-dir <dir>   Install target directory (default: ~/Applications)
+    --no-safari-restart   With --install, don't quit/relaunch Safari or set the unsigned toggle
+    --background-launch   With --install, launch the host app hidden: the extension still
+                          registers, but no window opens over whatever is on screen
+    --team <id>           Sign with an Apple Developer Team ID. Real signing keeps the
+                          extension enabled across Safari quits, with no unsigned toggle.
+                          Use --team auto (or plain --install) to auto-detect the team
+                          from Xcode's accounts or your signing certificates (the
+                          provisioning profiles on disk pick between them); when
+                          nothing usable is found the run warns and falls back to
+                          ad-hoc. The signature is checked against the built app, so a
+                          team that did reach xcodebuild but came out ad-hoc fails.
+                          The one exception: an auto-detected team that cannot sign is
+                          rebuilt ad-hoc rather than failing the run. Omit for ad-hoc
+                          signing. Free personal teams expire after about 7 days.
+                          With --platforms ios a team is required (an iPhone or iPad won't
+                          install an ad-hoc app), so nothing falls back to ad-hoc.
+    --no-shim             Do not generate/inject the compatibility shim
+    --no-oauth-bridge     Do not wire the Safari OAuth/externally_connectable bridge
+    --keep-module         Keep background.type:"module" (default strips it)
+    --panel-query <q>     Override the query the side-panel page gets when Safari opens
+                          it as a popover. By default viaduct derives it from the
+                          bundle: the query the extension itself uses to open that page
+                          as a standalone window (mode=window), since a popover is one.
+                          Pass "" to open the page bare. A page the extension opened
+                          with a query of its own is left untouched.
+    --page-script <file>  Load <file> in every HTML page the extension ships (popup,
+                          side panel, options), after the shim and before the page's
+                          own scripts. For a fix only one extension needs, kept out of
+                          viaduct itself. Without the flag, a file named after the
+                          extension's Chrome id in ~/.viaduct/page-scripts/ is loaded
+                          (e.g. fcoeoabgfenejglbffodgkkbkcdhcgfn.js for Claude).
+    --icloud-sync         Sync chrome.storage.sync across the user's Macs, iPhones and
+                          iPads through iCloud key-value storage, instead of keeping it
+                          on this device. Needs a team-signed build from a paid Apple
+                          Developer Program team (--team <id|auto>, or --install); free
+                          personal teams can't use iCloud. Changes made on another
+                          device arrive when the extension's background next checks
+                          (on start, then every minute), not instantly.
+    --debug               Emit the shim with debug tracing enabled. Traces persist to a
+                          bounded ring buffer (last 2000 entries, batched writes) in
+                          storage.local under __viaduct_debug_log__ — read it live from
+                          any extension console or afterwards with --logs. Dev builds
+                          only; never ship a --debug conversion.
+    --test                After the build, run the extension in a hidden Safari Technology
+                          Preview: open each --test-url in a background tab and report
+                          whether the background started, which content scripts injected
+                          on each page, and the uncaught errors and console.error calls
+                          from extension contexts. Exits 1 when anything failed. Builds
+                          with --debug under bundle id com.viaduct.test.<app> (unless
+                          --bundle-id), team-signed, and unregisters it afterwards.
+                          Never touches Safari itself; STP must not be running.
+    --test-url <url>      With --test, a page to open (repeatable; default https://example.com/)
+    --force               Convert despite blocking errors
+    --strict              Treat warnings as blocking too (CI gate). With --analyze,
+                          exit 1 if any warning or error that isn't auto-fixed remains.
+    --analyze             Analyze and report only (also previews the manifest rewrites)
+    --json                With --analyze, print a machine-readable JSON report.
+                          With --devices, print the device list as JSON.
+                          With --test, print the test result as JSON (stdout holds only it)
+    --report <file>       With --analyze, also write the report to <file> (.json if --json, else Markdown)
+    --baseline <file>     With --analyze, compare against an earlier --analyze --json report and
+                          gate only on issues it doesn't list (matched by category, message
+                          and file, so moved lines still match). Issues are marked new/baseline.
+    --config <file>       Load defaults from <file> (default: ./viaduct.config.json if present).
+                          JSON keyed by long-flag name; CLI flags override it.
+    --doctor              Verify xcrun/packager/xcodebuild availability; list paired
+                          iPhones and iPads for --platforms ios --install
+    --devices             List paired iPhones and iPads: connection, lock state and
+                          Developer Mode. Add --json for a machine-readable list
+    --result <file>       With --platforms ios --install, write how the install went
+                          to <file> as JSON: version, team, profile expiry, or the
+                          kind of failure
+    --list                List Safari Web Extensions registered with pluginkit
+    --uninstall <name>    Remove the installed <name>.app + unregister it (use with --install-dir)
+    --logs <name>         Dump the persisted debug log of an installed --debug build.
+                          <name> matches the app name or bundle id; reads Safari's
+                          on-disk extension storage, so Safari can stay open.
+-q, --quiet               Suppress progress messages (warnings/errors still print)
+-v, --verbose             Verbose output
+-h, --help                Show this help
+    --version             Print the viaduct version and exit
+
 ```
 
 ## Installing a built app
@@ -444,18 +496,25 @@ profile, from Finder or Apple Configurator. `--unsigned` skips signing, for an
   provider to register a Safari redirect or a hosted HTTPS callback flow, and it
   is not something conversion alone can do.
 - `storage.sync` is mapped to `storage.local`. Data persists, but it does not
-  sync across devices.
+  sync across devices unless you convert with `--icloud-sync`, which needs a
+  team-signed build from a paid Apple Developer Program team.
 - Native messaging (`connectNative` and `sendNativeMessage`) has no Chrome-style
   host manifest or host binary in Safari; messages route to the containing macOS
-  app instead. The analyzer flags it, and you implement the response in the app's
-  `SafariWebExtensionHandler` (`beginRequest`).
+  app instead. The analyzer flags it. Write the native side in
+  `ViaductNativeHooks.swift`, next to the generated `SafariWebExtensionHandler.swift`.
+  viaduct creates the hooks file once and never overwrites it. The handler is
+  regenerated on every run, so code written in it is lost on the next
+  conversion.
 - `declarativeNetRequest` `modifyHeaders` rules are dropped, from static rulesets
   and from dynamic `updateSessionRules`/`updateDynamicRules` calls alike. Safari
   accepts such a rule and then never applies it (verified against a live server,
   with a `block` rule in the same call blocking correctly), and one header name off
   WebKit's allowlist makes the whole update throw and takes the working rules with
-  it. Spoofing `user-agent`/`referer`, stripping `Cookie`, a CORS bypass or a
-  response-header rewrite all need a native-messaging proxy instead.
+  it. The shim still applies request-header rules to the extension's own
+  `fetch` and XHR calls, whether they come from a static ruleset or a runtime
+  update. Rules aimed at web pages do nothing: spoofing `user-agent`/`referer`
+  for a site, stripping its `Cookie`, a CORS bypass or a response-header rewrite
+  all need a native-messaging proxy instead.
   The tool also warns when static rulesets use `regexFilter`, since Safari
   supports only a limited regex subset and silently drops rules it cannot
   compile, and when the number of enabled rules exceeds what Safari honors, since
@@ -486,5 +545,11 @@ Viaduct.app installs the npm `latest` tag and never downgrades, so a bad
    ```sh
    npm dist-tag add @wodiom/viaduct@<version> latest
    gh release edit v<version> --prerelease=false --latest
+   git tag -f v3 v<version> && git push -f origin v3
    ```
+
+   The last line moves the major-version tag that the GitHub Action is pinned
+   to (`uses: Wodiom/Viaduct-CLI@v3`), so workflows pick up the release. Move it
+   only on promotion, never for a pre-release. After a major bump, create the
+   new `v<major>` tag the same way.
 
