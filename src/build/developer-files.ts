@@ -456,11 +456,13 @@ function writeRecord(projectDir: string, xcodeproj: string, developer: Set<strin
 /**
  * `--clean` empties the output directory but leaves the project, which the packager
  * replaces anyway and whose developer files the run carries over, plus the backups.
+ * Names are compared in NFC: the packager writes the project dir decomposed (NFD),
+ * and an NFC-only compare deleted it, developer files and all.
  */
 export function cleanOutputDir(outputDir: string, appName: string): void {
-  const keep = new Set([appName, asideName(appName), BACKUP_DIR]);
+  const keep = new Set([appName, asideName(appName), BACKUP_DIR].map((n) => n.normalize("NFC")));
   for (const name of readdirSync(outputDir)) {
-    if (!keep.has(name)) rmSync(join(outputDir, name), { recursive: true, force: true });
+    if (!keep.has(name.normalize("NFC"))) rmSync(join(outputDir, name), { recursive: true, force: true });
   }
 }
 
