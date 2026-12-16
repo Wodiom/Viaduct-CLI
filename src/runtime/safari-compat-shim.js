@@ -4838,6 +4838,29 @@ var __C2S_DEBUG__ = false;
     // calls create(name) → the throw aborts its alarm setup. Wrap the native impl to
     // always pass an object. (Only when alarms is native — the polyfill above already
     // normalizes its own args.)
+    //
+    // Both this wrapper and the contextMenus one below retry a native create that threw
+    // without the callback. The callback must still hear back: Chrome always calls it,
+    // with runtime.lastError set when the create failed, and a caller waiting on it
+    // (`new Promise(r => chrome.contextMenus.create(props, r))`) hung forever when the
+    // retry dropped it. `call(cb)` makes the native call, without a callback when cb is
+    // left out.
+    var __createRetryingWithoutCb = function (call, cb) {
+      if (typeof cb !== "function") { try { return call(); } catch (e) { return undefined; } }
+      try { return call(cb); } catch (e) {}
+      var answer = function (err) {
+        setTimeout(function () {
+          setLastErr(err ? { message: (err && err.message) || String(err) } : null);
+          try { cb(); } catch (e) {}
+          if (err) setLastErr(null);
+        }, 0);
+      };
+      var r;
+      try { r = call(); } catch (e2) { answer(e2); return undefined; }
+      if (r && typeof r.then === "function") r.then(function () { answer(null); }, function (e3) { answer(e3 || new Error("create failed")); });
+      else answer(null);
+      return r;
+    };
     try {
       if (chrome.alarms && typeof chrome.alarms.create === "function" && !chrome.alarms.__c2sCreate) {
         var __alarmCreate = chrome.alarms.create.bind(chrome.alarms);
@@ -4846,8 +4869,8 @@ var __C2S_DEBUG__ = false;
           if (typeof name === "object" && name !== null) { cb = info; info = name; name = ""; }
           if (typeof info === "function") { cb = info; info = undefined; }
           if (info == null || typeof info !== "object") info = {};
-          try { return __alarmCreate(name == null ? "" : name, info, cb); }
-          catch (e) { try { return __alarmCreate(name == null ? "" : name, info); } catch (e2) {} }
+          var n = name == null ? "" : name;
+          return __createRetryingWithoutCb(function (c) { return c ? __alarmCreate(n, info, c) : __alarmCreate(n, info); }, cb);
         };
         try { chrome.alarms.create = __wrapAlarmCreate; chrome.alarms.__c2sCreate = true; } catch (e) {
           try { Object.defineProperty(chrome.alarms, "create", { value: __wrapAlarmCreate, writable: true, configurable: true }); chrome.alarms.__c2sCreate = true; } catch (e2) {}
@@ -4914,7 +4937,7 @@ var __C2S_DEBUG__ = false;
               if (props.documentUrlPatterns === undefined) delete props.documentUrlPatterns;
             } catch (e) {}
           }
-          try { return __menuCreate(props, cb); } catch (e) { try { return __menuCreate(props); } catch (e2) {} }
+          return __createRetryingWithoutCb(function (c) { return c ? __menuCreate(props, c) : __menuCreate(props); }, cb);
         };
         try { __menuNs.create = __wrapMenuCreate; __menuNs.__c2sCreate = true; } catch (e) {
           try { Object.defineProperty(__menuNs, "create", { value: __wrapMenuCreate, writable: true, configurable: true }); __menuNs.__c2sCreate = true; } catch (e2) {}
