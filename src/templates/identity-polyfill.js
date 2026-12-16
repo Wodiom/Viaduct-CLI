@@ -476,6 +476,54 @@
       }
     }
   })();
+  // A match pattern (<scheme>://<host><path>, or <all_urls>) as a RegExp over a URL.
+  // With `originOnly`, the path is ignored: the RegExp then tests "<origin>/".
+  function patternToRegExp(p, originOnly) {
+    if (p === "<all_urls>") return /^(https?|wss?|file|ftp):\/\//;
+    var m = /^(\*|https?|wss?|file|ftp):\/\/(\*|\*\.[^/*]+|[^/*]*)(\/.*)$/.exec(String(p));
+    if (!m) return null;
+    var esc = function (s) { return s.replace(/[.+?^${}()|[\]\\]/g, "\\$&"); };
+    var scheme = m[1] === "*" ? "https?" : esc(m[1]);
+    var host = m[2] === "*" ? "[^/]+" : m[2].indexOf("*.") === 0 ? "([^/]+\\.)?" + esc(m[2].slice(2)) : esc(m[2]);
+    var path = originOnly ? "/" : esc(m[3]).replace(/\*/g, ".*");
+    return new RegExp("^" + scheme + "://" + host + "(:\\d+)?" + path + "$");
+  }
+  // The pages the page bridge serves: the matches of the content_scripts entries that
+  // carry its relay, which the conversion copies from externally_connectable.matches
+  // (read here too, in case Safari reports one and not the other).
+  var RELAY_CS = "page-bridge-cs.js";
+  function bridgePatterns() {
+    var patterns = [];
+    try {
+      var man = api.runtime.getManifest() || {};
+      var cs = man.content_scripts || [];
+      for (var i = 0; i < cs.length; i++) {
+        if (cs[i] && Array.isArray(cs[i].js) && cs[i].js.indexOf(RELAY_CS) >= 0 && Array.isArray(cs[i].matches)) {
+          patterns = patterns.concat(cs[i].matches);
+        }
+      }
+      var ec = man.externally_connectable && man.externally_connectable.matches;
+      if (Array.isArray(ec)) patterns = patterns.concat(ec);
+    } catch (e) {}
+    return patterns;
+  }
+  // In Chrome, onMessageExternal is unreachable from any origin externally_connectable
+  // does not list, and handlers rely on that instead of checking sender.origin again. A
+  // bridged message arrives over runtime.onMessage, which every content script on every
+  // site can reach, and plenty of extensions forward window messages to it verbatim. So
+  // the origin gate Chrome applies is applied here: built once, on the first message.
+  var bridgeOrigins = null;
+  function bridgeOriginAllowed(origin) {
+    if (typeof origin !== "string" || !origin) return false;
+    if (!bridgeOrigins) {
+      bridgeOrigins = [];
+      var ps = bridgePatterns();
+      for (var i = 0; i < ps.length; i++) { var re = patternToRegExp(ps[i], true); if (re) bridgeOrigins.push(re); }
+    }
+    for (var j = 0; j < bridgeOrigins.length; j++) if (bridgeOrigins[j].test(origin + "/")) return true;
+    return false;
+  }
+
   if (api.runtime && api.runtime.onMessage) {
     api.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       if (!msg) return;
@@ -502,8 +550,15 @@
       var origin = safeOrigin(sender.url) ||
                    (sender.tab && sender.tab.url ? safeOrigin(sender.tab.url) : undefined) ||
                    sender.origin;
-      var fixed = Object.assign({}, sender, { origin: origin });
       var mtype = (msg.payload && msg.payload.type) || "(no type)";
+      if (!bridgeOriginAllowed(origin)) {
+        console.error("[idpoly] bridge msg '" + mtype + "' from '" + origin +
+                      "' dropped: not an externally_connectable origin");
+        var refused = { success: false, error: "bridge: origin not allowed" };
+        try { sendResponse(refused); } catch (e) {}
+        return Promise.resolve(refused);
+      }
+      var fixed = Object.assign({}, sender, { origin: origin });
       DBG("[idpoly] bridge msg", JSON.stringify(msg.payload), "origin", origin,
                   "listeners", extListeners.length);
       // Return a Promise so Safari/Firefox deliver the async response. Safari
@@ -575,35 +630,16 @@
   // every load reload any it opened in the last minute whose relay no longer answers:
   // a fresh document gets content scripts bound to the running context.
   (function () {
-    var RELAY = "page-bridge-cs.js", KEY = "__c2sBridgeTabs", RECENT_MS = 60000;
+    var KEY = "__c2sBridgeTabs", RECENT_MS = 60000;
     var tabs = api.tabs, local = api.storage && api.storage.local;
     if (!tabs || typeof tabs.create !== "function" || typeof tabs.query !== "function" ||
         typeof tabs.reload !== "function" || typeof tabs.sendMessage !== "function" ||
         !local || typeof local.get !== "function" || typeof local.set !== "function") return;
-    var patterns = [];
-    try {
-      var cs = api.runtime.getManifest().content_scripts || [];
-      for (var i = 0; i < cs.length; i++) {
-        if (cs[i] && Array.isArray(cs[i].js) && cs[i].js.indexOf(RELAY) >= 0 && Array.isArray(cs[i].matches)) {
-          patterns = patterns.concat(cs[i].matches);
-        }
-      }
-    } catch (e) {}
+    var patterns = bridgePatterns();
     var res = [];
     for (var j = 0; j < patterns.length; j++) { var re = patternToRegExp(patterns[j]); if (re) res.push(re); }
     if (!res.length) return;
 
-    // A match pattern (<scheme>://<host><path>, or <all_urls>) as a RegExp over a URL.
-    function patternToRegExp(p) {
-      if (p === "<all_urls>") return /^(https?|wss?|file|ftp):\/\//;
-      var m = /^(\*|https?|wss?|file|ftp):\/\/(\*|\*\.[^/*]+|[^/*]*)(\/.*)$/.exec(String(p));
-      if (!m) return null;
-      var esc = function (s) { return s.replace(/[.+?^${}()|[\]\\]/g, "\\$&"); };
-      var scheme = m[1] === "*" ? "https?" : esc(m[1]);
-      var host = m[2] === "*" ? "[^/]+" : m[2].indexOf("*.") === 0 ? "([^/]+\\.)?" + esc(m[2].slice(2)) : esc(m[2]);
-      var path = esc(m[3]).replace(/\*/g, ".*");
-      return new RegExp("^" + scheme + "://" + host + "(:\\d+)?" + path + "$");
-    }
     function onBridgeOrigin(url) {
       if (typeof url !== "string") return false;
       for (var k = 0; k < res.length; k++) if (res[k].test(url)) return true;
