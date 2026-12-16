@@ -148,8 +148,8 @@ test("the version stamp, the unsandboxed app and the appex Downloads grant land 
   const { dir, xcodeproj, file } = project();
   try {
     setBuildVersion(xcodeproj, { short: "1.0.42", build: "4242" });
-    unsandboxAppTarget(xcodeproj);
-    grantDownloadsFolder(xcodeproj);
+    unsandboxAppTarget(xcodeproj, "com.example.Packaged");
+    grantDownloadsFolder(xcodeproj, "com.example.Packaged");
     const out = readFileSync(file, "utf-8");
     for (const name of ["App", "App Extension"]) {
       assert.match(block(out, name), /"CURRENT_PROJECT_VERSION": "4242",/);

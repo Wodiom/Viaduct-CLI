@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { dirname, extname, join } from "node:path";
+import { dirname, extname, join, resolve, sep } from "node:path";
 import { run } from "../util.js";
 import { readProjectFile, writeProjectFile, type ProjectFile } from "./xcproj.js";
 import type { Manifest } from "../types.js";
@@ -62,9 +62,12 @@ export function xcodeMajorVersion(): number | null {
 /**
  * The extension icon best suited as the .icon layer: the largest `icons` entry,
  * else the largest `action.default_icon`. Only PNG/SVG, and only if the file is
- * actually staged; anything else returns null and the packager's icon stands.
+ * actually staged; anything else returns null and the packager's icon stands. A path
+ * that climbs out of the extension (`../`) is skipped: the icon ends up in the built
+ * app, and it must not be able to pull in any image on disk.
  */
 export function sourceIconFor(manifest: Manifest, stageDir: string): string | null {
+  const root = resolve(stageDir) + sep;
   const action = (manifest.action ?? manifest.browser_action) as Record<string, unknown> | undefined;
   const candidates: Array<Record<string, unknown> | string | undefined> = [manifest.icons as Record<string, unknown> | undefined, action?.default_icon as Record<string, unknown> | string | undefined];
   for (const set of candidates) {
@@ -79,8 +82,8 @@ export function sourceIconFor(manifest: Manifest, stageDir: string): string | nu
     for (const rel of paths) {
       const ext = extname(rel).toLowerCase();
       if (ext !== ".png" && ext !== ".svg") continue;
-      const full = join(stageDir, rel.replace(/^\/+/, ""));
-      if (existsSync(full)) return full;
+      const full = resolve(stageDir, rel.replace(/^\/+/, ""));
+      if (full.startsWith(root) && existsSync(full)) return full;
     }
   }
   return null;
