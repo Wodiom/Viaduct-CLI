@@ -530,7 +530,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         nativeHooks,
         icloudSync: opts.icloudSync,
       });
-      if (usesDownloads) grantDownloadsFolder(xcodeproj);
+      if (usesDownloads) grantDownloadsFolder(xcodeproj, bundleId);
       if (opts.icloudSync) writeICloudSyncEntitlements(xcodeproj, bundleId);
       const roles = [
         proxyHosts.length > 0 ? `${proxyHosts.length} backend host(s)` : "",
@@ -545,7 +545,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         // the sandbox — so it lives in the container app, which we unsandbox (the
         // appex stays sandboxed so Safari still registers it).
         writeAppBroker(xcodeproj, { brokerPort, brokerToken });
-        unsandboxAppTarget(xcodeproj);
+        unsandboxAppTarget(xcodeproj, bundleId);
         ok(`Native-messaging broker installed in the app (loopback :${brokerPort}); app target unsandboxed (appex stays sandboxed).`);
         warn("Native messaging needs the companion app's native host installed. The extension starts its container app (which hosts the broker) when it needs it, and the app quits with Safari.");
       }

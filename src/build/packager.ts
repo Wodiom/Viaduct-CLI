@@ -120,11 +120,9 @@ export function patchProjectBundleIds(xcodeproj: string, bundleId: string): void
   const extId = `${bundleId}.Extension`;
 
   if (file.format === "xcproj") {
-    content = editSettingsBlocks(content, (body) => {
+    content = editSettingsBlocks(content, (body, block) => {
       const id = getSetting(body, "PRODUCT_BUNDLE_IDENTIFIER");
-      // Same rule as the plist branch below: the appex is whichever target the packager
-      // suffixed ".Extension", except the app id itself when the user chose one so named.
-      if (id !== null) body = setSetting(body, "PRODUCT_BUNDLE_IDENTIFIER", id.endsWith(".Extension") && id !== bundleId ? extId : bundleId);
+      if (id !== null) body = setSetting(body, "PRODUCT_BUNDLE_IDENTIFIER", isExtensionBlock(block, bundleId) ? extId : bundleId);
       if (getSetting(body, "ENABLE_APP_SANDBOX") === "YES" && getSetting(body, "ENABLE_OUTGOING_NETWORK_CONNECTIONS") === null) {
         body = setSetting(body, "ENABLE_OUTGOING_NETWORK_CONNECTIONS", "YES", "ENABLE_APP_SANDBOX");
       }
@@ -135,21 +133,24 @@ export function patchProjectBundleIds(xcodeproj: string, bundleId: string): void
     return;
   }
 
-  // Extension targets carry a ".Extension" suffix in the generated id. Skip the
-  // exact app id: a user bundle id that itself ends in ".Extension" (allowed by
-  // BUNDLE_ID_RE) would otherwise be rewritten to the appex id on a re-run,
-  // leaving both targets identical and failing verifyBuiltBundleId.
+  // The packager names the appex exactly "<bundleId>.Extension" and the app
+  // "<id prefix>.<app name>", which also ends in ".Extension" for an app named so.
+  // When the exact appex id is there, it alone is the appex; every other id is an
+  // app target. Otherwise fall back to the suffix, skipping the exact app id: a user
+  // bundle id that itself ends in ".Extension" (allowed by BUNDLE_ID_RE) would be
+  // rewritten to the appex id on a re-run, leaving both targets identical and
+  // failing verifyBuiltBundleId.
   const escapedBundleId = bundleId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedExtId = `${escapedBundleId}\\.Extension`;
+  if (!new RegExp(`PRODUCT_BUNDLE_IDENTIFIER = "?${escapedExtId}"?;`).test(content)) {
+    content = content.replace(
+      new RegExp(`PRODUCT_BUNDLE_IDENTIFIER = "?(?!${escapedBundleId}"?;)[\\w.\\-$()]+\\.Extension"?;`, "g"),
+      `PRODUCT_BUNDLE_IDENTIFIER = "${extId}";`
+    );
+  }
+  // Every other id is an app target's.
   content = content.replace(
-    new RegExp(`PRODUCT_BUNDLE_IDENTIFIER = "?(?!${escapedBundleId}"?;)[\\w.\\-$()]+\\.Extension"?;`, "g"),
-    `PRODUCT_BUNDLE_IDENTIFIER = "${extId}";`
-  );
-  // Remaining ones are the app target(s). The value-scoped negative lookahead
-  // `(?![\w.\-$()]*\.Extension"?;)` only inspects the current identifier, so it
-  // skips lines already rewritten to "<id>.Extension" without scanning the rest
-  // of the file (a `.*` lookahead would match any later .Extension line).
-  content = content.replace(
-    /PRODUCT_BUNDLE_IDENTIFIER = "?(?![\w.\-$()]*\.Extension"?;)[\w.\-$()]+"?;/g,
+    new RegExp(`PRODUCT_BUNDLE_IDENTIFIER = "?(?!${escapedExtId}"?;)[\\w.\\-$()]+"?;`, "g"),
     `PRODUCT_BUNDLE_IDENTIFIER = "${bundleId}";`
   );
   // The extension appex is sandboxed (ENABLE_APP_SANDBOX = YES) but xcrun only
@@ -561,18 +562,21 @@ ${opts.icloudSync ? syncHandlerSwift() : ""}`;
  * reads Chrome's host-manifest dir and exec's the host binary (both forbidden under
  * the sandbox). ENABLE_APP_SANDBOX precedes PRODUCT_BUNDLE_IDENTIFIER in every Xcode
  * build-config block (settings are emitted alphabetically), so pair them and flip
- * only blocks whose bundle id is NOT the ".Extension" appex.
+ * only blocks whose bundle id is NOT the appex's, "<bundleId>.Extension" once
+ * patchProjectBundleIds has run. A bare ".Extension" suffix would also match an app
+ * named "Extension".
  */
-export function unsandboxAppTarget(xcodeproj: string): void {
+export function unsandboxAppTarget(xcodeproj: string, bundleId: string): void {
   const file = readProjectFile(xcodeproj);
   if (!file) return;
   const content = file.content;
+  const extId = `${bundleId}.Extension`;
   const next = file.format === "xcproj"
-    ? editSettingsBlocks(content, (body) =>
-        !isExtensionBlock(body) && getSetting(body, "ENABLE_APP_SANDBOX") === "YES" ? setSetting(body, "ENABLE_APP_SANDBOX", "NO") : body)
+    ? editSettingsBlocks(content, (body, block) =>
+        !isExtensionBlock(block, bundleId) && getSetting(body, "ENABLE_APP_SANDBOX") === "YES" ? setSetting(body, "ENABLE_APP_SANDBOX", "NO") : body)
     : content.replace(
         /ENABLE_APP_SANDBOX = YES;([\s\S]*?PRODUCT_BUNDLE_IDENTIFIER = "?)([\w.\-$()]+)("?;)/g,
-        (m, mid, bid, tail) => (bid.endsWith(".Extension") ? m : "ENABLE_APP_SANDBOX = NO;" + mid + bid + tail),
+        (m, mid, bid, tail) => (bid === extId ? m : "ENABLE_APP_SANDBOX = NO;" + mid + bid + tail),
       );
   writeProjectFile(file, next);
 }
@@ -583,19 +587,20 @@ export function unsandboxAppTarget(xcodeproj: string): void {
  * ENABLE_FILE_ACCESS_DOWNLOADS_FOLDER = readwrite). That is what lets the native
  * handler save a chrome.downloads.download() as a real file with its filename;
  * the sandbox stays on, so Safari still registers the extension. Same pairing
- * trick as unsandboxAppTarget, applied to the ".Extension" blocks only.
+ * trick as unsandboxAppTarget, applied to the appex blocks only.
  */
-export function grantDownloadsFolder(xcodeproj: string): void {
+export function grantDownloadsFolder(xcodeproj: string, bundleId: string): void {
   const file = readProjectFile(xcodeproj);
   if (!file) return;
   const content = file.content;
   if (content.includes("ENABLE_FILE_ACCESS_DOWNLOADS_FOLDER")) return;
+  const extId = `${bundleId}.Extension`;
   const next = file.format === "xcproj"
-    ? editSettingsBlocks(content, (body) =>
-        isExtensionBlock(body) && getSetting(body, "ENABLE_APP_SANDBOX") === "YES" ? setSetting(body, "ENABLE_FILE_ACCESS_DOWNLOADS_FOLDER", "readwrite", "ENABLE_APP_SANDBOX") : body)
+    ? editSettingsBlocks(content, (body, block) =>
+        isExtensionBlock(block, bundleId) && getSetting(body, "ENABLE_APP_SANDBOX") === "YES" ? setSetting(body, "ENABLE_FILE_ACCESS_DOWNLOADS_FOLDER", "readwrite", "ENABLE_APP_SANDBOX") : body)
     : content.replace(
         /ENABLE_APP_SANDBOX = YES;([\s\S]*?PRODUCT_BUNDLE_IDENTIFIER = "?)([\w.\-$()]+)("?;)/g,
-        (m, mid, bid, tail) => (bid.endsWith(".Extension") ? "ENABLE_APP_SANDBOX = YES;\n\t\t\t\tENABLE_FILE_ACCESS_DOWNLOADS_FOLDER = readwrite;" + mid + bid + tail : m),
+        (m, mid, bid, tail) => (bid === extId ? "ENABLE_APP_SANDBOX = YES;\n\t\t\t\tENABLE_FILE_ACCESS_DOWNLOADS_FOLDER = readwrite;" + mid + bid + tail : m),
       );
   writeProjectFile(file, next);
 }
