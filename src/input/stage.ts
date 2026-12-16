@@ -333,9 +333,20 @@ export function rewriteChromeSchemeLiterals(stageDir: string): number {
 // must stay native or WebKit skips the frame at message dispatch (Safari Quirks
 // E15). So the shim publishes its native-messaging bridge under two NEW members
 // the extensible native runtime accepts, and the bundle's call sites are pointed
-// at them here. Token substitution on the `.method(` form; a destructured or
-// bracket-accessed call is left alone and reaches Safari's native slot.
-const NATIVE_MESSAGING_CALL_RE = /\.(connectNative|sendNativeMessage)\s*\(/g;
+// at them here. Token substitution on the `runtime.method(` form; a destructured
+// or bracket-accessed method is left alone and reaches Safari's native slot.
+//
+// The receiver has to be spelled `runtime` (dotted, optional-chained or
+// ["runtime"]). Bundles wrap native messaging in their own classes with methods of
+// the same name, and only runtime gets the bridge members: Bitwarden's
+// `static connectNative(e){return …browser.runtime.connectNative(e)…}` is called as
+// `WD.connectNative("com.8bit.bitwarden")`, and renaming that outer call left
+// `WD.__viaductConnectNative is not a function`. An aliased runtime
+// (`const r = chrome.runtime; r.connectNative()`) is missed and reaches the native
+// slot, which only costs the bridge; renaming every receiver breaks wrappers outright.
+// An optional call (`runtime.connectNative?.(…)`) is rewritten too.
+const NATIVE_MESSAGING_CALL_RE =
+  /((?<![\w$])runtime\s*(?:\?\.|\.)\s*|\[\s*(["'])runtime\2\s*\]\s*(?:\?\.|\.)\s*)(connectNative|sendNativeMessage)(\s*(?:\?\.\s*)?\()/g;
 
 export function rewriteNativeMessagingCalls(stageDir: string): number {
   let modified = 0;
@@ -348,7 +359,15 @@ export function rewriteNativeMessagingCalls(stageDir: string): number {
     }
     if (!NATIVE_MESSAGING_CALL_RE.test(content)) continue;
     NATIVE_MESSAGING_CALL_RE.lastIndex = 0;
-    writeFileSync(file, content.replace(NATIVE_MESSAGING_CALL_RE, (_m, name: string) => `.__viaduct${name[0].toUpperCase()}${name.slice(1)}(`), "utf-8");
+    writeFileSync(
+      file,
+      content.replace(
+        NATIVE_MESSAGING_CALL_RE,
+        (_m, receiver: string, _q: string, name: string, call: string) =>
+          `${receiver}__viaduct${name[0].toUpperCase()}${name.slice(1)}${call}`,
+      ),
+      "utf-8",
+    );
     modified++;
   }
   return modified;

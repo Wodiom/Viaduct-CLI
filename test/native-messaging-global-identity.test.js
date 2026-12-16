@@ -86,7 +86,7 @@ test("rewriteNativeMessagingCalls points dotted call sites at the bridge and not
   const dir = mkdtempSync(join(tmpdir(), "viaduct-nm-"));
   try {
     const src = 'const p = chrome.runtime.connectNative("com.example.host");\n' +
-      'r.sendNativeMessage ("x", {a:1}, cb);\n' +
+      'browser.runtime.sendNativeMessage ("x", {a:1}, cb);\n' +
       'const { connectNative } = chrome.runtime; connectNative("y");\n' +
       'obj.connectNativeThing(1); obj["sendNativeMessage"]("z");\n';
     writeFileSync(join(dir, "bg.js"), src);
@@ -94,7 +94,7 @@ test("rewriteNativeMessagingCalls points dotted call sites at the bridge and not
     assert.equal(rewriteNativeMessagingCalls(dir), 1);
     const out = readFileSync(join(dir, "bg.js"), "utf-8");
     assert.match(out, /chrome\.runtime\.__viaductConnectNative\("com\.example\.host"\)/);
-    assert.match(out, /r\.__viaductSendNativeMessage\("x"/);
+    assert.match(out, /browser\.runtime\.__viaductSendNativeMessage \("x"/);
     assert.match(out, /const \{ connectNative \} = chrome\.runtime; connectNative\("y"\)/, "destructured form is left alone");
     assert.match(out, /obj\.connectNativeThing\(1\); obj\["sendNativeMessage"\]\("z"\)/, "other identifiers and bracket access untouched");
   } finally {
