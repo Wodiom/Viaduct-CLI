@@ -540,7 +540,17 @@ export function analyzeManifest(m: Manifest): ManifestAnalysis {
       fix: "The extension no longer updates itself, but the field stays because self-hosted bundles read it back at runtime.",
     });
   }
-  if (!m.version || (typeof m.version === "string" && !m.version.trim())) {
+  if (m.version != null && typeof m.version !== "string") {
+    // Chrome refuses to load a manifest whose version isn't a string, and there's no
+    // safe way to guess the intended one (1.10 as a number is 1.1).
+    issues.push({
+      severity: "error",
+      category: "manifest",
+      message: `version must be a string, got ${JSON.stringify(m.version)}; Chrome and Safari reject a manifest with a non-string version.`,
+      file: "manifest.json",
+      fix: 'Quote the version, e.g. "version": "1.0.0".',
+    });
+  } else if (!m.version || !m.version.trim()) {
     issues.push({
       severity: "warning",
       category: "manifest",
@@ -966,7 +976,9 @@ export function transformManifest(
   // script and everything after it in that file never runs. Live: Bypass Paywalls Clean
   // (background.js:260) registered no DNR rules and injected no content scripts at all.
 
-  if (out.version) {
+  // A non-string version is a blocking analyzer error; under --force leave it as is
+  // rather than crash on it.
+  if (typeof out.version === "string" && out.version) {
     // Safari/Xcode require dot-separated integers (max 3 components, each ≤ 65535).
     // Keep leading numeric parts and stop at the first non-numeric one; if nothing
     // usable remains, fall back to 1.0.0 rather than writing a manifest that fails the build.
@@ -1210,7 +1222,7 @@ export function transformManifest(
   // final order per script: [polyfill, shim, ...original].
   if ((opts.shimFile || opts.polyfillFile) && Array.isArray(out.content_scripts)) {
     for (const cs of out.content_scripts) {
-      if (!Array.isArray(cs.js)) continue;
+      if (!Array.isArray(cs?.js)) continue;
       // MAIN-world scripts run in the page context where chrome/browser don't exist;
       // the bundled webextension-polyfill throws at top level there. Leave them alone.
       if ((cs as { world?: string }).world === "MAIN") continue;
