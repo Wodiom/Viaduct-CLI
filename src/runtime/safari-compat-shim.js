@@ -7900,7 +7900,8 @@ var __C2S_DEBUG__ = false;
             var now = Date.now(), del = [];
             for (var k in all) {
               if (k.indexOf(REQ) !== 0 && k.indexOf(RSP) !== 0) continue;
-              var rec = all[k], t = (rec && rec.t) || 0;
+              // `alive`: a sender still waiting on a pending reply refreshes it.
+              var rec = all[k], t = Math.max((rec && rec.t) || 0, (rec && rec.alive) || 0);
               if (!t || now - t > MBX_TTL) del.push(k);
             }
             if (del.length) { try { store.local.remove(del); } catch (e) {} }
@@ -7915,7 +7916,13 @@ var __C2S_DEBUG__ = false;
         if (processed[rec.id]) return;
         // Stale request (sender long gone): never run the handler — dispatching an old
         // ensure_codex_app_server would re-trigger app-server work with side effects.
-        if (rec.t && Date.now() - rec.t > MBX_TTL) { processed[rec.id] = true; rm(REQ + rec.id); return; }
+        // Leave the record alone while its sender still waits: a receiver answering it
+        // keeps its heartbeat going only as long as the request is there.
+        if (rec.t && Date.now() - rec.t > MBX_TTL) {
+          processed[rec.id] = true;
+          if (!(rec.alive && Date.now() - rec.alive <= MBX_TTL)) rm(REQ + rec.id);
+          return;
+        }
         // No listener registered yet (shim runs before the app's bg bundle): leave the
         // request in storage for a later scan once listeners exist.
         if (listeners.length === 0) return;
@@ -7939,6 +7946,11 @@ var __C2S_DEBUG__ = false;
         // Scraper's `scrape` resolves only when its scraper window closes, minutes on.
         // Tell the sender the answer is coming, and keep saying so, so it waits past
         // its deadline for as long as this context is alive to answer.
+        // But only while the sender is still there to hear it. `switch (msg.type) {…}
+        // return true;` claims every message, answered or not, and each unanswered one
+        // would leave a beat writing storage.local every 10 s for good. The sender
+        // removes its request when it finishes and stops refreshing it when its page
+        // goes away (the sweep then removes it), so a missing request ends the beat.
         if (willAnswer && !responded) {
           var pend = function () {
             if (responded) return;
@@ -7946,7 +7958,17 @@ var __C2S_DEBUG__ = false;
             try { store.local.set(o); } catch (e) {}
           };
           pend();
-          beat = setInterval(pend, MBX_TTL / 3);
+          beat = setInterval(function () {
+            try {
+              store.local.get([REQ + rec.id], function (r) {
+                if (responded) return;
+                if (r && r[REQ + rec.id]) { pend(); return; }
+                responded = true;
+                if (beat) { clearInterval(beat); beat = null; }
+                rm(RSP + rec.id);
+              });
+            } catch (e) {}
+          }, MBX_TTL / 3);
         }
       }
       // Backstop for a suspended background: storage.onChanged doesn't wake a sleeping
@@ -8018,12 +8040,23 @@ var __C2S_DEBUG__ = false;
                 if (done) return;
                 var nv = res && res[rspKey];
                 if (nv && accept(nv)) return;
+                if (nv && nv.pending) keepAlive();
                 // A reply known to be on its way needs no 120 ms polling.
                 pollT = setTimeout(poll, nv && nv.pending ? 1000 : 120);
               });
             } catch (e) { pollT = setTimeout(poll, 120); }
           }
-          var o = {}; o[reqKey] = { id: id, from: SELF, sender: selfSender(), msg: msg, t: Date.now() }; o[BELL] = Date.now();
+          var req = { id: id, from: SELF, sender: selfSender(), msg: msg, t: Date.now() }, touched = req.t;
+          // While a receiver says the reply is coming, tell it this page is still
+          // waiting. `t` stays the send time, so no late context runs the request.
+          function keepAlive() {
+            var now = Date.now();
+            if (now - touched < MBX_TTL / 3) return;
+            touched = now; req.alive = now;
+            var ko = {}; ko[reqKey] = req;
+            try { store.local.set(ko); } catch (e) {}
+          }
+          var o = {}; o[reqKey] = req; o[BELL] = Date.now();
           try { store.local.set(o, function () { poll(); }); } catch (e) { finish(undefined); }
         });
         if (cb) { p.then(function (v) { try { cb(v); } catch (e) {} }); return; }
