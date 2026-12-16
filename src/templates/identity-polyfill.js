@@ -244,9 +244,12 @@
           // Require a clean boundary after the redirect target so a longer host/path
           // that merely STARTS with it (e.g. ".../cb.html.evil/") is not mistaken for
           // the trusted callback. Chrome matches the redirect URL, not an arbitrary
-          // prefix. End-of-string, "/", "?" or "#" are the only valid continuations.
+          // prefix. End-of-string, "/", "?" or "#" are the only valid continuations,
+          // plus "&" when the target carries its own query
+          // (".../cb?provider=x" comes back as ".../cb?provider=x&code=…").
           var next = url.charAt(redirectTarget.length);
-          return next === "" || next === "/" || next === "?" || next === "#";
+          return next === "" || next === "/" || next === "?" || next === "#" ||
+                 (next === "&" && redirectTarget.indexOf("?") >= 0);
         }
         function onTabEvent(ev, url) {
           if (settled) return;
