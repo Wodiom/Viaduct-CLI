@@ -80,19 +80,106 @@ const API_PATTERNS = Object.entries(UNSUPPORTED_APIS).map(([api, info]) => {
   if (api.includes("\\")) {
     // Widen a chrome. prefix to (?:chrome|browser). — polyfill code says browser.*.
     const source = api.replace(/\./g, "\\.").replace(/^chrome\\\./, "(?:chrome|browser)\\.");
-    return { name, literal: null as string | null, re: new RegExp(source), info };
+    return { name, literal: null as string | null, re: new RegExp(source, "g"), info };
   }
   return { name, literal: api, re: null as RegExp | null, info };
 });
 
+// The first occurrence of an API pattern at or after `from`.
 // webextension-polyfill extensions write browser.identity etc. — probe both prefixes.
-function indexOfApi(content: string, literal: string): number {
-  const a = content.indexOf(literal);
+function indexOfApi(content: string, pattern: (typeof API_PATTERNS)[number], from: number): number {
+  const { literal, re } = pattern;
+  if (literal === null) {
+    re!.lastIndex = from;
+    return re!.exec(content)?.index ?? -1;
+  }
+  const a = content.indexOf(literal, from);
   if (!literal.startsWith("chrome.")) return a;
-  const b = content.indexOf("browser." + literal.slice("chrome.".length));
+  const b = content.indexOf("browser." + literal.slice("chrome.".length), from);
   if (a === -1) return b;
   if (b === -1) return a;
   return Math.min(a, b);
+}
+
+const enum LexState { Code, LineComment, BlockComment, Literal }
+
+/**
+ * Where content[to] lands when content[from, to) is lexed as code: in code, in a
+ * // or /* comment, or inside a string, template or regex literal. Strings and
+ * regex literals are skipped so "https://…" or "*\/*" don't read as comments; a
+ * `/` after an operator or opener starts a regex, anything else is division.
+ */
+function lexState(content: string, from: number, to: number): LexState {
+  let prev = ""; // last significant code character
+  for (let i = from; i < to; i++) {
+    const c = content[i];
+    if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      while (j < to && content[j] !== c) j += content[j] === "\\" ? 2 : 1;
+      if (j >= to) return LexState.Literal;
+      i = j;
+      prev = c;
+      continue;
+    }
+    if (c === "/") {
+      const next = content[i + 1];
+      if (next === "/") return LexState.LineComment;
+      if (next === "*") {
+        const close = content.indexOf("*/", i + 2);
+        if (close < 0 || close + 2 > to) return LexState.BlockComment;
+        i = close + 1;
+        continue;
+      }
+      if (prev === "" || "(,=:[!&|?{};+-*%^~<>".includes(prev)) {
+        let j = i + 1;
+        for (let inClass = false; j < to; j++) {
+          const r = content[j];
+          if (r === "\\") j++;
+          else if (r === "[") inClass = true;
+          else if (r === "]") inClass = false;
+          else if (r === "/" && !inClass) break;
+        }
+        if (j >= to) return LexState.Literal;
+        i = j;
+        prev = "/";
+        continue;
+      }
+    }
+    if (c !== " " && c !== "\t" && c !== "\r") prev = c;
+  }
+  return LexState.Code;
+}
+
+// Lines longer than this before the match are minified code. Minifiers keep only
+// closed /*! license */ style comments, and lexing megabytes of one line is both
+// slow and sure to lose track somewhere (nested templates, regex after `return`),
+// so such a prefix is taken as code.
+const MAX_LEXED_PREFIX = 2000;
+
+/**
+ * Does the match at content[at] sit in a comment? Lexes only the match's own line,
+ * plus the line of a block comment opened earlier and still open, so the cost stays
+ * on files that hit.
+ */
+function inComment(content: string, at: number): boolean {
+  const lineStart = content.lastIndexOf("\n", at - 1) + 1;
+  let from = lineStart;
+  const open = lineStart > 0 ? content.lastIndexOf("/*", lineStart - 1) : -1;
+  if (open >= 0) {
+    const close = content.indexOf("*/", open + 2);
+    const openLine = content.lastIndexOf("\n", open - 1) + 1;
+    if ((close < 0 || close >= lineStart) && open - openLine <= MAX_LEXED_PREFIX) {
+      const state = lexState(content, openLine, open);
+      if (state === LexState.Code || state === LexState.BlockComment) {
+        if (close < 0 || close + 2 > at) return true;
+        from = close + 2;
+      }
+    }
+  }
+  if (at - from > MAX_LEXED_PREFIX) return false;
+  if (content.lastIndexOf("//", at - 1) < from && content.lastIndexOf("/*", at - 1) < from) return false;
+  const state = lexState(content, from, at);
+  return state === LexState.LineComment || state === LexState.BlockComment;
 }
 const FAVICON_RE = /chrome:\/\/favicon|[/'"]_favicon\//;
 // A hardcoded chrome-extension://<32-char-id>/ URL. Chrome's id is stable; Safari
@@ -145,9 +232,11 @@ function scanJsContent(content: string, rel: string, issues: Issue[], isServiceW
   const lineAt = makeLineResolver(content);
 
   const hits: Array<{ name: string; at: number; info: (typeof API_PATTERNS)[number]["info"] }> = [];
-  for (const { name, literal, re, info } of API_PATTERNS) {
-    const at = literal !== null ? indexOfApi(content, literal) : re!.exec(content)?.index ?? -1;
-    if (at >= 0) hits.push({ name, at, info });
+  for (const pattern of API_PATTERNS) {
+    // A mention in a comment never runs; report the first one in code.
+    let at = indexOfApi(content, pattern, 0);
+    while (at >= 0 && inComment(content, at)) at = indexOfApi(content, pattern, at + 1);
+    if (at >= 0) hits.push({ name: pattern.name, at, info: pattern.info });
   }
   for (const h of hits) {
     // A more specific match (chrome.identity.launchWebAuthFlow) subsumes the
