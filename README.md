@@ -29,7 +29,7 @@ are in place and lists paired iPhones and iPads.
 - macOS with a full Xcode install, not just the Command Line Tools, for the
   packaging and build steps. Both `xcrun safari-web-extension-packager` and
   `xcodebuild` come with Xcode.
-- Node.js 18 or newer.
+- Node.js 18.11 or newer.
 - For installing on an iPhone or iPad: Xcode 15 or newer (for `devicectl`), an
   Apple ID signed in to Xcode, and a paired device with Developer Mode on.
 

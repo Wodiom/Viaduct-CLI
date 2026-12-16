@@ -15,7 +15,9 @@ test("package.json keeps the contract", () => {
   assert.equal(pkg.optionalDependencies, undefined);
   assert.deepEqual(pkg.bin, { viaduct: "dist/cli.js" });
   assert.deepEqual(pkg.os, ["darwin"]);
-  assert.equal(pkg.engines.node, ">=18");
+  // parseArgs takes a `default` per option from Node 18.11; before that every
+  // run without --platforms fails, and before 18.3 the import itself does.
+  assert.equal(pkg.engines.node, ">=18.11");
 });
 
 test("the tarball carries everything a conversion loads", () => {
