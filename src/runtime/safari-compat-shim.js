@@ -8675,7 +8675,13 @@ var __C2S_DEBUG__ = false;
             dbg("[c2s] fetch resolved", url, "status=" + (resp && resp.status));
             return (resp && (resp.status === 401 || resp.status === 403)) ? viaProxy().catch(function () { return resp; }) : resp;
           },
-          function (netErr) { dbg("[c2s] fetch rejected", url, String((netErr && netErr.message) || netErr)); return viaProxy().catch(function () { throw netErr; }); }
+          function (netErr) {
+            dbg("[c2s] fetch rejected", url, String((netErr && netErr.message) || netErr));
+            // The caller cancelled it; a retry would send the request it took back.
+            var sig = (init && init.signal) || (typeof input !== "string" && input && input.signal);
+            if (sig && sig.aborted) throw netErr;
+            return viaProxy().catch(function () { throw netErr; });
+          }
         );
       };
       g.fetch.__c2sPatched = true;
@@ -8686,6 +8692,7 @@ var __C2S_DEBUG__ = false;
       var _setRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
       var _getResponseHeader = XMLHttpRequest.prototype.getResponseHeader;
       var _getAllResponseHeaders = XMLHttpRequest.prototype.getAllResponseHeaders;
+      var _abort = XMLHttpRequest.prototype.abort;
       // XHR is stateful: open() names the target, setRequestHeader() accumulates
       // headers, send() carries the body. Capture all three so a proxy host can be
       // replayed out-of-process exactly like the fetch wrapper above — same reason
@@ -8805,6 +8812,33 @@ var __C2S_DEBUG__ = false;
           if (to > 0) timer = setTimeout(function () { timedOut = true; fail(new Error("timeout"), true); }, to);
         } catch (e) {}
 
+        // The native XHR was never sent, so its own abort() has nothing to cancel and
+        // fires nothing; the fetch result would then still arrive as a load. Abort
+        // the emulated request the way the spec aborts a real one: cancel the fetch,
+        // DONE with a network error, readystatechange, abort, loadend, then UNSENT.
+        var nativeSent = false, ctrl = null;
+        try { if (typeof AbortController === "function") { ctrl = new AbortController(); init.signal = ctrl.signal; } } catch (e) {}
+        function networkError() {
+          state.status = 0; state.statusText = ""; state.headers = {}; state.responseText = "";
+          state.response = (rtype === "" || rtype === "text") ? "" : null;
+        }
+        try {
+          xhr.abort = function () {
+            if (nativeSent) return _abort ? _abort.apply(xhr, arguments) : undefined;
+            if (!settled) {
+              settled = true;
+              if (timer) { try { clearTimeout(timer); } catch (e) {} }
+              if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+              networkError();
+              state.readyState = 4;
+              fire("readystatechange");
+              fire("abort");
+              fire("loadend");
+            }
+            if (state.readyState === 4) { networkError(); state.readyState = 0; }
+          };
+        } catch (e) {}
+
         try {
           g.fetch(xhr.__c2sUrl, init).then(function (resp) {
             if (settled || timedOut) return;
@@ -8852,6 +8886,7 @@ var __C2S_DEBUG__ = false;
           // Synchronous throw building/dispatching the fetch: don't hang, don't
           // swallow — fall back to a native send (best effort for a direct hit).
           if (timer) { try { clearTimeout(timer); } catch (e2) {} }
+          nativeSent = true;
           try { return _send.apply(xhr, arguments); } catch (e2) { fail(e); }
         }
       };
