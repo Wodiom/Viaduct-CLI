@@ -829,11 +829,102 @@ export function wireActionClickBridge(dir: string, manifest: Manifest): boolean 
 }
 
 /**
+ * Read a JS value at `src[at]` that is a literal all the way down: strings, numbers,
+ * booleans, null, and objects/arrays of the same (terser's `!0`/`!1` included).
+ * Returns the value and the index just past it, or null on anything else: an
+ * identifier, a member access, a call, a template with substitutions, a spread, a
+ * shorthand or computed key. Each of those reads a variable of the code it came from.
+ */
+function readLiteral(src: string, at: number): { value: unknown; end: number } | null {
+  let i = at;
+  const ws = () => { while (i < src.length && /\s/.test(src[i])) i++; };
+  const str = (): string | null => {
+    const q = src[i];
+    let out = "";
+    for (i++; i < src.length; i++) {
+      const c = src[i];
+      if (c === q) { i++; return out; }
+      if (q === "`" && c === "$" && src[i + 1] === "{") return null;
+      if (c !== "\\") { out += c; continue; }
+      const e = src[++i];
+      if (e === "\n") continue;
+      if (e === "x" || e === "u") {
+        const hex = e === "x" ? src.slice(i + 1, i + 3) : src[i + 1] === "{" ? src.slice(i + 2, src.indexOf("}", i)) : src.slice(i + 1, i + 5);
+        if (!/^[0-9a-f]+$/i.test(hex)) return null;
+        out += String.fromCodePoint(parseInt(hex, 16));
+        i += e === "u" && src[i + 1] === "{" ? hex.length + 2 : hex.length;
+        continue;
+      }
+      out += ({ n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", 0: "\0" } as Record<string, string>)[e] ?? e;
+    }
+    return null;
+  };
+  const value = (): { v: unknown } | null => {
+    ws();
+    const c = src[i];
+    if (c === '"' || c === "'" || c === "`") { const s = str(); return s === null ? null : { v: s }; }
+    if (c === "{") {
+      const obj: Record<string, unknown> = Object.create(null);
+      i++;
+      for (;;) {
+        ws();
+        if (src[i] === "}") { i++; return { v: obj }; }
+        let key: string | null;
+        if (src[i] === '"' || src[i] === "'") key = str();
+        else {
+          const m = /^(?:[A-Za-z_$][\w$]*|\d+)/.exec(src.slice(i, i + 256));
+          key = m ? m[0] : null;
+          if (m) i += m[0].length;
+        }
+        if (key === null) return null;
+        ws();
+        if (src[i] !== ":") return null;
+        i++;
+        const v = value();
+        if (!v) return null;
+        obj[key] = v.v;
+        ws();
+        if (src[i] === ",") i++;
+        else if (src[i] !== "}") return null;
+      }
+    }
+    if (c === "[") {
+      const arr: unknown[] = [];
+      i++;
+      for (;;) {
+        ws();
+        if (src[i] === "]") { i++; return { v: arr }; }
+        const v = value();
+        if (!v) return null;
+        arr.push(v.v);
+        ws();
+        if (src[i] === ",") i++;
+        else if (src[i] !== "]") return null;
+      }
+    }
+    const m = /^(?:!0|!1|true\b|false\b|null\b|-?(?:0[xX][0-9a-fA-F]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?![\w$.]))/.exec(src.slice(i, i + 64));
+    if (!m) return null;
+    i += m[0].length;
+    const t = m[0];
+    if (t === "!0" || t === "true") return { v: true };
+    if (t === "!1" || t === "false") return { v: false };
+    if (t === "null") return { v: null };
+    return { v: t.startsWith("-") ? -Number(t.slice(1)) : Number(t) };
+  };
+  const v = value();
+  return v ? { value: v.v, end: i } : null;
+}
+
+/**
  * Extract the message the background's action.onClicked handler sends to the tab via
  * tabs.sendMessage. That message (e.g. {type:"TOGGLE_SHELL"}) is what actually toggles
  * the in-page UI, so an in-page hotkey can replay it to the content-script listeners the
- * shim captured — no toolbar, no popover. Returns the literal source or null when it
- * can't be determined statically (dynamic message, nested braces, no match).
+ * shim captured — no toolbar, no popover. Returns the message as JSON source, or null
+ * when it can't be determined statically: no sendMessage inside the handler, or a
+ * message that reads anything of the handler's own scope (`{type:o.TOGGLE}`,
+ * `{tabId:e.id}`, the norm in minified code). Pasted into the hotkey script, such a
+ * message throws a ReferenceError the listener loop swallows, and the hotkey is dead;
+ * null lets the click bridge replay the real listener instead.
  */
 function extractActionMessage(dir: string, manifest: Manifest): string | null {
   for (const src of readBackgroundSources(dir, manifest)) {
@@ -842,9 +933,26 @@ function extractActionMessage(dir: string, manifest: Manifest): string | null {
     if (open === undefined) continue;
     const close = matchBalancedParen(src, open);
     if (close < 0) continue;
-    // Find tabs.sendMessage(tab, {..}) inside that handler.
-    const m = src.slice(open, close).match(/sendMessage\s*\(\s*[^,]+,\s*(\{[^{}]*\})/);
-    if (m && m[1]) return m[1];
+    const handler = src.slice(open, close);
+    // tabs.sendMessage(tabId, message): runtime.sendMessage goes to the extension's own
+    // pages, never the tab's content scripts.
+    const call = /(?<!runtime\s*\.\s*)\bsendMessage\s*\(/.exec(handler);
+    if (!call) continue;
+    const callOpen = call.index + call[0].length - 1;
+    // Skip the first argument (the tab id) to its top-level comma.
+    let depth = 0;
+    const comma = walkCode(handler, callOpen, (c) => {
+      if (c === "(" || c === "[" || c === "{") depth++;
+      else if (c === ")" || c === "]" || c === "}") return --depth === 0;
+      return c === "," && depth === 1;
+    });
+    if (comma < 0 || handler[comma] !== ",") continue;
+    const lit = readLiteral(handler, comma + 1);
+    if (!lit || typeof lit.value !== "object" || lit.value === null || Array.isArray(lit.value)) continue;
+    // The literal must be the whole argument, not the start of `{…}.x` or `{…}||y`.
+    const after = /^\s*([,)])/.exec(handler.slice(lit.end));
+    if (!after) continue;
+    return JSON.stringify(lit.value);
   }
   return null;
 }
