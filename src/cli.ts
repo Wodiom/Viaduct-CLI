@@ -978,15 +978,38 @@ async function main(): Promise<void> {
   // in the app's log pane, and stdout stays clean for --analyze --json.
   info(`viaduct ${pkgVersion()}`);
 
+  // The JSON modes owe stdout one object however the run ends, a failure before any
+  // conversion included: {error, convertible:false} for --analyze, {ok:false, error}
+  // for --test. Returning from main (not process.exit) lets a piped stdout drain.
+  const jsonError = (error: string) => {
+    if (!values.json) return;
+    if (values.analyze) console.log(JSON.stringify({ error, convertible: false }, null, 2));
+    else if (values.test) process.stdout.write(JSON.stringify({ ok: false, error }, null, 2) + "\n");
+  };
+
+  // --result: one JSON object describing how the iOS install went, written exactly
+  // once whichever way the run ends. Viaduct for macOS reads it instead of the log.
+  const resultPath = values.result !== undefined ? resolve(values.result.trim()) : undefined;
+  let resultWritten = false;
+  const report = (r: ResultInput) => {
+    if (!resultPath || resultWritten) return;
+    resultWritten = true;
+    const err = writeResult(resultPath, buildResult(r));
+    if (err) warn(`Could not write --result ${resultPath}: ${err}`);
+  };
+
   if (values.test) {
-    if (!findTechnologyPreview()) {
-      fail("--test runs the extension in Safari Technology Preview, which is not installed. Get it from https://developer.apple.com/safari/resources/");
-      process.exit(1);
-    }
-    // Checked again when the test starts; this saves building for a test that can't run.
-    if (technologyPreviewRunning()) {
-      fail(STP_RUNNING_MESSAGE);
-      process.exit(1);
+    const stpError = !findTechnologyPreview()
+      ? "--test runs the extension in Safari Technology Preview, which is not installed. Get it from https://developer.apple.com/safari/resources/"
+      // Checked again when the test starts; this saves building for a test that can't run.
+      : technologyPreviewRunning()
+      ? STP_RUNNING_MESSAGE
+      : undefined;
+    if (stpError) {
+      fail(stpError);
+      jsonError(stpError);
+      process.exitCode = 1;
+      return;
     }
     // With --json the result is the only thing on stdout; the Done block moves to stderr.
     if (values.json) console.log = console.error;
@@ -1023,20 +1046,23 @@ async function main(): Promise<void> {
     } else if (iosSigned) {
       // Unlike macOS there is nothing to fall back to: iOS won't install an ad-hoc app,
       // so stop before minutes of building produce one.
-      fail(
+      const error =
         "No Apple team on this Mac can sign the iOS app, and an iPhone or iPad won't install an unsigned one. " +
-          "Sign in to Xcode → Settings → Accounts with your Apple ID, then re-run (or pass --team <TEAMID>)." +
-          (values.ipa !== undefined ? " For an .ipa you will sign yourself, add --unsigned." : ""),
-      );
+        "Sign in to Xcode → Settings → Accounts with your Apple ID, then re-run (or pass --team <TEAMID>)." +
+        (values.ipa !== undefined ? " For an .ipa you will sign yourself, add --unsigned." : "");
+      fail(error);
+      report({ failure: { kind: "signing", error } });
       process.exit(1);
     } else if (values.test) {
       // Safari Technology Preview loads an ad-hoc extension only after Develop → Allow
       // Unsigned Extensions is ticked by hand, every session.
-      fail(
+      const error =
         "--test needs a team-signed build, and no Apple team on this Mac can sign. " +
-          "Sign in to Xcode → Settings → Accounts with your Apple ID, then re-run (or pass --team <TEAMID>).",
-      );
-      process.exit(1);
+        "Sign in to Xcode → Settings → Accounts with your Apple ID, then re-run (or pass --team <TEAMID>).";
+      fail(error);
+      jsonError(error);
+      process.exitCode = 1;
+      return;
     } else {
       teamFallback = true;
       team = undefined;
@@ -1069,20 +1095,31 @@ async function main(): Promise<void> {
     }
   }
 
-  // --result: one JSON object describing how the iOS install went, written exactly
-  // once whichever way the run ends. Viaduct for macOS reads it instead of the log.
-  const resultPath = values.result !== undefined ? resolve(values.result.trim()) : undefined;
-  let resultWritten = false;
-  const report = (r: ResultInput) => {
-    if (!resultPath || resultWritten) return;
-    resultWritten = true;
-    const err = writeResult(resultPath, buildResult(r));
-    if (err) warn(`Could not write --result ${resultPath}: ${err}`);
+  let device: IosDevice | undefined;
+  // Download scratch dirs in flight. Each is removed per-iteration in a finally, but a
+  // process.exit() on an error path skips that finally — a single exit handler drains
+  // whatever is still tracked, so nothing leaks no matter which path exits. (One
+  // handler, not one-per-input: avoids Node's MaxListenersExceededWarning on big
+  // URL batches and frees each archive as soon as its conversion finishes.)
+  const liveScratch = new Set<string>();
+  // One dir failing to remove (EPERM/EBUSY) must not abort cleanup of the rest.
+  process.on("exit", () => { for (const d of liveScratch) { try { rmSync(d, { recursive: true, force: true }); } catch {} } });
+  // Signal death skips 'exit' handlers entirely (Ctrl-C mid-download leaked the
+  // scratch dir). Route signals through process.exit so the cleanup above runs: once
+  // any xcodebuild/devicectl has stopped, then deferred one tick so convert()'s own
+  // handler (registered later, waiting on the same children, exits itself after its
+  // cleanup) still runs first when a conversion is in flight. Registered before the
+  // device lookup, which can take most of a minute, so a cancel there still writes
+  // the --result file.
+  const onSignal = (signal: NodeJS.Signals) => {
+    void stopChildren(signal).then(() => setImmediate(() => process.exit(130)));
+    if (resultPath) report({ device, failure: { kind: "other", error: `Stopped by ${signal}.` } });
   };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
 
   // Find the device before converting anything: a run that can only fail at the
   // install step should fail before the build, not after it.
-  let device: IosDevice | undefined;
   if (iosDeviceBuild && (values.install || values.device !== undefined)) {
     info("Looking for a paired iPhone or iPad …");
     const found = await listDevices();
@@ -1115,25 +1152,14 @@ async function main(): Promise<void> {
   // input doesn't abort the rest of a batch; the exit code is non-zero if any failed.
   const batch = inputs.length > 1;
   let anyFailed = false;
-  // Download scratch dirs in flight. Each is removed per-iteration in a finally, but a
-  // process.exit() on an error path skips that finally — a single exit handler drains
-  // whatever is still tracked, so nothing leaks no matter which path exits. (One
-  // handler, not one-per-input: avoids Node's MaxListenersExceededWarning on big
-  // URL batches and frees each archive as soon as its conversion finishes.)
-  const liveScratch = new Set<string>();
-  // One dir failing to remove (EPERM/EBUSY) must not abort cleanup of the rest.
-  process.on("exit", () => { for (const d of liveScratch) { try { rmSync(d, { recursive: true, force: true }); } catch {} } });
-  // Signal death skips 'exit' handlers entirely (Ctrl-C mid-download leaked the
-  // scratch dir). Route signals through process.exit so the cleanup above runs: once
-  // any xcodebuild/devicectl has stopped, then deferred one tick so convert()'s own
-  // handler (registered later, waiting on the same children, exits itself after its
-  // cleanup) still runs first when a conversion is in flight.
-  const onSignal = (signal: NodeJS.Signals) => {
-    void stopChildren(signal).then(() => setImmediate(() => process.exit(130)));
-    if (resultPath) report({ device, failure: { kind: "other", error: `Stopped by ${signal}.` } });
+  // A failure before an input's conversion still owes the --json object and the
+  // --result file. Neither is allowed in a batch, so this only adds to a single run.
+  const inputFailed = (error: string) => {
+    fail(error);
+    jsonError(error);
+    report({ device, failure: { kind: "other", error } });
+    anyFailed = true;
   };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
   // The single conversion --watch starts from, and what it re-runs.
   let watchedOptions: ConvertOptions | undefined;
   let watchedResult: ConvertResult | undefined;
@@ -1143,9 +1169,7 @@ async function main(): Promise<void> {
     // Per-input existence check (batch-aware): a missing local path fails just this
     // input and the batch continues, mirroring the download-failure handling below.
     if (!isUrl(input) && !existsSync(input)) {
-      fail(`Input not found: ${input}`);
-      if (!batch) process.exit(1);
-      anyFailed = true;
+      inputFailed(`Input not found: ${input}`);
       continue;
     }
 
@@ -1159,9 +1183,7 @@ async function main(): Promise<void> {
       try {
         localInput = await downloadExtension(input, dlScratch);
       } catch (e) {
-        fail((e as Error).message);
-        if (!batch) process.exit(1);
-        anyFailed = true;
+        inputFailed((e as Error).message);
         continue;
       }
       ok(`Downloaded → ${basename(localInput)}`);
@@ -1173,10 +1195,6 @@ async function main(): Promise<void> {
       continue;
     }
 
-    // --test --json prints a JSON object even when the conversion fails.
-    const testJsonError = (error: string) => {
-      if (values.test && values.json) process.stdout.write(JSON.stringify({ ok: false, error }, null, 2) + "\n");
-    };
     let result;
     try {
       result = await convert(watchedOptions = {
@@ -1222,9 +1240,8 @@ async function main(): Promise<void> {
       });
     } catch (e) {
       fail((e as Error).message);
-      testJsonError((e as Error).message);
+      jsonError((e as Error).message);
       report({ device, failure: { kind: "other", error: (e as Error).message } });
-      if (!batch && !values.watch) process.exit(1);
       anyFailed = true;
       continue;
     }
@@ -1357,7 +1374,7 @@ async function main(): Promise<void> {
             ? "--test could not run: the build produced no app."
             : "--test could not run: the build came out ad-hoc signed, which Safari Technology Preview won't load without its unsigned toggle.";
           fail(error);
-          testJsonError(error);
+          jsonError(error);
           anyFailed = true;
         } else {
           const outputDir = dirname(result.stagedPath);
@@ -1378,7 +1395,7 @@ async function main(): Promise<void> {
       }
     } else {
       fail("Conversion did not complete. See messages above.");
-      testJsonError("Conversion did not complete.");
+      jsonError("Conversion did not complete.");
       anyFailed = true;
     }
     if (resultPath) {
