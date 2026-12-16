@@ -5776,14 +5776,34 @@ var __C2S_DEBUG__ = false;
         // installOverride (not bare =): onChanged is a native event whose addListener
         // is non-writable on Safari, so a plain assignment would silently fail and the
         // bg-killing null event would reach the bundle's listener anyway.
-        var __coTook = installOverride(__co, "addListener", function (fn) {
-          if (typeof fn !== "function") return __realAdd(fn);
-          return __realAdd(function (changeInfo) {
+        // One wrapper per bundle function, so a repeat add dedupes like Chrome and
+        // removeListener/hasListener can find what the native event actually holds.
+        var __coWrapped = typeof WeakMap === "function" ? new WeakMap() : null;
+        var __coWrap = function (fn) {
+          var w = __coWrapped && __coWrapped.get(fn);
+          if (w) return w;
+          w = function (changeInfo) {
             if (changeInfo == null) return; // Safari delivers null — drop it
             return fn.apply(this, arguments);
-          });
+          };
+          if (__coWrapped) __coWrapped.set(fn, w);
+          return w;
+        };
+        var __coTook = installOverride(__co, "addListener", function (fn) {
+          if (typeof fn !== "function") return __realAdd(fn);
+          return __realAdd(__coWrap(fn));
         });
-        if (__coTook) { try { __co.__c2sGuarded = true; } catch (e) {} }
+        if (__coTook) {
+          try { __co.__c2sGuarded = true; } catch (e) {}
+          ["removeListener", "hasListener"].forEach(function (name) {
+            var real = __co[name];
+            if (typeof real !== "function") return;
+            installOverride(__co, name, function (fn) {
+              var w = (typeof fn === "function" && __coWrapped) ? __coWrapped.get(fn) : null;
+              return real.call(__co, w || fn);
+            });
+          });
+        }
       }
     } catch (e) {}
 
