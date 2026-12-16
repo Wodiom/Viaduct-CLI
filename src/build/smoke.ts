@@ -254,7 +254,7 @@ export function smokeEntries(manifest: Manifest): SmokeEntry[] {
 }
 
 function escapeRe(s: string): string {
-  return s.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  return s.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** Chrome match pattern against a URL (http/https/ws/wss/ftp/file). */
