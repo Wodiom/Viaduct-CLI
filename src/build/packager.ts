@@ -27,6 +27,14 @@ function findFiles(dir: string, predicate: (name: string, full: string) => boole
   return acc;
 }
 
+/**
+ * safari-web-extension-packager decomposes the app name (NFD) in every file name and
+ * target it writes, so xcodebuild's products are NFD too, while the name viaduct
+ * derives from the manifest is NFC. APFS lookups ignore the difference, but names read
+ * back from readdir or xcodebuild keep the stored form: compare them normalized.
+ */
+const sameName = (a: string, b: string) => a.normalize("NFC") === b.normalize("NFC");
+
 export interface PackageOptions {
   stagedDir: string;
   outputDir: string;
@@ -71,7 +79,7 @@ export function runPackager(opts: PackageOptions): string | null {
   const projects = findFiles(opts.outputDir, (n) => n.endsWith(".xcodeproj"), 4);
   // Prefer the project we just generated; a stale .xcodeproj from a prior run in a
   // reused outputDir can otherwise be picked (readdir order is not guaranteed).
-  return projects.find((p) => basename(p) === `${opts.appName}.xcodeproj`) ?? projects[0] ?? null;
+  return projects.find((p) => sameName(basename(p), `${opts.appName}.xcodeproj`)) ?? projects[0] ?? null;
 }
 
 /**
@@ -1191,7 +1199,10 @@ export function pickScheme(xcodeproj: string, appName: string, platforms: Platfo
   }
   const want = platforms === "ios" ? "iOS" : "macOS";
   const preferred = [`${appName} (${want})`, appName, `${want} (App)`];
-  for (const p of preferred) if (schemes.includes(p)) return p;
+  for (const p of preferred) {
+    const hit = schemes.find((s) => sameName(s, p));
+    if (hit) return hit;
+  }
   const byPlat = schemes.find((s) => s.includes(want));
   return byPlat ?? schemes[0] ?? null;
 }
@@ -1334,7 +1345,7 @@ export async function buildXcodeProject(
     // Match the app we built by name; a multi-platform Products dir can hold several .app
     // bundles, and readdir order is not guaranteed, so [0] could be the wrong one — never
     // fall back to an arbitrary bundle (it could be the iOS app for a macOS build).
-    const built = apps.find((p) => basename(p) === `${appName}.app`);
+    const built = apps.find((p) => sameName(basename(p), `${appName}.app`));
     if (!built) {
       rmSync(derived, { recursive: true, force: true });
       return { signingFailure: false };
@@ -1437,7 +1448,7 @@ export async function buildIosApp(xcodeproj: string, appName: string, opts: IosB
   // Release-iphoneos, never a simulator or Mac Catalyst sibling.
   const built = findFiles(
     join(derived, "Build", "Products"),
-    (n, full) => n === `${appName}.app` && basename(dirname(full)).endsWith("-iphoneos"),
+    (n, full) => sameName(n, `${appName}.app`) && basename(dirname(full)).endsWith("-iphoneos"),
     4,
   )[0];
   if (!built) {
