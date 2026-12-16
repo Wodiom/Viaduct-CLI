@@ -77,7 +77,9 @@ function key(i: { category: string; message: string; file?: string }): string {
 /**
  * Split the current issues into new and known. Matching counts occurrences, so a
  * baseline that lists an issue once covers one current occurrence of it; a second
- * one is new.
+ * one is new. An extension-wide issue names only the first file it was seen in, so
+ * fixing that file moves it to the next one; it still matches its baseline entry
+ * in any file.
  */
 export function compareToBaseline(issues: Issue[], baseline: BaselineIssue[]): BaselineComparison {
   const remaining = new Map<string, BaselineIssue[]>();
@@ -87,17 +89,29 @@ export function compareToBaseline(issues: Issue[], baseline: BaselineIssue[]): B
     if (list) list.push(b);
     else remaining.set(k, [b]);
   }
-  const newIssues: Issue[] = [];
-  const knownIssues: Issue[] = [];
+  const known = new Set<Issue>();
+  const consume = (i: Issue, k: string): void => {
+    const list = remaining.get(k);
+    if (!list || list.length === 0) return;
+    list.shift();
+    known.add(i);
+  };
+  for (const i of issues) consume(i, key(i));
+  // Exact matches first, so a moved extension-wide issue can't take the entry a
+  // same-file match needs.
   for (const i of issues) {
-    const list = remaining.get(key(i));
-    if (list && list.length > 0) {
-      list.shift();
-      knownIssues.push(i);
-    } else {
-      newIssues.push(i);
+    if (!i.extensionWide || known.has(i)) continue;
+    // key() without a file ends in the separator, so this prefix matches the
+    // same category and message in any file.
+    const prefix = key({ category: i.category, message: i.message });
+    for (const k of remaining.keys()) {
+      if (!k.startsWith(prefix)) continue;
+      consume(i, k);
+      if (known.has(i)) break;
     }
   }
+  const newIssues = issues.filter((i) => !known.has(i));
+  const knownIssues = issues.filter((i) => known.has(i));
   const fixed = [...remaining.values()].flat();
   return { newIssues, knownIssues, fixed };
 }

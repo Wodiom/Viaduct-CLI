@@ -18,6 +18,12 @@ import { TEMPLATE_DIR } from "../dist/paths.js";
 // authoritative source of the origin Chrome would have reported.
 const read = (f) => readFileSync(join(TEMPLATE_DIR, f), "utf8");
 
+// What the conversion declares for an externally_connectable page on claude.ai: the
+// polyfill only relays bridged messages from the origins the relay content script serves.
+const getManifest = () => ({
+  content_scripts: [{ js: ["page-bridge-cs.js"], matches: ["https://claude.ai/*"] }],
+});
+
 function makeEvent() {
   const ls = [];
   return {
@@ -40,6 +46,7 @@ function boot(allowedOrigin) {
       runtime: {
         id: "com.viaduct.Test.Extension",
         getURL: (p) => "safari-web-extension://ABC/" + String(p ?? "").replace(/^\//, ""),
+        getManifest,
         onMessage,
         onMessageExternal: makeEvent(),
         lastError: undefined,
@@ -152,6 +159,7 @@ function bootWithTabs(tabs, allowedOrigin = "https://claude.ai") {
       runtime: {
         id: "com.viaduct.Test.Extension",
         getURL: (p) => "safari-web-extension://ABC/" + String(p ?? "").replace(/^\//, ""),
+        getManifest,
         onMessage,
         onMessageExternal: makeEvent(),
         lastError: undefined,

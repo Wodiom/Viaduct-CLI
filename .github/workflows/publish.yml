@@ -22,6 +22,18 @@ jobs:
       # Make sure you are using a recent version of npm
       - run: npm install -g npm@latest
       
+      # The release tag, package.json and the published version have to agree;
+      # npm publishes whatever package.json says at the tagged commit.
+      - name: Check the tag matches package.json
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          expected="v$(node -p 'require("./package.json").version')"
+          if [ "$TAG" != "$expected" ]; then
+            echo "::error::Release tag $TAG does not match package.json ($expected)"
+            exit 1
+          fi
+
       - run: npm ci
       - run: npm test
       

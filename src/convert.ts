@@ -38,7 +38,7 @@ import { writeICloudSyncEntitlements, kvstoreIdentifier, KVSTORE_ENTITLEMENT, gr
 import { setAsidePreviousProject, hadNativeHooks, finishProject, settlePreviousProject, cleanOutputDir, type PreviousProject } from "./build/developer-files.js";
 import { archiveAndExport } from "./build/archive.js";
 import { printIssues, countBlocking, writeReportFile } from "./analyze/report.js";
-import { info, ok, warn, fail, moveBundle, run, stopChildren } from "./util.js";
+import { info, ok, warn, fail, moveBundle, run, stopChildren, FORWARDED_SIGNALS } from "./util.js";
 
 export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
   const result: ConvertResult = {
@@ -66,8 +66,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       process.exit(130);
     });
   };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
+  for (const s of FORWARDED_SIGNALS) process.on(s, onSignal);
 
   try {
     info(`Extracting ${basename(opts.input)} …`);
@@ -141,7 +140,11 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     }
 
     if (opts.clean && existsSync(outputDir)) {
-      cleanOutputDir(outputDir, appName);
+      const refusal = cleanOutputDir(outputDir, appName);
+      if (refusal) {
+        fail(refusal);
+        return result;
+      }
       ok(`Cleaned output dir → ${outputDir}`);
     }
     mkdirSync(outputDir, { recursive: true });
@@ -151,7 +154,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     info("Staging clean extension assets …");
     const droppedAssets = stageExtension(extPath, stageDir, collectReferencedPaths(manifest));
     for (const a of droppedAssets) {
-      warn(`Manifest-referenced asset not staged (broken/external symlink or copy error): ${a}. It will 404 in Safari.`);
+      warn(`Referenced asset not staged (broken/external symlink or copy error): ${a}. It will 404 in Safari.`);
     }
 
     // Safari's chrome.scripting is an immutable host slot — the shim can't add the
@@ -526,7 +529,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         nativeHooks,
         icloudSync: opts.icloudSync,
       });
-      if (usesDownloads) grantDownloadsFolder(xcodeproj);
+      if (usesDownloads) grantDownloadsFolder(xcodeproj, bundleId);
       if (opts.icloudSync) writeICloudSyncEntitlements(xcodeproj, bundleId);
       const roles = [
         proxyHosts.length > 0 ? `${proxyHosts.length} backend host(s)` : "",
@@ -541,7 +544,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         // the sandbox — so it lives in the container app, which we unsandbox (the
         // appex stays sandboxed so Safari still registers it).
         writeAppBroker(xcodeproj, { brokerPort, brokerToken });
-        unsandboxAppTarget(xcodeproj);
+        unsandboxAppTarget(xcodeproj, bundleId);
         ok(`Native-messaging broker installed in the app (loopback :${brokerPort}); app target unsandboxed (appex stays sandboxed).`);
         warn("Native messaging needs the companion app's native host installed. The extension starts its container app (which hosts the broker) when it needs it, and the app quits with Safari.");
       }
@@ -734,8 +737,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     printIssues(issues);
     return result;
   } finally {
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
+    for (const s of FORWARDED_SIGNALS) process.off(s, onSignal);
     cleanup();
   }
 }

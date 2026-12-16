@@ -19,13 +19,25 @@ function scan(manifest, extraFiles = {}) {
 
 const cb = (issues) => issues.find((i) => i.category === "content-blocker");
 
-test("fires on a uBO-shaped MV2 blocking-webRequest manifest", () => {
-  const issues = scan({
-    manifest_version: 2,
-    name: "uBlock Origin",
-    version: "1.72.2",
-    permissions: ["storage", "webRequest", "webRequestBlocking", "<all_urls>"],
-  });
+// uBO's own registration (vapi-background.js), the request-cancelling core.
+const UBO_BG = `browser.webRequest.onBeforeRequest.addListener(
+    details => this.onBeforeSuspendableRequest(details),
+    this.denormalizeFilters({ urls: [ 'http://*/*', 'https://*/*' ] }),
+    [ 'blocking' ]
+);
+`;
+
+test("fires on a uBO-shaped MV2 blocking-webRequest extension", () => {
+  const issues = scan(
+    {
+      manifest_version: 2,
+      name: "uBlock Origin",
+      version: "1.72.2",
+      permissions: ["storage", "webRequest", "webRequestBlocking", "<all_urls>"],
+      background: { page: "background.html" },
+    },
+    { "vapi-background.js": UBO_BG }
+  );
   const issue = cb(issues);
   assert.ok(issue, "content-blocker issue expected");
   assert.equal(issue.severity, "error");
@@ -75,9 +87,53 @@ test("fires when broad host comes from content_scripts matches (MV3, no host_per
       permissions: ["webRequestBlocking"],
       content_scripts: [{ js: ["cs.js"], matches: ["https://*/*"] }],
     },
-    { "cs.js": "// content script" }
+    {
+      "cs.js": "// content script",
+      "bg.js": 'chrome.webRequest.onHeadersReceived.addListener(f,{urls:["<all_urls>"]},["blocking","responseHeaders"]);',
+    }
   );
   assert.ok(cb(issues), "content-blocker issue expected from content_scripts matches");
+});
+
+// An MV2 password manager or proxy VPN: web-wide autofill and host access, and
+// webRequestBlocking only to answer HTTP auth challenges.
+const PW_MANAGER_MV2 = {
+  manifest_version: 2,
+  name: "PwMgr MV2",
+  version: "1.0",
+  permissions: ["<all_urls>", "*://*/*", "tabs", "storage", "webRequest", "webRequestBlocking"],
+  background: { scripts: ["bg.js"] },
+  content_scripts: [{ matches: ["http://*/*", "https://*/*"], js: ["autofill.js"] }],
+};
+
+test("does NOT fire on an MV2 password manager that blocks only onAuthRequired", () => {
+  const issues = scan(PW_MANAGER_MV2, {
+    "bg.js": `chrome.webRequest.onAuthRequired.addListener(function (details, callback) {
+  callback({ authCredentials: lookup(details) });
+}, { urls: ["<all_urls>"] }, ["blocking"]);
+chrome.webRequest.onCompleted.addListener(clearPending, { urls: ["<all_urls>"] });
+`,
+    "autofill.js": "fill();",
+  });
+  assert.equal(cb(issues), undefined);
+});
+
+test("does NOT fire when onBeforeRequest only observes, blocking elsewhere", () => {
+  const issues = scan(PW_MANAGER_MV2, {
+    "bg.js": `chrome.webRequest.onBeforeRequest.addListener(log, { urls: ["<all_urls>"] });
+chrome.webRequest.onAuthRequired.addListener(answer, { urls: ["<all_urls>"] }, ["blocking"]);
+`,
+    "autofill.js": "fill();",
+  });
+  assert.equal(cb(issues), undefined);
+});
+
+test("fires on a minified blocking onBeforeRequest listener", () => {
+  const issues = scan(PW_MANAGER_MV2, {
+    "bg.js": 'chrome.webRequest.onBeforeRequest.addListener(function(e){return{cancel:t(e.url)}},{urls:["<all_urls>"]},["blocking"]);',
+    "autofill.js": "fill();",
+  });
+  assert.ok(cb(issues), "content-blocker issue expected");
 });
 
 test("does NOT fire on a userscript manager that drives DNR dynamically", () => {

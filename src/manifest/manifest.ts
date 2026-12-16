@@ -95,42 +95,71 @@ export function loadManifest(extPath: string): Manifest {
  * at load time; the converter needs the literal text to derive the app name /
  * bundle id / output dir (otherwise they become "__MSG_extName___Safari").
  * Lookup order: default_locale, English variants, then any locale present.
- * Message names are case-insensitive, matching Chrome. Returns the input
- * unchanged when it is not a __MSG_ reference; undefined when unresolvable.
+ * Message names are case-insensitive, matching Chrome. Like Chrome, a token can sit
+ * anywhere in the string ("__MSG_appName__ Beta"). Returns the input unchanged when
+ * it holds no __MSG_ reference; undefined when any reference is unresolvable.
  */
 export function resolveI18nString(value: string | undefined, extPath: string, defaultLocale?: string): string | undefined {
-  if (!value) return value;
-  const ref = /^__MSG_(.+?)__$/.exec(value);
-  if (!ref) return value;
-  const key = ref[1].toLowerCase();
+  if (!value || !value.includes("__MSG_")) return value;
   const localesDir = join(extPath, "_locales");
-  if (!existsSync(localesDir)) return undefined;
-  let available: string[] = [];
-  try {
-    available = readdirSync(localesDir);
-  } catch {
-    return undefined;
-  }
-  const preferred = [defaultLocale, "en", "en_US", "en_GB"].filter((l): l is string => !!l);
-  const seen = new Set<string>();
-  for (const loc of [...preferred, ...available]) {
-    if (seen.has(loc)) continue;
-    seen.add(loc);
-    const p = join(localesDir, loc, "messages.json");
-    if (!existsSync(p)) continue;
-    try {
-      const msgs = parseJsonc<Record<string, { message?: string }>>(readFileSync(p, "utf-8"));
-      for (const k of Object.keys(msgs)) {
-        if (k.toLowerCase() === key) {
-          const msg = msgs[k]?.message;
-          if (typeof msg === "string" && msg.trim()) return msg.trim();
-        }
+  let catalogs: Map<string, string>[] | undefined;
+  return substituteMessages(value, (key) => {
+    if (!catalogs) {
+      catalogs = [];
+      let available: string[] = [];
+      try {
+        available = readdirSync(localesDir);
+      } catch {
+        return undefined;
       }
-    } catch {
-      continue;
+      const preferred = [defaultLocale, "en", "en_US", "en_GB"].filter((l): l is string => !!l);
+      for (const loc of new Set([...preferred, ...available])) {
+        const msgs = readMessages(join(localesDir, loc, "messages.json"));
+        if (msgs) catalogs.push(msgs);
+      }
     }
+    for (const msgs of catalogs) {
+      const msg = msgs.get(key);
+      if (msg !== undefined) return msg;
+    }
+    return undefined;
+  });
+}
+
+// Chrome's message names are ASCII letters, digits, "_" and "@"; it ends a name at
+// the first "__", so a lazy match gives the same token boundaries.
+const MSG_TOKEN = /__MSG_([A-Za-z0-9@][A-Za-z0-9_@]*?)__/g;
+
+/**
+ * Replace every __MSG_name__ token in `value` via `lookup` (given the lowercased
+ * name). Undefined when any token has no message: Chrome refuses such a manifest
+ * rather than render a partial string.
+ */
+function substituteMessages(value: string, lookup: (key: string) => string | undefined): string | undefined {
+  let unresolved = false;
+  const out = value.replace(MSG_TOKEN, (_token, name: string) => {
+    const msg = lookup(name.toLowerCase());
+    if (msg === undefined) unresolved = true;
+    return msg ?? "";
+  });
+  return unresolved ? undefined : out;
+}
+
+/** A messages.json as lowercased name → trimmed non-empty message, or null when unreadable. */
+function readMessages(p: string): Map<string, string> | null {
+  if (!existsSync(p)) return null;
+  try {
+    const msgs = parseJsonc<Record<string, { message?: string }>>(readFileSync(p, "utf-8"));
+    const out = new Map<string, string>();
+    for (const k of Object.keys(msgs)) {
+      const msg = msgs[k]?.message;
+      const key = k.toLowerCase();
+      if (typeof msg === "string" && msg.trim() && !out.has(key)) out.set(key, msg.trim());
+    }
+    return out;
+  } catch {
+    return null;
   }
-  return undefined;
 }
 
 /**
@@ -145,27 +174,11 @@ export function resolveI18nString(value: string | undefined, extPath: string, de
  * human label (a real name beats a literal token), but not for correctness checking.
  */
 export function resolveI18nStringStrict(value: string | undefined, extPath: string, defaultLocale?: string): string | undefined {
-  if (!value) return value;
-  const ref = /^__MSG_(.+?)__$/.exec(value);
-  if (!ref) return value;
+  if (!value || !value.includes("__MSG_")) return value;
   // No default_locale declared → Chrome can't localize the manifest at all; the token
   // stays literal, so treat as unresolved.
-  if (!defaultLocale) return undefined;
-  const key = ref[1].toLowerCase();
-  const p = join(extPath, "_locales", defaultLocale, "messages.json");
-  if (!existsSync(p)) return undefined;
-  try {
-    const msgs = parseJsonc<Record<string, { message?: string }>>(readFileSync(p, "utf-8"));
-    for (const k of Object.keys(msgs)) {
-      if (k.toLowerCase() === key) {
-        const msg = msgs[k]?.message;
-        if (typeof msg === "string" && msg.trim()) return msg.trim();
-      }
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
+  const msgs = defaultLocale ? readMessages(join(extPath, "_locales", defaultLocale, "messages.json")) : null;
+  return substituteMessages(value, (key) => msgs?.get(key));
 }
 
 // Compatibility data tables live in compat-data.ts; imported for internal use
@@ -540,7 +553,17 @@ export function analyzeManifest(m: Manifest): ManifestAnalysis {
       fix: "The extension no longer updates itself, but the field stays because self-hosted bundles read it back at runtime.",
     });
   }
-  if (!m.version || (typeof m.version === "string" && !m.version.trim())) {
+  if (m.version != null && typeof m.version !== "string") {
+    // Chrome refuses to load a manifest whose version isn't a string, and there's no
+    // safe way to guess the intended one (1.10 as a number is 1.1).
+    issues.push({
+      severity: "error",
+      category: "manifest",
+      message: `version must be a string, got ${JSON.stringify(m.version)}; Chrome and Safari reject a manifest with a non-string version.`,
+      file: "manifest.json",
+      fix: 'Quote the version, e.g. "version": "1.0.0".',
+    });
+  } else if (!m.version || !m.version.trim()) {
     issues.push({
       severity: "warning",
       category: "manifest",
@@ -924,10 +947,12 @@ function backgroundRegistersActionOnClicked(manifest: Manifest, extPath: string)
   for (const s of manifest.background?.scripts ?? []) if (typeof s === "string") files.push(s);
   // Collective scan over all background files (not a per-file short-circuit): a non-empty
   // setPopup ANYWHERE makes the button popup-driven, which wins over an onClicked
-  // registration in another file. Mirrors the shim's detector (runtime/shim.ts); the shim
-  // there is prepended to background.scripts and references onClicked without setPopup, so
-  // a per-file return-true would fire on it before reaching the bundle's own setPopup.
-  // Empty setPopup({popup:""}) clears the popup and doesn't count.
+  // registration in another file. Mirrors the shim's detector (runtime/shim.ts).
+  // Empty setPopup({popup:""}) clears the popup and doesn't count. The click is matched on
+  // the action's own event: contextMenus.onClicked and notifications.onClicked share the
+  // name, and a bundle using one of those does not drive its toolbar button from code. An
+  // aliased receiver (`t.onClicked.addListener`, t being chrome.action) counts when the
+  // file reads the action namespace off chrome/browser.
   let sawOnClicked = false;
   for (const rel of files) {
     const p = join(extPath, rel.replace(/^\.?\//, ""));
@@ -935,7 +960,11 @@ function backgroundRegistersActionOnClicked(manifest: Manifest, extPath: string)
     let src: string;
     try { src = readFileSync(p, "utf-8"); } catch { continue; }
     if (/setPopup\s*\(\s*\{[^}]*\bpopup\s*:\s*(["'`])(?!\1)[^"'`]/.test(src)) return false;
-    if (/onClicked/.test(src) && /\b(?:action|browserAction)\b/.test(src)) sawOnClicked = true;
+    const readsAction = /\b(?:chrome|browser)\s*\??\.\s*(?:action|browserAction|pageAction)\b/.test(src);
+    for (const m of src.matchAll(/([\w$]+)\s*\??\.\s*onClicked\s*\??\.\s*addListener\s*\(/g)) {
+      if (m[1] === "contextMenus" || m[1] === "menus" || m[1] === "notifications") continue;
+      if (m[1] === "action" || m[1] === "browserAction" || m[1] === "pageAction" || readsAction) sawOnClicked = true;
+    }
   }
   return sawOnClicked;
 }
@@ -966,7 +995,9 @@ export function transformManifest(
   // script and everything after it in that file never runs. Live: Bypass Paywalls Clean
   // (background.js:260) registered no DNR rules and injected no content scripts at all.
 
-  if (out.version) {
+  // A non-string version is a blocking analyzer error; under --force leave it as is
+  // rather than crash on it.
+  if (typeof out.version === "string" && out.version) {
     // Safari/Xcode require dot-separated integers (max 3 components, each ≤ 65535).
     // Keep leading numeric parts and stop at the first non-numeric one; if nothing
     // usable remains, fall back to 1.0.0 rather than writing a manifest that fails the build.
@@ -1027,14 +1058,19 @@ export function transformManifest(
     else out[key] = kept as string[];
   }
 
+  const mv = out.manifest_version ?? 2;
+
   // CDP attaches to any tab, so ensure broad host access. Placed after the match-
   // pattern filter above (<all_urls> passes matchPatternError) so it is never dropped.
+  // Safari reads host_permissions only for MV3; an MV2 manifest takes its match
+  // patterns from permissions, so <all_urls> in host_permissions would grant nothing.
   if (opts.cdpShim) {
-    if (!Array.isArray(out.host_permissions)) out.host_permissions = [];
-    if (!(out.host_permissions as string[]).includes("<all_urls>")) (out.host_permissions as string[]).push("<all_urls>");
+    const hostKey = mv === 3 ? "host_permissions" : "permissions";
+    if (!Array.isArray(out[hostKey])) out[hostKey] = [];
+    const hosts = out[hostKey] as string[];
+    if (!hosts.includes("<all_urls>")) hosts.push("<all_urls>");
   }
 
-  const mv = out.manifest_version ?? 2;
   // Guard the type, not just truthiness: a hand-edited manifest can set background to
   // a primitive, and assigning .persistent on a string throws in strict mode (ESM).
   if (mv === 2 && out.background && typeof out.background === "object") {
@@ -1172,9 +1208,16 @@ export function transformManifest(
     // otherwise the action-click bridge wires an empty placeholder popover and the
     // panel never shows (live: ChatGPT — empty popup on click).
     const panelPath = (out.side_panel?.default_path ?? "").split(/[#?]/)[0].replace(/^\/+/, "");
+    // Guessing a root page needs a toolbar button to hang it on. An extension that
+    // declared no action/browser_action/page_action never asked for one, and its
+    // index.html is usually the new-tab or options page; wiring it would add a
+    // Safari toolbar button that opens that whole page in a popover.
+    const declaredAction = (["action", "browser_action", "page_action"] as const).some(
+      (k) => typeof m[k] === "object" && m[k] !== null,
+    );
     if (panelPath && existsSync(join(extPath, panelPath))) {
       action.default_popup = panelPath;
-    } else if (!backgroundRegistersActionOnClicked(out, extPath)) {
+    } else if (declaredAction && !backgroundRegistersActionOnClicked(out, extPath)) {
       // Only guess a popup page when the toolbar button has no other behavior. If the
       // background registers action.onClicked, the button is code-driven (it toggles
       // in-page UI, opens a tab, etc.), and the extension's own popup.html is usually a
@@ -1198,7 +1241,7 @@ export function transformManifest(
   // final order per script: [polyfill, shim, ...original].
   if ((opts.shimFile || opts.polyfillFile) && Array.isArray(out.content_scripts)) {
     for (const cs of out.content_scripts) {
-      if (!Array.isArray(cs.js)) continue;
+      if (!Array.isArray(cs?.js)) continue;
       // MAIN-world scripts run in the page context where chrome/browser don't exist;
       // the bundled webextension-polyfill throws at top level there. Leave them alone.
       if ((cs as { world?: string }).world === "MAIN") continue;
