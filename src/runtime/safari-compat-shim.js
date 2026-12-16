@@ -8006,8 +8006,15 @@ var __C2S_DEBUG__ = false;
       // and the bg polls the BELL doorbell (below) to pick up requests within ~200ms.
       // onChanged stays wired as a best-effort fast path.
       function bridgeSend() {
-        var a = arguments, msg = a[0], cb = null;
-        for (var i = 1; i < a.length; i++) if (typeof a[i] === "function") cb = a[i];
+        // Chrome's signature is sendMessage([extensionId], message, [options], [callback]):
+        // a trailing function is the callback, three arguments left are (id, message,
+        // options), and two are (id, message) when the first is a string or null,
+        // else (message, options).
+        var a = Array.prototype.slice.call(arguments), cb = null;
+        if (a.length && typeof a[a.length - 1] === "function") cb = a.pop();
+        var msg = a.length >= 3 ? a[1]
+          : (a.length === 2 && (typeof a[0] === "string" || a[0] == null)) ? a[1]
+          : a[0];
         var id = uid("m-"), reqKey = REQ + id, rspKey = RSP + id;
         var p = new Promise(function (resolve) {
           var done = false, pollT = null, deadline = Date.now() + 30000;
