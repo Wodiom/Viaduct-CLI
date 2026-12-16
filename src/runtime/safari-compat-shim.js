@@ -6414,7 +6414,12 @@ var __C2S_DEBUG__ = false;
       // survives the background being torn down, so a content script that runs before
       // the background has finished waking still finds the scripts.
       var STORE_KEY = "__viaductUserScripts";
+      // A publish that waits on file reads can finish after a later one that had none
+      // to wait for. Only the newest snapshot may reach the store, or an unregistered
+      // script comes back for the page injector.
+      var pubGen = 0;
       function publish() {
+        var gen = ++pubGen;
         var out = [];
         for (var id in scripts) {
           var rec = scripts[id];
@@ -6450,6 +6455,7 @@ var __C2S_DEBUG__ = false;
           })(out[n]);
         }
         var write = function () {
+          if (gen !== pubGen) return;
           try {
             var o = {}; o[STORE_KEY] = out;
             chrome.storage.local.set(o, function () {
