@@ -1262,6 +1262,22 @@ var __C2S_DEBUG__ = false;
     try { fn.__c2sInternal = true; } catch (e) {}
     return fn;
   }
+  // The same goes for the messages the shim sends itself over runtime.sendMessage: the
+  // background wake ping ({__c2s_wake__}), {__c2sClosePanel}, {__c2sNav}, {__c2sSess…},
+  // {__c2sFrameApi}, {__c2sProxyRelay…}. Chrome would never deliver them to the extension,
+  // and a strict router throws (or answers an error) on every shape it doesn't know, once
+  // per popup open. Only listeners tagged with internalListener() get to see them.
+  function isInternalMessage(msg) {
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return false;
+    try {
+      var ks = Object.keys(msg);
+      for (var i = 0; i < ks.length; i++) if (/^__(c2s|viaduct)/.test(ks[i])) return true;
+    } catch (e) {}
+    return false;
+  }
+  function reachesListener(fn, msg) {
+    return !!(fn && fn.__c2sInternal) || !isInternalMessage(msg);
+  }
   // Canonicalize sender.origin on incoming connections/messages. Some extensions
   // privilege-gate their own pages with `sender.origin === getURL('').slice(0,-1)`; on a
   // mutable-sender browser where the case mismatches, align it. On Safari this is a no-op
@@ -1286,7 +1302,7 @@ var __C2S_DEBUG__ = false;
     // async init, reached the native addListener, and was handed __c2sPanelPort). Fresh
     // wrappers inherit from the shared event prototype, so patch that too, applying the
     // wrap only when `this` is the live event and passing every other event through.
-    var wrapEvent = function (ev, makeWrapper, isLive) {
+    var wrapEvent = function (ev, makeWrapper, isLive, isConnect) {
       if (!ev || typeof ev.addListener !== "function" || ev.__c2sWrapped) return;
       var pairs = [];
       var wrapped = function (fn) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === fn) return pairs[i][1]; return null; };
@@ -1298,7 +1314,7 @@ var __C2S_DEBUG__ = false;
             // onConnect listener Safari delivers every message a content script posts
             // on a port to the background TWICE (measured). The shim's own channels
             // all end in the background or a top-level page, so the frame needs none.
-            if (c2sFramedInWebPage) return;
+            if (isConnect && c2sFramedInWebPage) return;
             return base.call(self, fn);
           }
           if (typeof fn !== "function") return base.call(self, fn);
@@ -1379,9 +1395,10 @@ var __C2S_DEBUG__ = false;
         } catch (e) {}
         return fn.call(this, out);
       };
-    }, function (obj) { try { return obj === rt.onConnect; } catch (e) { return false; } });
-    if (canon) wrapEvent(rt.onMessage, function (fn) {
+    }, function (obj) { try { return obj === rt.onConnect; } catch (e) { return false; } }, true);
+    wrapEvent(rt.onMessage, function (fn) {
       return function (msg, sender, reply) {
+        if (isInternalMessage(msg)) return;
         try { fixSenderOrigin(sender, canon); } catch (e) {}
         try { sender = senderWithFixedUrl(sender, canon); } catch (e) {}
         return fn.call(this, msg, sender, reply);
@@ -2498,11 +2515,11 @@ var __C2S_DEBUG__ = false;
     // (content->bg is flaky on Safari, so startKeepAlive is also re-sent on navigation).
     try {
       if (chrome.runtime && chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {
-        chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+        chrome.runtime.onMessage.addListener(internalListener(function (msg, sender, sendResponse) {
           if (!msg || !msg.__c2sCdpKAQuery) return;
           var tid = sender && sender.tab && sender.tab.id;
           try { sendResponse({ active: !!(tid != null && dbgAttached[tid]) }); } catch (e) {}
-        });
+        }));
       }
     } catch (e) {}
     // Background-side keep-alive: ping the runtime on a FIXED 3s cadence to reset Safari's
@@ -3641,6 +3658,7 @@ var __C2S_DEBUG__ = false;
             };
             var willRespond = false;
             for (var i = 0; i < __localMsgFns.length; i++) {
+              if (!reachesListener(__localMsgFns[i], msg)) continue;
               var ret;
               try { ret = __localMsgFns[i](msg, sender || {}, respond); } catch (e) { continue; }
               if (ret === true) willRespond = true;
@@ -5594,7 +5612,7 @@ var __C2S_DEBUG__ = false;
 
       try {
         if (__isExtensionCtx && chrome.runtime && chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {
-          chrome.runtime.onMessage.addListener(function (msg, sender, respond) {
+          chrome.runtime.onMessage.addListener(internalListener(function (msg, sender, respond) {
             if (!msg || !msg.__c2sNav || !sender) return;
             var tabId = sender.tab && sender.tab.id != null ? sender.tab.id : -1;
             var next = msg.__c2sNav.url;
@@ -5607,7 +5625,7 @@ var __C2S_DEBUG__ = false;
             if (prev) __emitNav(tabId, prev, next, sender.frameId, sender.documentId);
             // Answered synchronously, so this reply wins over any the bundle might send.
             try { if (typeof respond === "function") respond({ __c2sNavWatch: __navWanted() }); } catch (e) {}
-          });
+          }));
         }
       } catch (e) {}
 
@@ -7927,6 +7945,7 @@ var __C2S_DEBUG__ = false;
         };
         var willAnswer = false;
         for (var i = 0; i < listeners.length; i++) {
+          if (!reachesListener(listeners[i], rec.msg)) continue;
           try {
             var ret = listeners[i](rec.msg, rec.sender || {}, sr);
             if (ret === true) willAnswer = true;
@@ -8308,7 +8327,7 @@ var __C2S_DEBUG__ = false;
         // recorded itself: a listener added earlier reaches the native event alone, and
         // a relayed request from another page would never see it.
         try {
-          chrome.runtime.onMessage.addListener(function (msg, sender, respond) {
+          chrome.runtime.onMessage.addListener(internalListener(function (msg, sender, respond) {
             if (!msg || msg.__c2sSess !== CH) return;
             var op = msg.op, arg = msg.arg;
             return new Promise(function (resolve) {
@@ -8326,7 +8345,7 @@ var __C2S_DEBUG__ = false;
                 } else done(undefined);
               } catch (e) { done(undefined); }
             });
-          });
+          }));
         } catch (e) {}
         return;
       }
@@ -8387,7 +8406,7 @@ var __C2S_DEBUG__ = false;
     // hand it APIs (cookies, scripting) Chrome never gives a content script.
     if (c2sIsBackgroundDoc()) {
       try {
-        chrome.runtime.onMessage.addListener(function (msg, sender, respond) {
+        chrome.runtime.onMessage.addListener(internalListener(function (msg, sender, respond) {
           var req = msg && msg[C2S_FRAME_RELAY];
           if (!req || typeof req.ns !== "string" || typeof req.m !== "string") return;
           var base = "";
@@ -8421,7 +8440,7 @@ var __C2S_DEBUG__ = false;
               else run(undefined);
             } catch (e) { fail(e); }
           });
-        });
+        }));
       } catch (e) {}
     }
 
@@ -8595,7 +8614,7 @@ var __C2S_DEBUG__ = false;
     // SW side: handle proxy-relay messages from page/sidepanel contexts and
     // forward them to the native host. Only registered in the background context.
     if (isBackground && api.runtime && api.runtime.onMessage && proxyHosts.length > 0) {
-      api.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+      api.runtime.onMessage.addListener(internalListener(function (msg, sender, sendResponse) {
         if (!msg || msg.__c2sProxyRelay !== true || !msg.req) return;
         // Safari ignores `return true` for an async sendResponse and drops the reply,
         // hanging the page-side relay (no timeout) until proxyFetch throws "empty reply".
@@ -8606,7 +8625,7 @@ var __C2S_DEBUG__ = false;
           function (r) { try { sendResponse(r); } catch (e) {} return r; },
           function (e) { var p = { error: String((e && e.message) || e) }; try { sendResponse(p); } catch (_) {} return p; }
         );
-      });
+      }));
     }
 
     if (g && typeof g.fetch === "function" && !g.fetch.__c2sPatched) {
@@ -9029,14 +9048,14 @@ var __C2S_DEBUG__ = false;
       window.addEventListener("pageshow", function () { c2sSetPanelOpen(true); c2sOpenPanel(); });
       if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage &&
           typeof chrome.runtime.onMessage.addListener === "function") {
-        chrome.runtime.onMessage.addListener(function (msg) {
+        chrome.runtime.onMessage.addListener(internalListener(function (msg) {
           if (msg && msg.__c2sClosePanel === true) {
             c2sSetPanelOpen(false);
             // window.close() is blocked after history.pushState (DOMWindow::canClose);
             // our panel doc uses replaceState only, so this is safe here.
             try { window.close(); } catch (e) {}
           }
-        });
+        }));
       }
     } catch (e) { /* ignore */ }
   }
