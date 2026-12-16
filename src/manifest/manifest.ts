@@ -1177,9 +1177,16 @@ export function transformManifest(
     // otherwise the action-click bridge wires an empty placeholder popover and the
     // panel never shows (live: ChatGPT — empty popup on click).
     const panelPath = (out.side_panel?.default_path ?? "").split(/[#?]/)[0].replace(/^\/+/, "");
+    // Guessing a root page needs a toolbar button to hang it on. An extension that
+    // declared no action/browser_action/page_action never asked for one, and its
+    // index.html is usually the new-tab or options page; wiring it would add a
+    // Safari toolbar button that opens that whole page in a popover.
+    const declaredAction = (["action", "browser_action", "page_action"] as const).some(
+      (k) => typeof m[k] === "object" && m[k] !== null,
+    );
     if (panelPath && existsSync(join(extPath, panelPath))) {
       action.default_popup = panelPath;
-    } else if (!backgroundRegistersActionOnClicked(out, extPath)) {
+    } else if (declaredAction && !backgroundRegistersActionOnClicked(out, extPath)) {
       // Only guess a popup page when the toolbar button has no other behavior. If the
       // background registers action.onClicked, the button is code-driven (it toggles
       // in-page UI, opens a tab, etc.), and the extension's own popup.html is usually a
