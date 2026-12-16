@@ -1168,9 +1168,11 @@ export function wireUserScriptsContentScript(
     if (!m) return null;
     var scheme = m[1] === "*" ? "https?" : escapeRe(m[1]);
     var host = m[2];
+    // A pattern without a port matches every port (http://localhost/* covers
+    // localhost:3000), as in Chrome; "*" already spans one.
     var hostRe = host === "*" ? "[^/]+"
-      : host.indexOf("*.") === 0 ? "(?:[^/]+\\\\.)?" + escapeRe(host.slice(2))
-      : escapeRe(host);
+      : (host.indexOf("*.") === 0 ? "(?:[^/]+\\\\.)?" + escapeRe(host.slice(2)) : escapeRe(host)) +
+        (/:\\d*\$/.test(host) ? "" : "(?::\\\\d+)?");
     var pathRe = escapeRe(m[3]).replace(/\\*/g, ".*");
     try { return new RegExp("^" + scheme + ":\\\\/\\\\/" + hostRe + pathRe + "\$"); } catch (e) { return null; }
   }
