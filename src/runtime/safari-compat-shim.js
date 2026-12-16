@@ -2218,6 +2218,24 @@ var __C2S_DEBUG__ = false;
     // waits on c2sGroupsReady, which the prune is what resolves.
     var c2sNativeTabsQuery = null;
     try { if (chrome.tabs && typeof chrome.tabs.query === "function") c2sNativeTabsQuery = chrome.tabs.query.bind(chrome.tabs); } catch (e) {}
+    // The window a tab is in, NONE when it can't be read. Callback in some contexts,
+    // promise in others, and a group() must never hang on it.
+    var c2sWindowOfTab = function (tabId) {
+      return new Promise(function (resolve) {
+        var timer = null;
+        var finish = function (tab) {
+          if (!resolve) return;
+          var r = resolve; resolve = null; clearTimeout(timer);
+          r(tab && typeof tab.windowId === "number" ? tab.windowId : NONE);
+        };
+        timer = setTimeout(function () { finish(null); }, 2000);
+        try {
+          if (tabId == null || !chrome.tabs || typeof chrome.tabs.get !== "function") { finish(null); return; }
+          var gp = chrome.tabs.get(tabId, function (tab) { try { void chrome.runtime.lastError; } catch (e) {} finish(tab); });
+          if (gp && typeof gp.then === "function") gp.then(finish, function () { finish(null); });
+        } catch (e) { finish(null); }
+      });
+    };
     try {
       if (chrome.storage && chrome.storage.local) {
         c2sGroupsReady = new Promise(function (resolve) {
@@ -2331,13 +2349,20 @@ var __C2S_DEBUG__ = false;
       if (chrome.tabs && typeof chrome.tabs.group !== "function") {
         chrome.tabs.group = function (opts, cb) {
           opts = opts || {};
+          var ids = opts.tabIds == null ? [] : (Array.isArray(opts.tabIds) ? opts.tabIds.slice() : [opts.tabIds]);
+          var cp = opts.createProperties;
+          // Chrome puts a new group in the window its tabs are in; without that the
+          // group reports windowId -1 and tabGroups.query({windowId}) never finds it.
           var p = c2sGroupsReady.then(function () {
-            var ids = opts.tabIds == null ? [] : (Array.isArray(opts.tabIds) ? opts.tabIds.slice() : [opts.tabIds]);
+            var joins = opts.groupId != null && opts.groupId !== NONE && c2sGroups[opts.groupId];
+            if (joins || (cp && cp.windowId != null)) return null;
+            return c2sWindowOfTab(ids[0]);
+          }).then(function (tabWindow) {
             var gid = opts.groupId;
             var created = false;
             if (gid == null || gid === NONE || !c2sGroups[gid]) {
               gid = c2sNextGid++;
-              c2sGroups[gid] = { id: gid, title: "", color: "grey", collapsed: false, windowId: opts.createProperties && opts.createProperties.windowId != null ? opts.createProperties.windowId : NONE };
+              c2sGroups[gid] = { id: gid, title: "", color: "grey", collapsed: false, windowId: cp && cp.windowId != null ? cp.windowId : (tabWindow == null ? NONE : tabWindow) };
               created = true;
             }
             for (var i = 0; i < ids.length; i++) c2sTabGroup[ids[i]] = gid;
