@@ -957,7 +957,7 @@ function extractActionMessage(dir: string, manifest: Manifest): string | null {
   return null;
 }
 
-interface HotkeyCombo { meta: boolean; ctrl: boolean; shift: boolean; alt: boolean; key: string; }
+interface HotkeyCombo { meta: boolean; ctrl: boolean; shift: boolean; alt: boolean; key: string; label: string; }
 
 // WebExtensions command key tokens whose DOM KeyboardEvent.key differs from the token
 // (all compared lowercased against `e.key` in the generated hotkey script). The arrow
@@ -972,25 +972,31 @@ const COMMAND_KEY_TO_DOM: Record<string, string> = {
   insert: "insert", delete: "delete", tab: "tab",
 };
 
-/** Parse a WebExtensions command key ("Command+Shift+S", "Ctrl+Shift+Y") into a combo.
+/** Parse a WebExtensions command key ("Command+Shift+S", "Ctrl+Shift+Y") into a combo,
+ *  read the way Chrome reads it on macOS: `Ctrl` is Command there, and the Control key
+ *  is spelled `MacCtrl`. The label names the keys a Mac user actually presses.
  *  Returns null when the key token can't be mapped to a DOM KeyboardEvent.key, so the
  *  caller falls back to a working default instead of wiring a hotkey that never fires. */
 function parseCombo(key: unknown): HotkeyCombo | null {
   if (typeof key !== "string" || !key) return null;
-  const combo: HotkeyCombo = { meta: false, ctrl: false, shift: false, alt: false, key: "" };
+  const combo: HotkeyCombo = { meta: false, ctrl: false, shift: false, alt: false, key: "", label: "" };
+  const names: string[] = [];
   let unmappable = false;
-  for (const part of key.split("+").map((s) => s.trim().toLowerCase())) {
-    if (part === "command" || part === "cmd") combo.meta = true;
-    else if (part === "ctrl" || part === "control" || part === "macctrl") combo.ctrl = true;
-    else if (part === "shift") combo.shift = true;
-    else if (part === "alt" || part === "option") combo.alt = true;
+  for (const raw of key.split("+").map((s) => s.trim())) {
+    const part = raw.toLowerCase();
+    if (part === "command" || part === "cmd" || part === "ctrl" || part === "control") { combo.meta = true; names.push("Command"); }
+    else if (part === "macctrl") { combo.ctrl = true; names.push("Control"); }
+    else if (part === "shift") { combo.shift = true; names.push("Shift"); }
+    else if (part === "alt" || part === "option") { combo.alt = true; names.push("Option"); }
     else if (part) {
       const named = part.replace(/^key/, "");
       if (named.length === 1) combo.key = named;
       else if (COMMAND_KEY_TO_DOM[named]) combo.key = COMMAND_KEY_TO_DOM[named];
       else unmappable = true; // a named key we can't match against e.key → bail
+      names.push(named.length === 1 ? named.toUpperCase() : raw);
     }
   }
+  combo.label = names.join("+");
   return combo.key && !unmappable ? combo : null;
 }
 
@@ -1029,10 +1035,9 @@ export function wireActionHotkey(dir: string, manifest: Manifest): string | null
   const names = Object.keys(commands);
   const preferred = names.includes("_execute_action") ? "_execute_action" : names.length === 1 ? names[0] : null;
   let combo: HotkeyCombo | null = preferred ? parseCombo(keyOf(preferred)) : null;
-  let label = "";
-  let usedCmd: string | null = null;
-  if (combo && preferred) { label = String(keyOf(preferred)); usedCmd = preferred; }
-  if (!combo) { combo = { meta: false, ctrl: true, shift: true, alt: false, key: "y" }; label = "Ctrl+Shift+Y"; }
+  const usedCmd = combo ? preferred : null;
+  if (!combo) combo = { meta: false, ctrl: true, shift: true, alt: false, key: "y", label: "Control+Shift+Y" };
+  const label = combo.label;
   if (usedCmd) {
     delete commands[usedCmd];
     if (Object.keys(commands).length === 0) delete manifest.commands;
@@ -1042,7 +1047,7 @@ export function wireActionHotkey(dir: string, manifest: Manifest): string | null
   const js = `(function () {
   if (typeof window === "undefined" || self.__viaductHotkeyBound) return;
   self.__viaductHotkeyBound = true;
-  var COMBO = ${JSON.stringify(combo)};
+  var COMBO = ${JSON.stringify({ meta: combo.meta, ctrl: combo.ctrl, shift: combo.shift, alt: combo.alt, key: combo.key })};
   // Safari never fires action.onClicked/commands.onCommand for a converted extension, and
   // draws a popover for any toolbar popup. This page-level keydown is the
   // popover-free path: replay the action's own message to the runtime.onMessage listeners
