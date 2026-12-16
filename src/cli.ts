@@ -68,11 +68,17 @@ function applyConfig(
     fail(`Config file not found: ${path}`);
     process.exit(2);
   }
-  let cfg: Record<string, unknown>;
+  let cfg: unknown;
   try {
     cfg = JSON.parse(readFileSync(resolve(path), "utf-8"));
   } catch (e) {
     fail(`Could not parse ${path}: ${(e as Error).message}`);
+    process.exit(2);
+  }
+  // Valid JSON that isn't an object of options (null, a list, a bare string) would
+  // otherwise crash below with a TypeError instead of a usage error.
+  if (typeof cfg !== "object" || cfg === null || Array.isArray(cfg)) {
+    fail(`Could not use ${path}: it must be a JSON object of options, like {"team": "auto"} (got ${cfg === null ? "null" : Array.isArray(cfg) ? "an array" : `a ${typeof cfg}`}).`);
     process.exit(2);
   }
   const allowed = new Set<string>(CONFIG_KEYS);
@@ -564,12 +570,8 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
-  // Overlay config before validation so config-supplied bundle-id/team/etc. are
-  // validated like CLI ones. Meta flags (--version/--help/--doctor/--list/
-  // --uninstall/--analyze) run below and ignore config; that's fine.
-  const { path: configPath, applied: configApplied } = applyConfig(values as Record<string, unknown>, values.config, process.argv.slice(2));
-  if (configPath) info(`Using config ${configPath}`);
-
+  // --version and --help come before the config: they always succeed, whatever
+  // viaduct.config.json happens to sit in the directory they run from.
   if (values.version) {
     console.log(pkgVersion());
     process.exit(0);
@@ -578,6 +580,13 @@ async function main(): Promise<void> {
     console.log(HELP);
     process.exit(0);
   }
+
+  // Overlay config before validation so config-supplied bundle-id/team/etc. are
+  // validated like CLI ones. The other meta flags (--doctor/--list/--uninstall/
+  // --analyze) run below; --uninstall reads a config's install-dir.
+  const { path: configPath, applied: configApplied } = applyConfig(values as Record<string, unknown>, values.config, process.argv.slice(2));
+  if (configPath) info(`Using config ${configPath}`);
+
   if (values.doctor) process.exit(await doctor());
   if (values.devices) process.exit(await devices(values.json));
   if (values.list) {
