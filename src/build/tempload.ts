@@ -15,7 +15,7 @@ Staged extension: ${stagedDir}
 1. Safari → Settings → Advanced → check "Show features for web developers".
 2. Safari → Settings → Developer → check "Allow Unsigned Extensions"
    (enter your macOS password; this resets every time Safari restarts).
-3. Develop menu → "Add Temporary Extension…".
+3. Safari → Settings → Developer → click "Add Temporary Extension…".
 4. Select this folder:
    ${stagedDir}
 5. Enable the extension in Safari → Settings → Extensions.
