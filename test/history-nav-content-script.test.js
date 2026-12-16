@@ -31,7 +31,7 @@ function installContentScript(startUrl, protocol = "https:", { navWatch = false,
       id: "test-ext",
       lastError: null,
       getURL: (p) => "safari-web-extension://TEST/" + String(p ?? ""),
-      getManifest: () => ({ manifest_version: 3, action: {} }),
+      getManifest: () => ({ manifest_version: 3, action: {}, permissions: ["webNavigation"] }),
       onMessage: { addListener() {}, removeListener() {}, hasListener: () => false },
       sendMessage: (m, cb) => {
         sent.push(m);

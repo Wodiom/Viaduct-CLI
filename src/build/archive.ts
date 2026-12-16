@@ -23,11 +23,27 @@ export type ArchivePlatform = "macos" | "ios";
 /** The Mac app's LSApplicationCategoryType when --app-category isn't given. */
 export const DEFAULT_APP_CATEGORY = "public.app-category.productivity";
 
+/**
+ * Apple's fixed LSApplicationCategoryType list (the suffix after
+ * `public.app-category.`). App Store Connect refuses an upload with any other
+ * value, minutes after the archive was built, so a typo is caught up front.
+ */
+const APP_CATEGORIES = new Set([
+  "business", "developer-tools", "education", "entertainment", "finance", "games",
+  "graphics-design", "healthcare-fitness", "lifestyle", "medical", "music", "news",
+  "photography", "productivity", "reference", "social-networking", "sports", "travel",
+  "utilities", "video", "weather",
+  "action-games", "adventure-games", "arcade-games", "board-games", "card-games",
+  "casino-games", "dice-games", "educational-games", "family-games", "kids-games",
+  "music-games", "puzzle-games", "racing-games", "role-playing-games", "simulation-games",
+  "sports-games", "strategy-games", "trivia-games", "word-games",
+]);
+
 /** `utilities` or `public.app-category.utilities` → the full UTI; null when it isn't one. */
 export function normalizeAppCategory(value: string): string | null {
   const v = value.trim().toLowerCase();
-  const full = v.startsWith("public.app-category.") ? v : `public.app-category.${v}`;
-  return /^public\.app-category\.[a-z]+(?:-[a-z]+)*$/.test(full) ? full : null;
+  const short = v.startsWith("public.app-category.") ? v.slice("public.app-category.".length) : v;
+  return APP_CATEGORIES.has(short) ? `public.app-category.${short}` : null;
 }
 
 /** CFBundleVersion: 1 to 3 dot-separated non-negative integers. */

@@ -3,7 +3,7 @@ import { basename, join, relative, resolve, sep } from "node:path";
 import type { ConvertOptions, ConvertResult } from "./types.js";
 import { convert } from "./convert.js";
 import { resolveExtensionRoot } from "./input/extract.js";
-import { info, ok, fail } from "./util.js";
+import { info, ok, fail, FORWARDED_SIGNALS } from "./util.js";
 
 // --watch: convert once, then re-run the cheapest stage that gets a source edit
 // into Safari. Staging is always part of it: the staged dir is a transformed copy
@@ -174,11 +174,22 @@ function nextStep(opts: ConvertOptions, result: ConvertResult): string {
   return `Rebuilt → ${result.appPath ?? "(no app)"}. Open the app once so Safari registers the new build (--install does this for you).`;
 }
 
+/**
+ * The source tree as the initial conversion is about to read it. Taken before that
+ * conversion, so an edit saved while it runs (a build takes minutes) still differs
+ * from the baseline once watching starts.
+ */
+export function snapshotSource(input: string): Snapshot {
+  return snapshotTree(resolveExtensionRoot(resolve(input)));
+}
+
 export interface WatchOptions {
   /** The options the initial conversion ran with. */
   convertOptions: ConvertOptions;
   /** The initial conversion's result; undefined when it threw. */
   initial?: ConvertResult;
+  /** snapshotSource() from just before the initial conversion. */
+  before: Snapshot;
 }
 
 /**
@@ -186,7 +197,7 @@ export interface WatchOptions {
  * stops it. Resolves with an exit code only when watching itself fails; Ctrl-C and
  * SIGTERM are left to the CLI's handler, which stops a running build and exits 130.
  */
-export function watchExtension({ convertOptions, initial }: WatchOptions): Promise<number> {
+export function watchExtension({ convertOptions, initial, before }: WatchOptions): Promise<number> {
   const root = resolveExtensionRoot(resolve(convertOptions.input));
   const realOrSelf = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
   const realRoot = realOrSelf(root);
@@ -213,8 +224,12 @@ export function watchExtension({ convertOptions, initial }: WatchOptions): Promi
   // The snapshot of the last run that succeeded. Diffing against it (not against
   // the last attempt) means a structural change whose run failed is still owed
   // when the fix arrives as a plain content edit. Undefined: nothing has succeeded
-  // yet, so the next change gets a full conversion.
-  let baseline: Snapshot | undefined = initial?.success && !initial.installFailed ? snapshotTree(root, outputRel) : undefined;
+  // yet, so the next change gets a full conversion. The first one is the tree the
+  // initial conversion started from, less the output dir if it sits inside.
+  let baseline: Snapshot | undefined =
+    initial?.success && !initial.installFailed
+      ? outputRel === undefined ? before : new Map([...before].filter(([rel]) => !isIgnored(rel, outputRel)))
+      : undefined;
 
   const cycle = async () => {
     const now = snapshotTree(root, outputRel);
@@ -293,8 +308,10 @@ export function watchExtension({ convertOptions, initial }: WatchOptions): Promi
       watcher.close();
       info("Stopped watching.");
     };
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
+    for (const s of FORWARDED_SIGNALS) process.once(s, stop);
     info(`Watching ${root} (Ctrl-C to stop) …`);
+    // Edits saved during the initial conversion fired no event; one check against
+    // the baseline picks them up, and does nothing when there were none.
+    if (baseline) debouncer.trigger();
   });
 }
