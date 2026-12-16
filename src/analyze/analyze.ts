@@ -121,6 +121,8 @@ const BACKGROUND_FILE_RE = /(background|service[-_]?worker)/i;
 // works fine in Safari, so don't warn on it (it fires on most extensions). Only
 // tabs.connect — the tab/frame-targeting side — hits the bug.
 const CONNECT_RE = /tabs\.connect\s*\(/;
+// A __MSG_name__ token, spelled the way Chrome (and resolveI18nString) accept it.
+const MSG_TOKEN_RE = /__MSG_[A-Za-z0-9@][A-Za-z0-9_@]*?__/g;
 
 function scanJsContent(content: string, rel: string, issues: Issue[], isServiceWorker: boolean): void {
   const lineAt = makeLineResolver(content);
@@ -437,17 +439,20 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
     ["name", manifest.name],
     ["description", manifest.description],
   ] as const) {
-    if (typeof raw === "string" && /^__MSG_.+__$/.test(raw)) {
-      const resolved = resolveI18nStringStrict(raw, extPath, manifest.default_locale);
-      if (resolved === undefined || resolved === raw) {
-        issues.push({
-          severity: "error",
-          category: "i18n",
-          message: `manifest.${field} uses "${raw}" but no matching message exists in _locales; Safari shows the literal placeholder.`,
-          file: "manifest.json",
-          fix: `Add the "${raw.slice(6, -2)}" key to _locales/<default_locale>/messages.json, or use a plain string.`,
-        });
-      }
+    // Chrome substitutes a token anywhere in the string ("__MSG_appName__ Beta"),
+    // so check every token, not only a whole-string placeholder.
+    if (typeof raw !== "string") continue;
+    const missing = [...new Set(raw.match(MSG_TOKEN_RE) ?? [])].filter(
+      (token) => resolveI18nStringStrict(token, extPath, defaultLocale) === undefined,
+    );
+    if (missing.length > 0) {
+      issues.push({
+        severity: "error",
+        category: "i18n",
+        message: `manifest.${field} uses "${raw}" but no matching message exists in _locales; Safari shows the literal placeholder.`,
+        file: "manifest.json",
+        fix: `Add the ${missing.map((t) => `"${t.slice(6, -2)}"`).join(", ")} key${missing.length > 1 ? "s" : ""} to _locales/<default_locale>/messages.json, or use a plain string.`,
+      });
     }
   }
 
