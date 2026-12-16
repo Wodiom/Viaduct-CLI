@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, existsSync, realpathSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, posix } from "node:path";
 import type { Issue, Manifest, Platforms } from "../types.js";
 import { UNSUPPORTED_APIS, parseJsonc, resolveI18nStringStrict } from "../manifest/manifest.js";
 import { matchBalancedParen, rootLiteralsFromGetURL, importScriptsTargets } from "../runtime/shim.js";
@@ -209,7 +209,71 @@ const UA_CHROME_SNIFF_RE = /(?:(?<=\\b)|(?<![\w.-]))(?:Chrom(?:e|ium)\)?|Chrom\(
 // missing token means "not V8" there by design: Safari is simply not V8.
 const V8_VERSION_PROBE = "Edge\\/(\\d+)";
 const TIMER_RE = /(setTimeout|setInterval)\s*\(/;
-const BACKGROUND_FILE_RE = /(background|service[-_]?worker)/i;
+const IMPORT_SCRIPTS_RE = /\bimportScripts\s*\(/g;
+// A static ES import or re-export of a path (bare package names can't be files).
+const STATIC_IMPORT_RE = /(?:^|[;}\s])(?:import|export)\s*(?:[\w$*{}\s,]+?\s*from\s*)?["']((?:\.{1,2})?\/[^"'\n]+)["']/g;
+
+/**
+ * The manifest-relative paths of the extension's background code: the service
+ * worker, background.scripts and the scripts background.page loads, plus what
+ * those statically import (ES imports relative to the importing file;
+ * importScripts relative to the worker's directory, as the worker resolves it).
+ * File names say nothing reliable: a worker can be called main_compiled.js
+ * (or be a one-line loader that imports the real bundle) and a content script
+ * background-color.js.
+ */
+function backgroundScriptPaths(extPath: string, manifest: Manifest): Set<string> {
+  const files = new Set<string>();
+  const bg = manifest.background;
+  if (!bg || typeof bg !== "object") return files;
+  // Adds one script reference; returns its path when it is new.
+  const add = (ref: unknown, baseDir: string): string | undefined => {
+    if (typeof ref !== "string" || !ref || /^[a-z][a-z0-9+.-]*:/i.test(ref)) return undefined;
+    const path = ref.split(/[?#]/)[0];
+    const rel = posix.normalize(path.startsWith("/") ? path.slice(1) : posix.join(baseDir, path));
+    if (files.has(rel)) return undefined;
+    files.add(rel);
+    return rel;
+  };
+  const queue: string[] = [];
+  const push = (rel: string | undefined) => rel && queue.push(rel);
+  for (const s of Array.isArray(bg.scripts) ? bg.scripts : []) push(add(s, ""));
+  if (typeof bg.page === "string") {
+    const page = posix.normalize(bg.page.split(/[?#]/)[0].replace(/^\//, ""));
+    let html = "";
+    try {
+      html = readFileSync(join(extPath, page), "utf-8");
+    } catch {
+      // A missing page is reported with the other missing manifest references.
+    }
+    for (const m of html.matchAll(/<script\b[^>]*?\bsrc\s*=\s*["']?([^"'\s>]+)/gi)) push(add(m[1], posix.dirname(page)));
+  }
+  const sw = add(bg.service_worker, "");
+  push(sw);
+  const swDir = sw === undefined ? undefined : posix.dirname(sw);
+  for (let file; (file = queue.pop()) !== undefined; ) {
+    let src: string;
+    try {
+      src = readFileSync(join(extPath, file), "utf-8");
+    } catch {
+      continue;
+    }
+    for (const m of src.matchAll(STATIC_IMPORT_RE)) push(add(m[1], posix.dirname(file)));
+    // importScripts only exists in the worker and what it loads.
+    if (swDir === undefined) continue;
+    IMPORT_SCRIPTS_RE.lastIndex = 0;
+    for (let m; (m = IMPORT_SCRIPTS_RE.exec(src)); ) {
+      const open = m.index + m[0].length - 1;
+      const end = matchBalancedParen(src, open);
+      if (end < 0) break;
+      IMPORT_SCRIPTS_RE.lastIndex = end;
+      const argList = rootLiteralsFromGetURL(src.slice(open + 1, end - 1));
+      for (const literal of importScriptsTargets(src, m.index, argList).literals) push(add(literal, swDir));
+    }
+  }
+  return files;
+}
+
 // The Safari 18 port bug is specific to iframe ↔ content-script ports, reached
 // via tabs.connect(tabId, {frameId}). Plain runtime.onConnect for popup↔background
 // works fine in Safari, so don't warn on it (it fires on most extensions). Only
@@ -235,7 +299,7 @@ function registersBlockingRequestListener(content: string): boolean {
 // A __MSG_name__ token, spelled the way Chrome (and resolveI18nString) accept it.
 const MSG_TOKEN_RE = /__MSG_[A-Za-z0-9@][A-Za-z0-9_@]*?__/g;
 
-function scanJsContent(content: string, rel: string, issues: Issue[], isServiceWorker: boolean): void {
+function scanJsContent(content: string, rel: string, issues: Issue[], isServiceWorker: boolean, isBackground: boolean): void {
   const lineAt = makeLineResolver(content);
 
   const hits: Array<{ name: string; at: number; info: (typeof API_PATTERNS)[number]["info"] }> = [];
@@ -308,7 +372,7 @@ function scanJsContent(content: string, rel: string, issues: Issue[], isServiceW
     });
   }
 
-  if (BACKGROUND_FILE_RE.test(rel)) {
+  if (isBackground) {
     const m = TIMER_RE.exec(content);
     if (m) {
       issues.push({
@@ -619,6 +683,7 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
   const swRel = typeof manifest.background?.service_worker === "string"
     ? manifest.background.service_worker.replace(/^\.?\//, "")
     : undefined;
+  const backgroundFiles = backgroundScriptPaths(extPath, manifest);
 
   let faviconNoted = false;
   let extUrlNoted = false;
@@ -692,7 +757,8 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
     }
 
     if (isJs) {
-      scanJsContent(content, rel, issues, rel.split("\\").join("/") === swRel);
+      const relPosix = rel.split("\\").join("/");
+      scanJsContent(content, rel, issues, relPosix === swRel, backgroundFiles.has(relPosix));
       if (blockerCandidate && !blocksRequests) blocksRequests = registersBlockingRequestListener(content);
     }
   }
