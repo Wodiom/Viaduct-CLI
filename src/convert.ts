@@ -155,7 +155,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     info("Staging clean extension assets …");
     const droppedAssets = stageExtension(extPath, stageDir, collectReferencedPaths(manifest));
     for (const a of droppedAssets) {
-      warn(`Manifest-referenced asset not staged (broken/external symlink or copy error): ${a}. It will 404 in Safari.`);
+      warn(`Referenced asset not staged (broken/external symlink or copy error): ${a}. It will 404 in Safari.`);
     }
 
     // Safari's chrome.scripting is an immutable host slot — the shim can't add the
