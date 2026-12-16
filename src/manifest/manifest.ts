@@ -95,42 +95,71 @@ export function loadManifest(extPath: string): Manifest {
  * at load time; the converter needs the literal text to derive the app name /
  * bundle id / output dir (otherwise they become "__MSG_extName___Safari").
  * Lookup order: default_locale, English variants, then any locale present.
- * Message names are case-insensitive, matching Chrome. Returns the input
- * unchanged when it is not a __MSG_ reference; undefined when unresolvable.
+ * Message names are case-insensitive, matching Chrome. Like Chrome, a token can sit
+ * anywhere in the string ("__MSG_appName__ Beta"). Returns the input unchanged when
+ * it holds no __MSG_ reference; undefined when any reference is unresolvable.
  */
 export function resolveI18nString(value: string | undefined, extPath: string, defaultLocale?: string): string | undefined {
-  if (!value) return value;
-  const ref = /^__MSG_(.+?)__$/.exec(value);
-  if (!ref) return value;
-  const key = ref[1].toLowerCase();
+  if (!value || !value.includes("__MSG_")) return value;
   const localesDir = join(extPath, "_locales");
-  if (!existsSync(localesDir)) return undefined;
-  let available: string[] = [];
-  try {
-    available = readdirSync(localesDir);
-  } catch {
-    return undefined;
-  }
-  const preferred = [defaultLocale, "en", "en_US", "en_GB"].filter((l): l is string => !!l);
-  const seen = new Set<string>();
-  for (const loc of [...preferred, ...available]) {
-    if (seen.has(loc)) continue;
-    seen.add(loc);
-    const p = join(localesDir, loc, "messages.json");
-    if (!existsSync(p)) continue;
-    try {
-      const msgs = parseJsonc<Record<string, { message?: string }>>(readFileSync(p, "utf-8"));
-      for (const k of Object.keys(msgs)) {
-        if (k.toLowerCase() === key) {
-          const msg = msgs[k]?.message;
-          if (typeof msg === "string" && msg.trim()) return msg.trim();
-        }
+  let catalogs: Map<string, string>[] | undefined;
+  return substituteMessages(value, (key) => {
+    if (!catalogs) {
+      catalogs = [];
+      let available: string[] = [];
+      try {
+        available = readdirSync(localesDir);
+      } catch {
+        return undefined;
       }
-    } catch {
-      continue;
+      const preferred = [defaultLocale, "en", "en_US", "en_GB"].filter((l): l is string => !!l);
+      for (const loc of new Set([...preferred, ...available])) {
+        const msgs = readMessages(join(localesDir, loc, "messages.json"));
+        if (msgs) catalogs.push(msgs);
+      }
     }
+    for (const msgs of catalogs) {
+      const msg = msgs.get(key);
+      if (msg !== undefined) return msg;
+    }
+    return undefined;
+  });
+}
+
+// Chrome's message names are ASCII letters, digits, "_" and "@"; it ends a name at
+// the first "__", so a lazy match gives the same token boundaries.
+const MSG_TOKEN = /__MSG_([A-Za-z0-9@][A-Za-z0-9_@]*?)__/g;
+
+/**
+ * Replace every __MSG_name__ token in `value` via `lookup` (given the lowercased
+ * name). Undefined when any token has no message: Chrome refuses such a manifest
+ * rather than render a partial string.
+ */
+function substituteMessages(value: string, lookup: (key: string) => string | undefined): string | undefined {
+  let unresolved = false;
+  const out = value.replace(MSG_TOKEN, (_token, name: string) => {
+    const msg = lookup(name.toLowerCase());
+    if (msg === undefined) unresolved = true;
+    return msg ?? "";
+  });
+  return unresolved ? undefined : out;
+}
+
+/** A messages.json as lowercased name → trimmed non-empty message, or null when unreadable. */
+function readMessages(p: string): Map<string, string> | null {
+  if (!existsSync(p)) return null;
+  try {
+    const msgs = parseJsonc<Record<string, { message?: string }>>(readFileSync(p, "utf-8"));
+    const out = new Map<string, string>();
+    for (const k of Object.keys(msgs)) {
+      const msg = msgs[k]?.message;
+      const key = k.toLowerCase();
+      if (typeof msg === "string" && msg.trim() && !out.has(key)) out.set(key, msg.trim());
+    }
+    return out;
+  } catch {
+    return null;
   }
-  return undefined;
 }
 
 /**
@@ -145,27 +174,11 @@ export function resolveI18nString(value: string | undefined, extPath: string, de
  * human label (a real name beats a literal token), but not for correctness checking.
  */
 export function resolveI18nStringStrict(value: string | undefined, extPath: string, defaultLocale?: string): string | undefined {
-  if (!value) return value;
-  const ref = /^__MSG_(.+?)__$/.exec(value);
-  if (!ref) return value;
+  if (!value || !value.includes("__MSG_")) return value;
   // No default_locale declared → Chrome can't localize the manifest at all; the token
   // stays literal, so treat as unresolved.
-  if (!defaultLocale) return undefined;
-  const key = ref[1].toLowerCase();
-  const p = join(extPath, "_locales", defaultLocale, "messages.json");
-  if (!existsSync(p)) return undefined;
-  try {
-    const msgs = parseJsonc<Record<string, { message?: string }>>(readFileSync(p, "utf-8"));
-    for (const k of Object.keys(msgs)) {
-      if (k.toLowerCase() === key) {
-        const msg = msgs[k]?.message;
-        if (typeof msg === "string" && msg.trim()) return msg.trim();
-      }
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
+  const msgs = defaultLocale ? readMessages(join(extPath, "_locales", defaultLocale, "messages.json")) : null;
+  return substituteMessages(value, (key) => msgs?.get(key));
 }
 
 // Compatibility data tables live in compat-data.ts; imported for internal use
