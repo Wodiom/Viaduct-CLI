@@ -9224,9 +9224,18 @@ var __C2S_DEBUG__ = false;
   // Safari delivers no navigation events to the background page, so the page itself
   // reports its own same-document navigations and the background re-emits them in the
   // Chrome event shape. Runs only in a content script: an extension page navigating
-  // itself is not a browsing navigation and must not be reported as one.
+  // itself is not a browsing navigation and must not be reported as one. And only for an
+  // extension with the webNavigation permission, the same test that installs the
+  // receiving half: without it nothing consumes the report, and every page load would
+  // wake the background and hand the bundle's own onMessage listeners a stray message.
   if (typeof window !== "undefined" && typeof location !== "undefined"
-      && !/^(safari-web-extension|chrome-extension|moz-extension):$/.test(location.protocol)) {
+      && !/^(safari-web-extension|chrome-extension|moz-extension):$/.test(location.protocol)
+      && (function () {
+        try {
+          var mf = chrome.runtime.getManifest() || {};
+          return [].concat(mf.permissions || [], mf.optional_permissions || []).indexOf("webNavigation") >= 0;
+        } catch (e) { return false; }
+      })()) {
     try {
       // This half holds NO cross-navigation state. Safari re-injects content scripts on
       // some same-document navigations (measured on GitHub: every Turbo click re-ran this
