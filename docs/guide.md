@@ -307,7 +307,9 @@ single-extension flags and are rejected here.
                           from extension contexts. Exits 1 when anything failed. Builds
                           with --debug under bundle id com.viaduct.test.<app> (unless
                           --bundle-id), team-signed, and unregisters it afterwards.
-                          Never touches Safari itself; STP must not be running.
+                          Never quits or focuses Safari, but Safari sees the test build
+                          register: close Safari's Settings → Extensions first (Safari 27.3
+                          can crash there). STP must not be running.
     --test-url <url>      With --test, a page to open (repeatable; default https://example.com/)
     --force               Convert despite blocking errors
     --strict              Treat warnings as blocking too (CI gate). With --analyze,
