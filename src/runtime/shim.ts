@@ -1542,6 +1542,49 @@ export function rootLiteralsFromGetURL(argList: string): string {
  * return the resolvable string-literal targets (root-relative, existing on disk)
  * plus whether any call had a runtime-computed argument.
  */
+// webpack's worker chunk loader, minified or not:
+//   r.f.i=(t,n)=>{e[t]||importScripts(r.p+r.u(t))}
+//   __webpack_require__.f.i = (chunkId, promises) => { if(!installedChunks[chunkId]) { … importScripts(…) } }
+// The header has to sit just before the call; the installed-chunks map is the
+// object indexed by the chunk id between the two.
+const WEBPACK_LOADER_HEADER_RE = /\.\s*f\s*\.\s*i\s*=\s*(?:function\s*)?\(\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*\)\s*(?:=>\s*)?\{/g;
+
+/**
+ * The expression that replaces the importScripts call inside webpack's worker chunk
+ * loader, or null when the call isn't in one. The chunks are pre-registered as
+ * deferred tags that run after the worker's own script, so a chunk the worker asks
+ * for at top level (Bitwarden's WASM SDK, `o.e(719).then(o.bind(o, 719))`) isn't
+ * installed yet when the loader is called; returning without a promise made the
+ * require run first and throw on the missing module. Hand webpack a promise that
+ * settles once the tag has pushed the chunk, and fails like a chunk load error after
+ * 10 s for a chunk that was never pre-registered.
+ */
+function webpackChunkWait(src: string, callAt: number): string | null {
+  const from = Math.max(0, callAt - 400);
+  const before = src.slice(from, callAt);
+  let header: RegExpExecArray | null = null;
+  let m: RegExpExecArray | null;
+  WEBPACK_LOADER_HEADER_RE.lastIndex = 0;
+  while ((m = WEBPACK_LOADER_HEADER_RE.exec(before))) header = m;
+  if (!header) return null;
+  const [, id, promises] = header;
+  const body = before.slice(header.index + header[0].length);
+  // The call has to be inside the loader's body: a "}" that closes it first means
+  // the header belongs to some other code.
+  let depth = 0;
+  for (const c of body) {
+    if (c === "{") depth++;
+    else if (c === "}" && --depth < 0) return null;
+  }
+  const esc = id.replace(/\$/g, "\\$");
+  const installed = new RegExp(`([A-Za-z_$][\\w$]*)\\s*\\[\\s*${esc}\\s*\\]`).exec(body);
+  if (!installed) return null;
+  const map = installed[1];
+  return `${promises}.push(new Promise(function (ok, fail) { var waited = 0; (function check() { ` +
+    `if (${map}[${id}]) ok(); else if (++waited > 400) fail(new Error("Loading chunk " + ${id} + " failed: it isn't pre-registered in background.html")); ` +
+    `else setTimeout(check, 25); })(); })) /* importScripts hoisted to background.html; waits for the pre-registered chunk */`;
+}
+
 function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: string): { targets: string[]; dynamic: boolean } {
   const filePath = stagePath(dir, rootRel);
   if (!filePath) return { targets: [], dynamic: false };
@@ -1606,7 +1649,7 @@ function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: strin
       // Unresolved, or not a file → skip the tag; the no-op replacement still applies.
       if (isFile(target)) targets.push(fromRoot);
     }
-    out += src.slice(last, mm.index) + "void 0 /* importScripts hoisted to background.html */";
+    out += src.slice(last, mm.index) + (webpackChunkWait(src, mm.index) ?? "void 0 /* importScripts hoisted to background.html */");
     last = end;
     neutralized++;
     callOpenRe.lastIndex = end; // continue scanning after the full call
