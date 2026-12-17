@@ -1,7 +1,7 @@
 import { mkdtempSync, mkdirSync, rmSync, existsSync, realpathSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join, resolve, basename, sep } from "node:path";
+import { join, resolve, basename, dirname, sep } from "node:path";
 import type { ConvertOptions, ConvertResult, Issue } from "./types.js";
 import { extractExtension } from "./input/extract.js";
 import { loadManifest, analyzeManifest, transformManifest, writeManifest, resolveI18nString, collectReferencedPaths, raiseMinVersionForMainWorld, MAIN_WORLD_MIN_SAFARI_VERSION, dropEmptyReservedCommands } from "./manifest/manifest.js";
@@ -126,7 +126,21 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     // input (stageExtension recreates stageDir fresh; --clean wipes outputDir);
     // and `cd my-ext && viaduct .` puts stageDir inside the source, which cpSync
     // rejects with a raw ERR_FS_CP_EINVAL. Fail with an actionable message instead.
-    const realOrSelf = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
+    // An output dir that doesn't exist yet has no real path of its own; resolve its
+    // nearest existing ancestor instead, or an input reached through a symlinked
+    // parent (/tmp is /private/tmp) never matches it and staging, which copies from
+    // the input's real path, copies the extension into itself without end.
+    const realOrSelf = (p: string) => {
+      let head = resolve(p);
+      let tail = "";
+      for (;;) {
+        try { return join(realpathSync(head), tail); } catch {}
+        const up = dirname(head);
+        if (up === head) return resolve(p);
+        tail = join(basename(head), tail);
+        head = up;
+      }
+    };
     const realExt = realOrSelf(extPath);
     const realOut = realOrSelf(outputDir);
     const isInside = (child: string, parent: string) => child === parent || child.startsWith(parent + sep);
