@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync, mkdtempSync, writeFileSync, cpSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as shim from "../dist/runtime/shim.js";
 import * as oauthBridge from "../dist/runtime/oauth-bridge.js";
@@ -22,10 +24,25 @@ test("package.json keeps the contract", () => {
   assert.equal(pkg.engines.node, ">=18.11");
 });
 
+// Pack a copy without its scripts: npm 10 runs `prepare` on `pack --dry-run` even
+// with --ignore-scripts, and that rebuild deletes dist/ under every test file
+// running alongside this one.
+function packedPaths() {
+  const dir = mkdtempSync(join(tmpdir(), "viaduct-pack-"));
+  try {
+    const { scripts, ...manifest } = pkg;
+    writeFileSync(join(dir, "package.json"), JSON.stringify(manifest));
+    for (const f of pkg.files) cpSync(join(ROOT, f), join(dir, f), { recursive: true });
+    // npm 10 and 11 print an array of packages, npm 12 an object keyed by name.
+    const [packed] = Object.values(JSON.parse(execFileSync("npm", ["pack", "--dry-run", "--json"], { cwd: dir, encoding: "utf8" })));
+    return packed.files.map((f) => f.path);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 test("the tarball carries everything a conversion loads", () => {
-  // npm 11 prints an array of packages, npm 12 an object keyed by name.
-  const [packed] = Object.values(JSON.parse(execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: ROOT, encoding: "utf8" })));
-  const paths = packed.files.map((f) => f.path);
+  const paths = packedPaths();
   // Every file read through RUNTIME_DIR or TEMPLATE_DIR at conversion time.
   const assets = [
     "dist/cli.js",
