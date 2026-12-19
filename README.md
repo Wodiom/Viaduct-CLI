@@ -6,7 +6,7 @@ A macOS command-line tool that converts a Chrome extension into a working Safari
 
 <img src="https://raw.githubusercontent.com/Wodiom/Viaduct-CLI/main/.github/media/poster.png" alt="Viaduct CLI: the word viaduct with a terminal cursor, above the line: Port your Chrome extension to Safari, in one command" width="760">
 
-[Install](#install) · [Website](https://wodiom.com/viaduct-cli/) · [Docs](https://wodiom.com/viaduct-cli/docs/)
+[Install](#install) · [Website](https://wodiom.com/viaduct-cli/?utm_source=github&utm_medium=readme&utm_campaign=viaduct-cli) · [Docs](https://wodiom.com/viaduct-cli/docs/?utm_source=github&utm_medium=readme&utm_campaign=viaduct-cli)
 
 [![macOS](https://img.shields.io/badge/macOS-Xcode%20required-555?logo=apple)](#requirements)
 [![npm](https://img.shields.io/npm/v/@wodiom/viaduct?label=npm)](https://www.npmjs.com/package/@wodiom/viaduct)
