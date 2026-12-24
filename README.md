@@ -144,12 +144,14 @@ has an example workflow.
 
 ## Tested extensions
 
-Dark Reader, Claude in Chrome, and TWP (Translate Web Pages) are verified working
-on the current build. Cloaked gets as far as a real sign-in window, which is
-where testing stopped for want of an account. Grammarly, LastPass, and several
-others were verified in an earlier round and are due a re-check. The wiki keeps
-the full list, including what was actually exercised in Safari and what is still
-untested: [Tested Extensions][tested].
+Dark Reader and TWP (Translate Web Pages) are verified working on the current
+build. Claude in Chrome worked for a while and no longer does: its panel is now
+a claude.ai page, which can't sign in from a Safari extension. Cloaked gets as
+far as a real sign-in window, which is where testing stopped for want of an
+account. Grammarly, LastPass, and several others were verified in an earlier
+round and are due a re-check. The wiki keeps the full list, including what was
+actually exercised in Safari and what is still untested:
+[Tested Extensions][tested].
 
 [tested]: https://github.com/Wodiom/Viaduct-CLI/wiki/Tested-Extensions
 
