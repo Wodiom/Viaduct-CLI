@@ -94,8 +94,9 @@ export function classifyChanges(before: Snapshot, after: Snapshot): ChangeSet {
  * - --temp-load: Safari reads the staged folder itself, so a restage is enough.
  * - --no-build: the generated project references the staged files in place, so a
  *   content edit only needs a restage; a structural one regenerates the project,
- *   which lists the staged top-level entries one by one. With --ci the project
- *   holds its own copies, so every change regenerates it.
+ *   which lists the staged top-level entries one by one. So does a content edit that
+ *   turns out to change a value the project carries (ConvertResult.projectInputs).
+ *   With --ci the project holds its own copies, so every change regenerates it.
  * - a build: the appex carries copies of the staged files, so every change is a
  *   rebuild (and a reinstall with --install). The packager step a content edit
  *   could skip costs a few seconds of a build that takes far longer.
@@ -221,6 +222,7 @@ export function watchExtension({ convertOptions, initial, before }: WatchOptions
 
   let outputRel: string | undefined;
   let stagedPath = initial?.stagedPath;
+  let projectInputs = initial?.projectInputs;
   const updateOutputRel = (staged: string | undefined) => {
     if (!staged) return;
     const out = realOrSelf(join(staged, ".."));
@@ -253,8 +255,9 @@ export function watchExtension({ convertOptions, initial, before }: WatchOptions
         // polyfill) that the project doesn't list yet; regenerate it then.
         const before = topLevelEntries(stagedPath);
         result = await convert({ ...rerun, stageOnly: true });
-        if (result.success && topLevelEntries(result.stagedPath) !== before) {
-          info("The staged extension has new top-level entries; regenerating the Xcode project …");
+        const newEntries = topLevelEntries(result.stagedPath) !== before;
+        if (result.success && (newEntries || result.projectInputs !== projectInputs)) {
+          info(`${newEntries ? "The staged extension has new top-level entries" : "The app's name or its backend hosts changed"}; regenerating the Xcode project …`);
           action = "reconvert";
           result = await convert(rerun);
         }
@@ -268,6 +271,7 @@ export function watchExtension({ convertOptions, initial, before }: WatchOptions
       baseline = now;
       pinOutput(result);
       stagedPath = result.stagedPath ?? stagedPath;
+      projectInputs = result.projectInputs;
       updateOutputRel(stagedPath);
       ok(`${action === "restage" ? "Restaged" : "Re-converted"} in ${seconds(started)}. ${nextStep(rerun, result)}`);
     } else {

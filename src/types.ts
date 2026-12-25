@@ -166,6 +166,10 @@ export interface ConvertResult {
   manifestVersion: number;
   issues: Issue[];
   stagedPath?: string;
+  /** The values derived from the extension's files that the Xcode project carries
+   *  itself, instead of referencing the staged file: its name and the native proxy's
+   *  hosts. --watch regenerates the project when an edit changes it. */
+  projectInputs?: string;
   zipPath?: string;
   xcodeProject?: string;
   appPath?: string;

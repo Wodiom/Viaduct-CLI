@@ -267,6 +267,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     // the native proxy, so their hosts join both allowlists.
     const staticHeaders = opts.generateShim ? collectStaticHeaderRules(stageDir, manifest) : { rulesets: [], proxyHosts: [] };
     const proxyHosts = [...new Set([...deriveProxyHosts(manifest), ...staticHeaders.proxyHosts])];
+    result.projectInputs = JSON.stringify([appName, proxyHosts]);
 
     let shimFile: string | undefined;
     let polyfillFile: string | undefined;
