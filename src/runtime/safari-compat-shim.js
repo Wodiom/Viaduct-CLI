@@ -5349,12 +5349,24 @@ var __C2S_DEBUG__ = false;
           return { b64: btoa(s), size: bytes.length, mime: mime };
         } catch (e) { return null; }
       };
-      var hostDownload = function (url, filename, conflictAction) {
+      // The request Chrome makes for a download: the caller's method, headers and body,
+      // with the site's cookies. A server open to any origin refuses a request with
+      // cookies, so a plain one follows, unless that would post twice.
+      var fetchDownload = function (url, opts) {
+        if (/^blob:/i.test(url)) return fetch(url);
+        var init = { method: opts.method || "GET" };
+        if (Array.isArray(opts.headers)) init.headers = opts.headers.map(function (h) { return [h.name, h.value]; });
+        if (isPost(opts) && opts.body != null) init.body = opts.body;
+        var withCookies = fetch(url, Object.assign({ credentials: "include" }, init));
+        return isPost(opts) ? withCookies : withCookies.catch(function () { return fetch(url, init); });
+      };
+      var isPost = function (opts) { return String(opts.method || "GET").toUpperCase() === "POST"; };
+      var hostDownload = function (url, filename, opts) {
         var rt = chrome.runtime;
         if (!rt || typeof rt.sendNativeMessage !== "function" || typeof fetch !== "function") return Promise.resolve(null);
         var bytesP = /^data:/i.test(url)
           ? Promise.resolve(readDataUrl(url)).then(function (d) { if (!d) throw new Error("undecodable data: URL"); return d; })
-          : fetch(url).then(function (r) {
+          : Promise.resolve().then(function () { return fetchDownload(url, opts); }).then(function (r) {
               if (!r.ok && !/^blob:/i.test(url)) throw new Error("status " + r.status);
               return r.blob();
             }).then(function (b) {
@@ -5366,7 +5378,7 @@ var __C2S_DEBUG__ = false;
               });
             });
         return bytesP.then(function (payload) {
-          var env = { __c2sDownload: 1, filename: filename, base64: payload.b64, conflictAction: conflictAction || "uniquify" };
+          var env = { __c2sDownload: 1, filename: filename, base64: payload.b64, conflictAction: opts.conflictAction || "uniquify" };
           var p;
           try { p = rt.sendNativeMessage("application.id", env); } catch (e) { return null; }
           return Promise.resolve(p).then(function (reply) {
@@ -5389,12 +5401,15 @@ var __C2S_DEBUG__ = false;
           };
           items.push(item);
           dlCreated._emit(shallow(item));
+          var failed = false;
           var complete = function () {
             // Bail if the caller already canceled/paused this download — otherwise
             // we'd resurrect an interrupted item and emit a bogus transition.
             if (item.state !== "in_progress") return;
-            item.state = "complete"; item.endTime = nowIso();
-            dlChanged._emit({ id: id, state: { previous: "in_progress", current: "complete" } });
+            item.state = failed ? "interrupted" : "complete"; item.endTime = nowIso();
+            var delta = { id: id, state: { previous: "in_progress", current: item.state } };
+            if (failed) { item.error = "NETWORK_FAILED"; delta.error = { current: item.error }; }
+            dlChanged._emit(delta);
           };
           var legacy = function () {
             // No handler: navigate so WebKit's downloader takes over. blob:/data: go
@@ -5418,7 +5433,9 @@ var __C2S_DEBUG__ = false;
             // the callback. ~350ms is enough for WebKit to take over the blob.
             return wentViaBlob ? 350 : 0;
           };
-          var settled = hostDownload(url, fname, opts.conflictAction).then(function (saved) {
+          var settled = hostDownload(url, fname, opts).then(function (saved) {
+            // A navigation can't post: it would save whatever a bare GET answers.
+            if (!saved && isPost(opts)) { failed = true; return 0; }
             if (!saved) return legacy();
             item.filename = saved.path || saved.filename || item.filename;
             item.fileSize = item.totalBytes = item.bytesReceived = saved.size || 0;
