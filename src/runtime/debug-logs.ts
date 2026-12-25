@@ -35,6 +35,14 @@ function normalize(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
+/** The names that mean exactly one storage dir: the extension's bundle id, its app's,
+ *  and that id's last part, which is the app name in viaduct's default ids. */
+function exactNames(dir: string): string[] {
+  const extensionId = basename(dir).replace(/ \([^()]*\)$/, "");
+  const appId = extensionId.replace(/\.Extension$/, "");
+  return [extensionId, appId, appId.slice(appId.lastIndexOf(".") + 1)].map(normalize);
+}
+
 function storageDirs(baseDir: string): string[] {
   let names: string[];
   try {
@@ -74,7 +82,9 @@ export function readDebugLog(
     throw new Error(`No Safari web-extension storage found under ${bases.join(" or ")} — is a converted extension installed and enabled?`);
   }
   const q = normalize(query);
-  const matches = q ? dirs.filter((d) => normalize(basename(d)).includes(q)) : [];
+  // "com.viaduct.Foo" is also part of "com.viaduct.FooBar"; the exact one is meant.
+  const exact = q ? dirs.filter((d) => exactNames(d).includes(q)) : [];
+  const matches = exact.length > 0 || !q ? exact : dirs.filter((d) => normalize(basename(d)).includes(q));
   if (matches.length === 0) {
     throw new Error(`No installed extension matches "${query}". Extensions with storage on disk:\n  ${dirs.join("\n  ")}`);
   }
