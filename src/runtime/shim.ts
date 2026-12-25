@@ -7,7 +7,7 @@ import { TEMPLATE_DIR, RUNTIME_DIR } from "../paths.js";
 import { resolveI18nString } from "../manifest/manifest.js";
 import { walkScripts } from "../input/stage.js";
 import { importScriptsCalls, resolveScriptRef } from "./background-files.js";
-import { isWordChar, matchBalancedParen, walkCode } from "./js-source.js";
+import { isWordChar, matchBalancedParen, matchesInCode, walkCode } from "./js-source.js";
 import { warn } from "../util.js";
 
 export const SHIM_FILENAME = "safari-compat-shim.js";
@@ -578,21 +578,16 @@ export function injectPopupSizing(dir: string, popupFile: string, fullHeight = f
   writeFileSync(file, html, "utf-8");
 }
 
+const MODULE_SYNTAX_RE =
+  /(?<![\w$.])(?:import\s*(?:\.\s*meta\b|["'`{*])|import\s+[\w$]+\s*(?:,\s*[{*]|from\b)|export\s*(?:default\b|[{*]|(?:const|let|var|function|class|async)\b))/g;
+
 /**
  * True when a converted service-worker bundle genuinely needs ES-module loading: it
- * uses top-level `import`/`export` statements or `import.meta`. Dynamic `import()` is
- * legal in a classic script and does NOT count. Source is usually minified, so match
- * only at source start or right after `;`/`}`/newline — keeps identifiers and string
- * contents ("important", "reportExport") from false-positiving. The end of a block
- * comment counts as a start too: bundlers emit a license banner and the first import
- * on one line (`/*! @license MIT *\/import{a}from"./a.js"`).
+ * uses `import`/`export` statements or `import.meta`. Dynamic `import()` is legal in a
+ * classic script and does NOT count, nor does an example in a comment or a string.
  */
 function swNeedsModule(src: string): boolean {
-  if (/\bimport\s*\.\s*meta\b/.test(src)) return true;
-  if (/(^|[;}\n]|\*\/)\s*import\s*["'`{*]/.test(src)) return true;
-  if (/(^|[;}\n]|\*\/)\s*import\s+[\w$]+\s*(?:,\s*[{*]|from\b)/.test(src)) return true;
-  if (/(^|[;}\n]|\*\/)\s*export\s*(?:default\b|[{*]|(?:const|let|var|function|class|async)\b)/.test(src)) return true;
-  return false;
+  return matchesInCode(src, MODULE_SYNTAX_RE).length > 0;
 }
 
 /**
