@@ -8220,6 +8220,16 @@ var __C2S_DEBUG__ = false;
       // that answers (sync sendResponse, returned Promise, or `return true` + async
       // sendResponse) writes the response. Contexts with no answering listener stay
       // silent so they can't race a real responder to an undefined reply.
+      // Whether the message has somewhere to go. The listeners viaduct's own scripts
+      // register at boot don't count for the extension's messages: handing those out
+      // before the bundle's listener exists would use them up unheard.
+      function hasReceiver(msg) {
+        var own = isInternalMessage(msg) || !!(msg && (msg.__bridge === true || msg.__bridgePing === true));
+        for (var i = 0; i < listeners.length; i++) {
+          if (own ? reachesListener(listeners[i], msg) : !listeners[i].__c2sInternal) return true;
+        }
+        return false;
+      }
       function dispatch(rec) {
         if (processed[rec.id]) return;
         // Stale request (sender long gone): never run the handler — dispatching an old
@@ -8233,7 +8243,7 @@ var __C2S_DEBUG__ = false;
         }
         // No listener registered yet (shim runs before the app's bg bundle): leave the
         // request in storage for a later scan once listeners exist.
-        if (listeners.length === 0) return;
+        if (!hasReceiver(rec.msg)) return;
         processed[rec.id] = true;
         var responded = false, beat = null;
         var sr = function (resp) {
