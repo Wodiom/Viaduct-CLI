@@ -350,6 +350,14 @@ var __C2S_DEBUG__ = false;
   var __c2sUid = 0;
   function uid(prefix) { return (prefix || "") + Date.now() + "-" + (++__c2sUid); }
 
+  // chrome.storage takes a copy of what it is given at the moment of the call, so a value
+  // the shim keeps, or passes on later, must not follow the caller's later edits.
+  function cloneValue(v) {
+    if (v == null || typeof v !== "object") return v;
+    try { return typeof structuredClone === "function" ? structuredClone(v) : JSON.parse(JSON.stringify(v)); }
+    catch (e) { try { return JSON.parse(JSON.stringify(v)); } catch (e2) { return v; } }
+  }
+
   // Popover open/closed flag, shared between the bg (sidePanel.open toggle) and the
   // popover doc (marks open on load / closed on pagehide). Kept in storage.session so
   // it survives the bg service worker suspending between shortcut presses (a module
@@ -1740,17 +1748,42 @@ var __C2S_DEBUG__ = false;
           } catch (e) { reject(e); }
         });
       };
+      // clear() is a read and then a remove, and Chrome runs one context's calls in the
+      // order they were made: in `clear(); set(defaults)` the set must not land between
+      // the two, where the remove would delete what it wrote. So while a clear is under
+      // way, every later call on the area waits here and runs, in order, once it is done.
+      var held = null;
+      var inOrder = function (run) {
+        if (!held) return run();
+        return new Promise(function (resolve, reject) {
+          held.push(function () { try { resolve(inOrder(run)); } catch (e) { reject(e); } });
+        });
+      };
+      var release = function () { var q = held; held = null; for (var i = 0; i < q.length; i++) q[i](); };
+      var ordered = function (orig) {
+        return function () {
+          if (!held) return orig.apply(area, arguments);
+          var a = [].slice.call(arguments);
+          if (typeof a[0] === "object") a[0] = cloneValue(a[0]);
+          var p = inOrder(function () { return orig.apply(area, a); });
+          return typeof a[a.length - 1] === "function" ? undefined : p;
+        };
+      };
       var get = function () {
         var a = [].slice.call(arguments);
         var cb = typeof a[a.length - 1] === "function" ? a.pop() : null;
         if (a.length && a[0] != null) { if (cb) a.push(cb); return nGet.apply(area, a); }
         return settle(readAll().then(withoutInternalKeys), cb);
       };
-      if (!installOverride(area, "get", get)) return;
+      if (!installOverride(area, "get", ordered(get))) return;
       c2sUnfilteredGets.push([area, nGet]);
       if (typeof nRemove === "function") {
-        installOverride(area, "clear", function (cb) {
-          return settle(readAll().then(function (all) {
+        ["set", "remove", "getBytesInUse"].forEach(function (name) {
+          if (typeof area[name] === "function") installOverride(area, name, ordered(area[name]));
+        });
+        var clearNow = function () {
+          held = [];
+          return readAll().then(function (all) {
             var ks = [];
             for (var k in all) if (!isInternalKey(k)) ks.push(k);
             if (!ks.length) return;
@@ -1765,8 +1798,9 @@ var __C2S_DEBUG__ = false;
                 if (r && typeof r.then === "function") r.then(fin, function (e) { if (!done) { done = true; reject(e); } });
               } catch (e) { reject(e); }
             });
-          }).then(function () {}), typeof cb === "function" ? cb : null);
-        });
+          }).then(release, function (e) { release(); throw e; });
+        };
+        installOverride(area, "clear", function (cb) { return settle(inOrder(clearNow), typeof cb === "function" ? cb : null); });
       }
       var ev = stg.onChanged;
       if (!ev || typeof ev.addListener !== "function") return;
@@ -4981,21 +5015,15 @@ var __C2S_DEBUG__ = false;
     // semantics (string | array | object-with-defaults | null = everything).
     if (stg && !stg.session) {
       var sessMem = Object.create(null);
-      // Real chrome.storage.session structured-clones values in and out, so a caller
-      // that mutates an object it set (or one it got back) never touches the store.
-      // Without this the in-memory map handed out live references → phantom writes in
-      // any extension caching nested object state in session storage (common in MV3).
-      var sessClone = function (v) {
-        if (v == null || typeof v !== "object") return v;
-        try { return typeof structuredClone === "function" ? structuredClone(v) : JSON.parse(JSON.stringify(v)); }
-        catch (e) { try { return JSON.parse(JSON.stringify(v)); } catch (e2) { return v; } }
-      };
+      // Values are cloned in and out, as Chrome does. Without this the in-memory map
+      // handed out live references → phantom writes in any extension caching nested
+      // object state in session storage (common in MV3).
       var sessGet = function (keys) {
         var out = {};
-        if (keys == null) { for (var k in sessMem) out[k] = sessClone(sessMem[k]); return out; }
+        if (keys == null) { for (var k in sessMem) out[k] = cloneValue(sessMem[k]); return out; }
         if (typeof keys === "string") keys = [keys];
-        if (Array.isArray(keys)) { for (var i = 0; i < keys.length; i++) { if (keys[i] in sessMem) out[keys[i]] = sessClone(sessMem[keys[i]]); } return out; }
-        for (var d in keys) out[d] = (d in sessMem) ? sessClone(sessMem[d]) : keys[d];
+        if (Array.isArray(keys)) { for (var i = 0; i < keys.length; i++) { if (keys[i] in sessMem) out[keys[i]] = cloneValue(sessMem[keys[i]]); } return out; }
+        for (var d in keys) out[d] = (d in sessMem) ? cloneValue(sessMem[d]) : keys[d];
         return out;
       };
       // Real onChanged event so session-driven reactive UI (popup re-reads when the SW
@@ -5015,10 +5043,10 @@ var __C2S_DEBUG__ = false;
         set: function (items, cb) {
           var changes = {};
           for (var k in items) {
-            var nv = sessClone(items[k]);
+            var nv = cloneValue(items[k]);
             // Chrome omits oldValue entirely for a newly-created key; an explicit
             // `oldValue: undefined` trips `'oldValue' in change` checks.
-            if (!sameJson(sessMem[k], nv)) { var __ch = { newValue: sessClone(nv) }; if (k in sessMem) __ch.oldValue = sessClone(sessMem[k]); changes[k] = __ch; }
+            if (!sameJson(sessMem[k], nv)) { var __ch = { newValue: cloneValue(nv) }; if (k in sessMem) __ch.oldValue = cloneValue(sessMem[k]); changes[k] = __ch; }
             sessMem[k] = nv;
           }
           sessEmit(changes);
@@ -5027,13 +5055,13 @@ var __C2S_DEBUG__ = false;
         remove: function (keys, cb) {
           if (typeof keys === "string") keys = [keys];
           var changes = {};
-          if (Array.isArray(keys)) { for (var i = 0; i < keys.length; i++) { var rk = keys[i]; if (rk in sessMem) { changes[rk] = { oldValue: sessClone(sessMem[rk]) }; delete sessMem[rk]; } } }
+          if (Array.isArray(keys)) { for (var i = 0; i < keys.length; i++) { var rk = keys[i]; if (rk in sessMem) { changes[rk] = { oldValue: cloneValue(sessMem[rk]) }; delete sessMem[rk]; } } }
           sessEmit(changes);
           return dual(undefined, cb);
         },
         clear: function (cb) {
           var changes = {};
-          for (var ck in sessMem) changes[ck] = { oldValue: sessClone(sessMem[ck]) };
+          for (var ck in sessMem) changes[ck] = { oldValue: cloneValue(sessMem[ck]) };
           sessMem = Object.create(null);
           sessEmit(changes);
           return dual(undefined, cb);

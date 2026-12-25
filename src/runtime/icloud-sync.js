@@ -295,10 +295,11 @@
       if (!placed) { dbg("[c2s] iCloud sync: could not install the sync area"); return; }
 
       // The replica lives in storage.local, so keep it out of what the extension sees
-      // there: get(null) leaves it out, clear() leaves it in place (Chrome's
-      // local.clear() never touches sync data, and here a wiped replica would read as
-      // "the user deleted everything" and be pushed to every device), and
-      // storage.onChanged reports replica writes as area "sync" with the real keys.
+      // there: get(null) leaves it out, and storage.onChanged reports replica writes as
+      // area "sync" with the real keys. The shim's local.clear() removes only what
+      // get(null) shows, so it leaves the replica in place too: Chrome's never touches
+      // sync data, and a wiped replica would read here as "the user deleted everything"
+      // and be pushed to every device.
       installOverride(localArea, "get", function () {
         var a = [].slice.call(arguments);
         var cb = typeof a[a.length - 1] === "function" ? a[a.length - 1] : null;
@@ -316,13 +317,6 @@
         });
         return undefined;
       });
-      installOverride(localArea, "clear", dual(function () {
-        return readRaw().then(function (raw) {
-          var ks = [];
-          for (var k in raw) if (k.indexOf(RESERVED) !== 0) ks.push(k);
-          return ks.length ? lcall(nRemove, [ks]) : undefined;
-        }).then(noop);
-      }));
 
       function onNative(changes, areaName) {
         if (areaName !== "local" || !changes) return;
