@@ -9162,8 +9162,9 @@ var __C2S_DEBUG__ = false;
       var msg = { __c2sProxy: true, url: url, method: method || "GET", headers: headers || {}, body: payload.body || null, cookie: cookie || "" };
       if (payload.bodyB64) {
         msg.bodyB64 = payload.bodyB64;
-        // The browser derives this one from the body (a FormData boundary, a Blob's type).
-        if (payload.type && !msg.headers["content-type"]) msg.headers["content-type"] = payload.type;
+        // The browser derives this one from the body (a FormData boundary, a Blob's type)
+        // and sends none for bare bytes, which URLSession would label a urlencoded form.
+        if (!msg.headers["content-type"]) msg.headers["content-type"] = payload.type || "application/octet-stream";
       }
       return sendToHost(msg).then(function (r) {
         if (!r || r.error) throw new Error((r && r.error) || "native host: empty reply");

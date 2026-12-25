@@ -58,7 +58,7 @@ test("ArrayBuffer, typed array, DataView and Blob bodies reach the host byte for
     assert.equal(hostCalls.length, 1);
     assert.equal(hostCalls[0].body, null);
     assert.deepEqual(decoded(hostCalls[0]), BYTES, body.constructor.name);
-    assert.equal(hostCalls[0].headers["content-type"], body instanceof Blob ? "image/png" : undefined);
+    assert.equal(hostCalls[0].headers["content-type"], body instanceof Blob ? "image/png" : "application/octet-stream");
   }
 });
 
