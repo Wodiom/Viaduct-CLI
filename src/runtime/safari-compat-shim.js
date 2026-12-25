@@ -7571,9 +7571,7 @@ var __C2S_DEBUG__ = false;
     var dnrDual = function (p, cb) {
       if (typeof cb !== "function") return p;
       p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (e) {
-        setLastErr({ message: String((e && e.message) || e) });
-        try { cb(); } catch (e2) {}
-        setLastErr(null);
+        callbackWithError(String((e && e.message) || e), cb);
       });
     };
     // Safari can't turn off a single static rule. Remember which ones the extension

@@ -20,7 +20,7 @@ function boot({ permissions = true } = {}) {
     sendNativeMessage: (_app, env) => Promise.resolve(env?.op === "once" || env?.op === "post" ? { error: "native host 'com.x' not found" } : {}),
   };
   Object.defineProperty(runtime, "lastError", { get: () => lastError, set() {}, configurable: false });
-  const chrome = { runtime };
+  const chrome = { runtime, declarativeNetRequest: { getDynamicRules: () => Promise.reject(new Error("rule store is gone")) } };
   if (permissions) {
     chrome.permissions = {
       contains: () => Promise.resolve(false),
@@ -47,6 +47,7 @@ test("a failure in an emulated API reaches the callback as lastError", async () 
   const { chrome, removed } = boot();
   const failing = {
     "Can't find bookmark for id.": (cb) => chrome.bookmarks.remove("999", cb),
+    "rule store is gone": (cb) => chrome.declarativeNetRequest.getDynamicRules(cb),
     "No script with id: nope": (cb) => chrome.userScripts.update([{ id: "nope" }], cb),
     "native host 'com.x' not found": (cb) => chrome.runtime.__viaductSendNativeMessage("com.x", {}, cb),
   };
