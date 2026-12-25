@@ -70,7 +70,9 @@ async function bootPair() {
   return { bg, off };
 }
 
-const tick = () => new Promise((r) => setTimeout(r, 5));
+// A reply takes a timer each way, set one after the other, so wait in steps: a single
+// longer timer can fire before the second is even queued on a busy machine.
+const tick = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 1)); };
 
 test("a port from the background reaches its offscreen document's onConnect", async () => {
   const { bg, off } = await bootPair();
