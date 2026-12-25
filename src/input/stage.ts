@@ -54,6 +54,9 @@ const isExcludedPath = (rel: string, isDirectory = false): boolean =>
 // file they name is kept. Files kept this way are scanned too, so a kept ES module's
 // own imports come along.
 //
+// Symlinks are the other thing staging leaves out, whatever their name, and a file only
+// reachable through one goes the same way: it is kept if the extension names it.
+//
 // Literal matching, not a parser: HTML src/href, string-literal importScripts,
 // import/export specifiers, getURL/fetch/import() with a literal argument, CSS url()
 // and @import. A computed path is missed. A false match only keeps a file that exists
@@ -99,7 +102,11 @@ function refCandidates(fromRel: string, ref: string): string[] {
   return out;
 }
 
-/** Excluded-by-name files that the extension's own pages, scripts or stylesheets reference. */
+/**
+ * Files staging leaves out, by name or because a symlink leads to them, that the
+ * extension's own pages, scripts or stylesheets reference. Includes a symlink whose
+ * target is gone, for the caller to report. `root` must be a real path.
+ */
 function referencedExcludedPaths(root: string, keep: Set<string>): string[] {
   const scanned = (rel: string) => SCANNED_EXTS.includes(posix.extname(rel).toLowerCase());
   const queue: string[] = [];
@@ -122,8 +129,14 @@ function referencedExcludedPaths(root: string, keep: Set<string>): string[] {
     try { text = readFileSync(join(root, rel), "utf-8"); } catch { continue; }
     for (const ref of literalRefs(text, posix.extname(rel).toLowerCase())) {
       for (const c of refCandidates(rel, ref)) {
-        if (found.has(c) || keep.has(c) || !isExcludedPath(c)) continue;
-        try { if (!statSync(join(root, c)).isFile()) continue; } catch { continue; }
+        if (found.has(c) || keep.has(c)) continue;
+        const file = join(root, c);
+        try {
+          if (!statSync(file).isFile()) continue;
+          if (!isExcludedPath(c) && realpathSync(file) === file) continue;
+        } catch {
+          try { if (!lstatSync(file).isSymbolicLink()) continue; } catch { continue; }
+        }
         found.add(c);
         if (scanned(c)) queue.push(c);
       }
