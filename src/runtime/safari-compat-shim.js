@@ -8082,9 +8082,10 @@ var __C2S_DEBUG__ = false;
       } catch (e) { return false; }
     }
 
-    // Minimal WebSocket implementation over the broker relay. EventTarget-backed so
-    // both on* handlers and addEventListener (apps use either) work.
-    function TunnelWS(url) {
+    // What both emulated sockets share: an EventTarget with a WebSocket's members. Each
+    // on* handler is a real listener, so it runs during the dispatch, with event.target
+    // set, in the order it was added among the others.
+    function socketBase(url) {
       var self = new EventTarget();
       self.url = String(url);
       self.readyState = 0; // CONNECTING
@@ -8092,14 +8093,31 @@ var __C2S_DEBUG__ = false;
       self.protocol = "";
       self.extensions = "";
       self.binaryType = "blob";
-      self.onopen = null; self.onmessage = null; self.onerror = null; self.onclose = null;
       self.CONNECTING = 0; self.OPEN = 1; self.CLOSING = 2; self.CLOSED = 3;
+      ["open", "message", "error", "close"].forEach(function (type) {
+        var handler = null, run = function (ev) { return handler.call(self, ev); };
+        Object.defineProperty(self, "on" + type, {
+          get: function () { return handler; },
+          set: function (fn) {
+            var had = handler;
+            handler = typeof fn === "function" ? fn : null;
+            if (handler && !had) self.addEventListener(type, run);
+            else if (!handler && had) self.removeEventListener(type, run);
+          },
+          enumerable: true, configurable: true,
+        });
+      });
+      // For `instanceof WebSocket`. Last: the own members above have to exist already,
+      // since assigning to the prototype's getters does nothing.
+      try { Object.setPrototypeOf(self, Native.prototype); } catch (e) {}
+      return self;
+    }
+
+    // Minimal WebSocket implementation over the broker relay.
+    function TunnelWS(url) {
+      var self = socketBase(url);
       var id = uid("ws-"), openFired = false, closedFired = false, queued = [], pollT = null, chunks = {};
-      function fire(type, ev) {
-        var h = self["on" + type];
-        if (typeof h === "function") { try { h.call(self, ev); } catch (e) {} }
-        try { self.dispatchEvent(ev); } catch (e) {}
-      }
+      function fire(type, ev) { try { self.dispatchEvent(ev); } catch (e) {} }
       function rawSend(data) {
         var env = { op: "wssend", wsId: id };
         if (typeof data === "string") { env.kind = "text"; env.text = data; }
@@ -8224,12 +8242,7 @@ var __C2S_DEBUG__ = false;
       } catch (e) {}
     }
     function FailoverWS(url, protocols) {
-      var self = new EventTarget();
-      self.url = String(url);
-      self.readyState = 0;
-      self.bufferedAmount = 0;
-      self.protocol = "";
-      self.extensions = "";
+      var self = socketBase(url);
       var binaryType = "blob";
       try {
         Object.defineProperty(self, "binaryType", {
@@ -8238,14 +8251,8 @@ var __C2S_DEBUG__ = false;
           configurable: true,
         });
       } catch (e) { self.binaryType = binaryType; }
-      self.onopen = null; self.onmessage = null; self.onerror = null; self.onclose = null;
-      self.CONNECTING = 0; self.OPEN = 1; self.CLOSING = 2; self.CLOSED = 3;
       var inner = null, opened = false, tunneled = false, closedByApp = false, queued = [];
-      function fire(type, ev) {
-        var h = self["on" + type];
-        if (typeof h === "function") { try { h.call(self, ev); } catch (e) {} }
-        try { self.dispatchEvent(ev); } catch (e) {}
-      }
+      function fire(type, ev) { try { self.dispatchEvent(ev); } catch (e) {} }
       function attach(ws) {
         inner = ws;
         try { ws.binaryType = binaryType; } catch (e) {}
