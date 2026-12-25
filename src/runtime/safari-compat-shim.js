@@ -82,6 +82,20 @@ var __C2S_DEBUG__ = false;
   var DBG = (typeof __C2S_DEBUG__ !== "undefined") && __C2S_DEBUG__;
   function dbg() { if (DBG) { try { console.log.apply(console, arguments); } catch (e) {} try { if (typeof __C2S_DEBUG_WRITE__ === "function") __C2S_DEBUG_WRITE__(arguments); } catch (e) {} } }
 
+  // Safari refuses a match pattern whose host has a port, in every API that takes one
+  // ("'http://localhost:3000/*' is not a valid pattern"); a pattern without a port covers
+  // them all. Chrome accepts both, so a password manager asking permissions.contains about
+  // the page it is on threw on every local dev server. The manifest gets the same edit at
+  // conversion.
+  var PATTERN_PORT = /^([a-z*]+:\/\/[^/]+):(\*|\d+)(?=\/)/i;
+  function withoutPort(p) { return typeof p === "string" ? p.replace(PATTERN_PORT, "$1") : p; }
+  // Hands back the same value when there is nothing to change.
+  function withoutPorts(patterns) {
+    if (!Array.isArray(patterns)) return withoutPort(patterns);
+    var out = patterns.map(withoutPort);
+    return out.some(function (p, i) { return p !== patterns[i]; }) ? out : patterns;
+  }
+
   // Publish a global `chrome` aliased to `browser` BEFORE anything else. Safari
   // exposes `browser` in extension pages/content scripts/background, but `chrome`
   // is frequently absent (it is not guaranteed, and browser-polyfill's aliasing
@@ -1550,7 +1564,26 @@ var __C2S_DEBUG__ = false;
     // is Safari's to say, so on a refusal try each alone, once, and ask again without the
     // ones it refused.
     var unsupportedUrls = Object.create(null);
+    // The port a pattern names is checked here instead, on the tabs Safari finds without it.
+    // A pattern beside it that names none may be the one that matched, so then all stay.
+    function namedPorts(url) {
+      var ports = [].concat(url).map(function (u) { var m = PATTERN_PORT.exec(u); return m ? m[2] : "*"; });
+      return ports.indexOf("*") >= 0 ? null : ports;
+    }
+    function onNamedPort(tabs, ports) {
+      return tabs.filter(function (t) {
+        try {
+          var u = new URL(t.url);
+          return ports.indexOf(u.port || (u.protocol === "https:" ? "443" : "80")) >= 0;
+        } catch (e) { return false; }
+      });
+    }
     function runQuery(q) {
+      var plain = q && withoutPorts(q.url);
+      if (q && plain !== q.url) {
+        var ports = namedPorts(q.url);
+        return runQuery(Object.assign({}, q, { url: plain })).then(function (tabs) { return ports ? onNamedPort(tabs, ports) : tabs; });
+      }
       var urls = q && Array.isArray(q.url) ? q.url : null;
       if (!urls) return tryQuery(q).then(function (r) { return r || []; });
       var withUrls = function (url) { return tryQuery(Object.assign({}, q, { url: url })); };
@@ -5380,7 +5413,7 @@ var __C2S_DEBUG__ = false;
         var __NO_PAGE = "https://viaduct.invalid/*";
         var __sanitizePatterns = function (arr) {
           if (!Array.isArray(arr)) return arr;
-          var out = arr.filter(__okPattern).map(function (p) {
+          var out = withoutPorts(arr.filter(__okPattern)).map(function (p) {
             // Safari's pattern parser rejects a host component on file patterns
             // ("'file://*/*' is not a valid pattern" — TWP registers it, live in the
             // unified log). Chrome treats file://*/ and file:/// as the same "any
@@ -6772,8 +6805,13 @@ var __C2S_DEBUG__ = false;
         var nat = ns[name];
         if (typeof nat !== "function" || nat === own[name] || nat.__c2sPermWrap) return;
         var wrapper = function (p, cb) {
-          var r;
-          try { r = nat.apply(ns, arguments); }
+          var r, args = arguments;
+          var origins = p && withoutPorts(p.origins);
+          if (p && origins !== p.origins) {
+            args = [].slice.call(arguments);
+            args[0] = p = Object.assign({}, p, { origins: origins });
+          }
+          try { r = nat.apply(ns, args); }
           catch (e) { if (rejectedName(e)) return own[name](p, cb); throw e; }
           if (r && typeof r.then === "function") {
             return r.then(null, function (e) { if (rejectedName(e)) return own[name](p); throw e; });
@@ -6826,6 +6864,10 @@ var __C2S_DEBUG__ = false;
     // event native. NEVER republish the global chrome/browser roots — see below.
     (function (wr) {
       var VALID_URL_PATTERN = /^(\*|https?|file|ftp):\/\//;
+      // Chrome's resource types Safari doesn't know. One of them in `types` makes it throw
+      // ("'webbundle' is an unknown resource type"), and AdBlock and Adblock Plus, which
+      // list every type, died there at startup.
+      var UNKNOWN_TYPES = { webtransport: 1, webbundle: 1 };
       // Patch addListener IN PLACE on each native event object (the same in-place
       // move the storage relay uses on runtime.onMessage). The previous approach —
       // a facade namespace republished on NEW global chrome/browser roots — silently
@@ -6922,7 +6964,13 @@ var __C2S_DEBUG__ = false;
             return u === "<all_urls>" || VALID_URL_PATTERN.test(String(u));
           });
           if (kept.length === 0) return null; // only unwatchable schemes → inert
-          if (kept.length !== f.urls.length) args[1] = Object.assign({}, f, { urls: kept });
+          var plain = withoutPorts(kept);
+          if (plain !== kept || kept.length !== f.urls.length) args[1] = Object.assign({}, f, { urls: plain });
+          if (Array.isArray(f.types)) {
+            var types = f.types.filter(function (t) { return !UNKNOWN_TYPES[t]; });
+            if (types.length === 0 && f.types.length) return null;
+            if (types.length !== f.types.length) args[1] = Object.assign({}, args[1], { types: types });
+          }
         }
         if (certainWebRequest || hasUrls) args[0] = normalizeListener(args[0]);
         return args;
@@ -7333,6 +7381,32 @@ var __C2S_DEBUG__ = false;
         })) load();
       } catch (e) {}
     })();
+
+    // Ports in the patterns of a dynamic registration (see withoutPort). An exclusion that
+    // names one port is dropped: without it, it would exclude the site on every port.
+    ["registerContentScripts", "updateContentScripts"].forEach(function (name) {
+      try {
+        var sc = chrome.scripting, nat = sc && sc[name];
+        if (typeof nat !== "function" || nat.__c2sPorts) return;
+        var wrapped = function (list) {
+          var args = [].slice.call(arguments);
+          if (Array.isArray(list)) args[0] = list.map(function (cs) {
+            if (!cs) return cs;
+            var matches = withoutPorts(cs.matches);
+            var exclude = Array.isArray(cs.excludeMatches)
+              ? cs.excludeMatches.filter(function (p) { var m = PATTERN_PORT.exec(p); return !m || m[2] === "*"; }) : cs.excludeMatches;
+            if (matches === cs.matches && (!exclude || exclude.length === cs.excludeMatches.length && withoutPorts(exclude) === exclude)) return cs;
+            var out = Object.assign({}, cs);
+            if (matches) out.matches = matches;
+            if (exclude) out.excludeMatches = withoutPorts(exclude);
+            return out;
+          });
+          return nat.apply(sc, args);
+        };
+        wrapped.__c2sPorts = true;
+        installOverride(sc, name, wrapped);
+      } catch (e) {}
+    });
 
     // chrome.scripting DYNAMIC content-script registration (registerContentScripts /
     // getRegisteredContentScripts / updateContentScripts / unregisterContentScripts),
