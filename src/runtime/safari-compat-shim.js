@@ -1988,65 +1988,134 @@ var __C2S_DEBUG__ = false;
     // Seed from the manifest's side_panel.default_path so an extension that relies
     // on the manifest default (never calling setOptions) still opens the right page.
     var panelPath = "sidepanel.html";
+    var panelKnown = false; // false while panelPath is only that guess
     try {
       var mf = chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest();
       if (mf && mf.side_panel && typeof mf.side_panel.default_path === "string" && mf.side_panel.default_path) {
         panelPath = mf.side_panel.default_path;
+        panelKnown = true;
       }
     } catch (e) {}
+    // setOptions() usually runs in the background and open() in the popup, or in a
+    // background that has restarted since, so the path is kept for the browser session.
+    var C2S_PANEL_PATH_KEY = "__c2sPanelPath";
+    var pathWrite = null; // a write still under way: this context has the newer value
     var rememberPath = function (opts) {
-      if (opts && typeof opts.path === "string" && opts.path) panelPath = opts.path;
+      if (!opts || typeof opts.path !== "string" || !opts.path) return;
+      panelPath = opts.path;
+      panelKnown = true;
+      var ss = c2sSession();
+      if (!ss || typeof ss.set !== "function") return;
+      var o = {}; o[C2S_PANEL_PATH_KEY] = panelPath;
+      var mine = pathWrite = {};
+      var written = function () { if (pathWrite === mine) pathWrite = null; };
+      try { Promise.resolve(ss.set(o)).then(written, written); } catch (e) { written(); }
+    };
+    var currentPath = function () {
+      return new Promise(function (resolve) {
+        var ss = pathWrite ? null : c2sSession();
+        var done = function (o) {
+          var saved = o && o[C2S_PANEL_PATH_KEY];
+          if (typeof saved === "string" && saved && !pathWrite) { panelPath = saved; panelKnown = true; }
+          resolve(panelPath);
+        };
+        if (!ss || typeof ss.get !== "function") { done(null); return; }
+        try {
+          var r = ss.get(C2S_PANEL_PATH_KEY, done);
+          if (r && typeof r.then === "function") r.then(done, function () { done(null); });
+        } catch (e) { done(null); }
+      });
+    };
+    // Whether two extension page references (a path, or a full URL) name the same page.
+    var pageOf = function (ref) {
+      return String(ref || "").split(/[?#]/)[0].replace(/^[a-z-]+:\/\/[^/]*/i, "").replace(/^\.?\/+/, "").toLowerCase();
+    };
+    var samePage = function (a, b) { return pageOf(a) === pageOf(b); };
+    // The page Safari would show in the popover now; null when it can't be read.
+    var actionPopup = function () {
+      try {
+        if (typeof chrome.action.getPopup !== "function") return Promise.resolve(null);
+        return Promise.resolve(chrome.action.getPopup({})).then(function (p) { return typeof p === "string" ? p : null; }, function () { return null; });
+      } catch (e) { return Promise.resolve(null); }
+    };
+    var popoverWindow = function () {
+      try { return chrome.extension.getViews({ type: "popup" })[0] || null; } catch (e) { return null; }
     };
     var c2sPanelOpened = eventList();
     var c2sPanelClosed = eventList();
     chrome.sidePanel = {
-      open: function (opts, cb) { return settleCall(openPanel(opts), cb); },
+      open: function (opts, cb) { rememberPath(opts); return settleCall(currentPath().then(openPanel), cb); },
       setOptions: function (opts, cb) { rememberPath(opts); return settleCall(Promise.resolve(), cb); },
       getOptions: function (opts, cb) {
         if (typeof opts === "function") cb = opts;
-        return settleCall(Promise.resolve({ path: panelPath, enabled: true }), cb);
+        return settleCall(currentPath().then(function (path) { return { path: path, enabled: true }; }), cb);
       },
       setPanelBehavior: function (behavior, cb) { return settleCall(Promise.resolve(), cb); },
       getPanelBehavior: function (cb) { return settleCall(Promise.resolve({}), cb); },
       onOpened: c2sPanelOpened,
       onClosed: c2sPanelClosed,
     };
-    function openPanel(opts) {
-        rememberPath(opts);
-        // The panel HTML is wired as Safari's action popover (default_popup). A
-        // command/shortcut handler that calls sidePanel.open() means "toggle the
-        // panel". Safari has no action.closePopup and no popover-state query, and its
-        // port.onDisconnect doesn't fire on popover close, so we toggle cooperatively
-        // with the popover doc (see the panel-doc side below): a shared storage.session
-        // flag tracks open/closed; closed → action.openPopup() (Safari 17.4+) shows it;
-        // open → broadcast {__c2sClosePanel} so the popover window.close()s itself.
-        // Fall back to a tab only when openPopup is wholly absent (older Safari).
-        var canPopover = chrome.action && typeof chrome.action.openPopup === "function";
-        if (!canPopover) {
-          return Promise.resolve(chrome.tabs.create({ url: chrome.runtime.getURL(panelPath) }));
-        }
-        return c2sGetPanelOpen().then(function (isOpen) {
-          if (isOpen) {
-            // Already open → close it. Tell the popover doc to self-close; clear the
-            // flag optimistically (the doc's pagehide will also clear it).
-            try {
-              var m = chrome.runtime && chrome.runtime.sendMessage;
-              if (m) { var r = chrome.runtime.sendMessage({ __c2sClosePanel: true }); if (r && typeof r.then === "function") r.catch(function () {}); }
-            } catch (e) {}
-            c2sSetPanelOpen(false);
-            return;
-          }
-          // Closed → open it. The popover doc marks the flag open on load; also set it
-          // here so a rapid second press toggles even before the doc's load fires.
+    // Safari's only surface for the panel is the action popover. With no openPopup
+    // (Safari before 17.4, or an extension without a toolbar button) use a tab.
+    function openPanel(path) {
+      if (!chrome.action || typeof chrome.action.openPopup !== "function") {
+        return Promise.resolve(chrome.tabs.create({ url: chrome.runtime.getURL(path) }));
+      }
+      return actionPopup().then(function (popup) {
+        if (!panelKnown || popup === null || samePage(popup, path)) return togglePopover();
+        return showInPopover(path, popup);
+      });
+    }
+    // The popover belongs to another page: the extension's own popup (MetaMask, Grammarly
+    // and Bitwarden ship one next to their panel) or the synthetic click bridge.
+    function showInPopover(path, popup) {
+      var shown = popoverWindow();
+      if (shown) {
+        if (samePage(shown.location.href, path)) { shown.close(); return undefined; }
+        // Safari has one popover and refuses openPopup while it is up, so the page in it
+        // makes way. It usually asked for the panel itself and closes right after, which
+        // must not take the panel with it.
+        shown.close = function () {};
+        shown.location.replace(chrome.runtime.getURL(path));
+        return undefined;
+      }
+      // Safari reads the popup path when it presents, so the extension's own can go
+      // straight back for the next click on the toolbar button.
+      var restore = function () { return chrome.action.setPopup({ popup: popup }); };
+      return Promise.resolve(chrome.action.setPopup({ popup: path })).then(function () {
+        return chrome.action.openPopup();
+      }).then(restore, restore).then(function () {}, function () {});
+    }
+    // The panel page is the wired popover (default_popup). A command/shortcut handler
+    // that calls sidePanel.open() means "toggle the panel". Safari has no
+    // action.closePopup, and its port.onDisconnect doesn't fire on popover close, so we
+    // toggle cooperatively with the popover doc (see the panel-doc side below): a shared
+    // storage.session flag tracks open/closed; closed → action.openPopup() (Safari
+    // 17.4+) shows it; open → broadcast {__c2sClosePanel} so the popover
+    // window.close()s itself.
+    function togglePopover() {
+      return c2sGetPanelOpen().then(function (isOpen) {
+        if (isOpen) {
+          // Already open → close it. Tell the popover doc to self-close; clear the
+          // flag optimistically (the doc's pagehide will also clear it).
           try {
-            var p = chrome.action.openPopup();
-            c2sSetPanelOpen(true);
-            // A reject here ("no gesture"/already-open race) must NOT spawn a tab —
-            // re-pressing is a no-op. Roll back the flag so state stays truthful.
-            if (p && typeof p.then === "function") return p.catch(function () { c2sSetPanelOpen(false); });
-            return Promise.resolve(p);
-          } catch (e) { c2sSetPanelOpen(false); return Promise.resolve(); }
-        });
+            var m = chrome.runtime && chrome.runtime.sendMessage;
+            if (m) { var r = chrome.runtime.sendMessage({ __c2sClosePanel: true }); if (r && typeof r.then === "function") r.catch(function () {}); }
+          } catch (e) {}
+          c2sSetPanelOpen(false);
+          return;
+        }
+        // Closed → open it. The popover doc marks the flag open on load; also set it
+        // here so a rapid second press toggles even before the doc's load fires.
+        try {
+          var p = chrome.action.openPopup();
+          c2sSetPanelOpen(true);
+          // A reject here ("no gesture"/already-open race) must NOT spawn a tab —
+          // re-pressing is a no-op. Roll back the flag so state stays truthful.
+          if (p && typeof p.then === "function") return p.catch(function () { c2sSetPanelOpen(false); });
+          return Promise.resolve(p);
+        } catch (e) { c2sSetPanelOpen(false); return Promise.resolve(); }
+      });
     }
     // Bridge popover open/close to sidePanel.onOpened/onClosed. Extensions gate on
     // onOpened (ChatGPT: "open the side panel to start the local app server") and Safari
