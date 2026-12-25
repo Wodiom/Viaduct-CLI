@@ -135,3 +135,13 @@ test("a prologue after doc comments and line comments keeps the file strict", ()
   assert.equal(ctx.sloppy, undefined, "this is undefined inside a strict function");
   assert.equal(ctx.runs, 1);
 });
+
+test("a file still runs in a world whose globals an earlier file scuttled", () => {
+  const dir = stage({ "after.js": "runs++;\n" });
+  guardContentScriptReruns(dir, { content_scripts: [{ matches: ["<all_urls>"], js: ["after.js"] }] });
+  const src = readFileSync(join(dir, "after.js"), "utf-8");
+  const { ctx } = world();
+  ctx.setTimeout = () => { throw new Error('property "setTimeout" of globalThis is inaccessible under scuttling mode'); };
+  assert.equal(evaluate(ctx, src), null);
+  assert.equal(ctx.runs, 1);
+});

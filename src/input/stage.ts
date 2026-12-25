@@ -935,10 +935,12 @@ export function guardContentScriptReruns(
     if (content.includes(RERUN_GUARD_KEY)) continue;
     const k = JSON.stringify(rel);
     const mark = `document.${RERUN_GUARD_KEY}`;
+    // The try is for a file that follows one that scuttled the world's globals (LavaMoat in
+    // MetaMask): there setTimeout itself throws, and the file must still run.
     const guard =
       `if(typeof document!=="undefined"){if((${mark}=${mark}||{})[${k}])` +
       `throw new Error("Safari evaluated this content script again in the same document; the repeat is skipped");` +
-      `${mark}[${k}]=1;setTimeout(function(){try{delete ${mark}[${k}]}catch(e){}},0);}`;
+      `${mark}[${k}]=1;try{setTimeout(function(){try{delete ${mark}[${k}]}catch(e){}},0)}catch(e){}}`;
     const bom = content.startsWith("\uFEFF") ? "\uFEFF" : "";
     const body = bom ? content.slice(1) : content;
     const m = PROLOGUE_RE.exec(body);
