@@ -28,10 +28,39 @@ var __C2S_DEBUG__ = false;
   // exotic getter, so a bare `lastError = x` THROWS — and when that assignment sits
   // in an emulated API's success path, the throw is caught by that API's own
   // try/catch and misrouted to the failure callback, silently breaking every
-  // successful call. Always wrap. (No-op where the host rejects the write; the
-  // emulated APIs only set it to surface their own faults, never the host's.)
+  // successful call. Always wrap. (No-op where the host rejects the write.) To report a
+  // failure to a callback use callbackWithError, which works on those hosts too.
   function setLastErr(v) {
     try { var rt = (typeof chrome !== "undefined" && chrome.runtime); if (rt) rt.lastError = v; } catch (e) {}
+  }
+  // Run a callback with runtime.lastError set to `message`. Safari ignores every write
+  // to that slot, and sets it itself only while the callback of a native call that failed
+  // is running. So run this one inside such a call: removing a permission that doesn't
+  // exist fails validation, which calls back at once and does nothing else, and the Error
+  // it leaves in lastError takes a new message (all measured in WebKit). Content scripts
+  // have no chrome.permissions; there the callback runs without an error, as before.
+  var c2sPermissions = null, c2sRemovePermission = null;
+  try {
+    c2sPermissions = api.permissions;
+    if (c2sPermissions && typeof c2sPermissions.remove === "function") c2sRemovePermission = c2sPermissions.remove;
+  } catch (e) {}
+  function callbackWithError(message, cb) {
+    var ran = false;
+    var run = function () { if (!ran) { ran = true; try { cb(); } catch (e) {} } };
+    var lastError = function () { try { return chrome.runtime.lastError; } catch (e) { return null; } };
+    var err = { message: message };
+    setLastErr(err);
+    if (lastError() === err) { run(); setLastErr(null); return; }
+    if (c2sRemovePermission) {
+      try {
+        var p = c2sRemovePermission.call(c2sPermissions, { permissions: ["__c2sNone"] }, function () {
+          try { lastError().message = message; } catch (e) {}
+          run();
+        });
+        if (p && typeof p.then === "function") p.then(function () {}, function () {});
+      } catch (e) {}
+    }
+    run();
   }
 
   // Gated trace, shared by every block below: silent unless __C2S_DEBUG__ is
@@ -258,9 +287,7 @@ var __C2S_DEBUG__ = false;
           });
           if (!cb) return p;
           p.then(function (v) { try { cb(v); } catch (e) {} }, function (e) {
-            setLastErr({ message: String((e && e.message) || e) });
-            try { cb(); } catch (x) {}
-            setLastErr(undefined);
+            callbackWithError(String((e && e.message) || e), cb);
           });
           return undefined;
         };
@@ -1763,9 +1790,7 @@ var __C2S_DEBUG__ = false;
     var settle = function (p, cb) {
       if (!cb) return p;
       p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (err) {
-        setLastErr({ message: (err && err.message) || String(err) });
-        try { cb(); } catch (e) {}
-        setLastErr(null);
+        callbackWithError((err && err.message) || String(err), cb);
       });
     };
     // Ask the native area, taking whichever of the two forms it answers in.
@@ -1933,9 +1958,7 @@ var __C2S_DEBUG__ = false;
               // Chrome-style: lastError set for the callback's duration. A bare
               // cb() reads as "success, no data" and callers may overwrite good
               // data with defaults.
-              setLastErr({ message: (err && err.message) || String(err) });
-              try { cb(); } catch (e) {}
-              setLastErr(null);
+              callbackWithError((err && err.message) || String(err), cb);
             });
           return;
         }
@@ -3726,7 +3749,7 @@ var __C2S_DEBUG__ = false;
       Reason: { AUDIO_PLAYBACK: "AUDIO_PLAYBACK", BLOBS: "BLOBS", CLIPBOARD: "CLIPBOARD", DOM_PARSER: "DOM_PARSER", DOM_SCRAPING: "DOM_SCRAPING", IFRAME_SCRIPTING: "IFRAME_SCRIPTING", TESTING: "TESTING", USER_MEDIA: "USER_MEDIA", WORKERS: "WORKERS", DISPLAY_MEDIA: "DISPLAY_MEDIA", GEOLOCATION: "GEOLOCATION", LOCAL_STORAGE: "LOCAL_STORAGE", BATTERY_STATUS: "BATTERY_STATUS", MATCH_MEDIA: "MATCH_MEDIA", WEB_RTC: "WEB_RTC" },
       createDocument: function (opts, cb) {
         var done = function (err) {
-          if (err) { setLastErr({ message: err }); }
+          if (err && typeof cb === "function") { callbackWithError(err, cb); return undefined; }
           if (typeof cb === "function") { try { cb(); } catch (e) {} return undefined; }
           return err ? Promise.reject(new Error(err)) : Promise.resolve();
         };
@@ -4294,7 +4317,7 @@ var __C2S_DEBUG__ = false;
     var rejectUnsupported = function (name) {
       return function () {
         var cb = arguments.length && typeof arguments[arguments.length - 1] === "function" ? arguments[arguments.length - 1] : null;
-        if (cb) { setLastErr({ message: name + " is unsupported in Safari." }); try { cb(); } catch (e) {} setLastErr(null); return; }
+        if (cb) { callbackWithError(name + " is unsupported in Safari.", cb); return; }
         return Promise.reject(new Error(name + " is unsupported in Safari."));
       };
     };
@@ -4477,8 +4500,7 @@ var __C2S_DEBUG__ = false;
       // branch (they check `typeof streamId !== "string"`) instead of crashing.
       getMediaStreamId: function (opts, cb) {
         if (typeof opts === "function") cb = opts;
-        setLastErr({ message: "tabCapture.getMediaStreamId is unsupported in Safari." });
-        if (typeof cb === "function") { try { cb(undefined); } catch (e) {} return; }
+        if (typeof cb === "function") { callbackWithError("tabCapture.getMediaStreamId is unsupported in Safari.", cb); return; }
         return Promise.resolve(undefined);
       },
     });
@@ -4547,9 +4569,7 @@ var __C2S_DEBUG__ = false;
         chain = p.then(function () {}, function () {});
         if (typeof cb !== "function") return p;
         p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (e) {
-          setLastErr({ message: e.message });
-          try { cb(undefined); } catch (e2) {}
-          setLastErr(null);
+          callbackWithError(e.message, cb);
         });
         return undefined;
       };
@@ -4918,9 +4938,9 @@ var __C2S_DEBUG__ = false;
       try { return call(cb); } catch (e) {}
       var answer = function (err) {
         setTimeout(function () {
-          setLastErr(err ? { message: (err && err.message) || String(err) } : null);
+          if (err) { callbackWithError((err && err.message) || String(err), cb); return; }
+          setLastErr(null);
           try { cb(); } catch (e) {}
-          if (err) setLastErr(null);
         }, 0);
       };
       var r;
@@ -5748,8 +5768,7 @@ var __C2S_DEBUG__ = false;
             var v;
             try { v = fn(); }
             catch (e) {
-              setLastErr({ message: e.message });
-              try { cb(undefined); } finally { setLastErr(null); }
+              callbackWithError(e.message, cb);
               return;
             }
             setLastErr(null); cb(v);
@@ -6038,8 +6057,7 @@ var __C2S_DEBUG__ = false;
         // callback that never runs hangs callers that promisify it.
         if (typeof cb === "function") {
           p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (err) {
-            setLastErr({ message: String((err && err.message) || err) });
-            try { cb(); } catch (e) {} finally { setLastErr(null); }
+            callbackWithError(String((err && err.message) || err), cb);
           });
           return;
         }
@@ -6759,9 +6777,7 @@ var __C2S_DEBUG__ = false;
         var p = load().then(run);
         if (typeof cb !== "function") return p;
         p.then(function (v) { dual(v, cb); }, function (err) {
-          setLastErr({ message: err.message });
-          try { cb(); } catch (e) {}
-          setLastErr(null);
+          callbackWithError(err.message, cb);
         });
         return undefined;
       }
@@ -6885,7 +6901,7 @@ var __C2S_DEBUG__ = false;
       if (__sc) (function () {
         var reg = {}; // id -> RegisteredContentScript
         var copy = function (o) { var r = {}; for (var k in o) r[k] = o[k]; return r; };
-        var rejectOr = function (err, cb) { if (typeof cb === "function") { setLastErr({ message: err.message }); try { cb(); } finally { setLastErr(null); } return undefined; } return Promise.reject(err); };
+        var rejectOr = function (err, cb) { if (typeof cb === "function") { callbackWithError(err.message, cb); return undefined; } return Promise.reject(err); };
         fill(__sc, {
           registerContentScripts: function (list, cb) {
             var arr = Array.isArray(list) ? list : [];
@@ -7540,8 +7556,9 @@ var __C2S_DEBUG__ = false;
           salvage(opts).then(function (kept) {
             dbg("[c2s] DNR " + name + " salvaged " + kept + "/" + addCount);
             // Nothing landed at all: the original failure is the honest answer.
-            if (!kept && addCount) setLastErr({ message: String((why && why.message) || why) });
-            if (typeof cb === "function") { try { cb(); } finally { setLastErr(null); } } else setLastErr(null);
+            if (typeof cb !== "function") return;
+            if (!kept && addCount) callbackWithError(String((why && why.message) || why), cb);
+            else { setLastErr(null); cb(); }
           });
         };
         if (typeof cb === "function") {
@@ -7866,8 +7883,7 @@ var __C2S_DEBUG__ = false;
         });
         if (typeof cb === "function") {
           pr.then(function (v) { setLastErr(null); cb(v); }, function (e) {
-            setLastErr({ message: String((e && e.message) || e) });
-            try { cb(undefined); } finally { setLastErr(null); }
+            callbackWithError(String((e && e.message) || e), cb);
           });
           return;
         }
@@ -7886,9 +7902,8 @@ var __C2S_DEBUG__ = false;
         }
         function shut(reason) {
           if (!open) return; open = false; if (poll) { clearTimeout(poll); poll = null; }
-          if (reason) setLastErr({ message: String(reason) });
-          for (var j = 0; j < discL.length; j++) { try { discL[j](port); } catch (e) {} }
-          if (reason) setLastErr(null);
+          var tell = function () { for (var j = 0; j < discL.length; j++) { try { discL[j](port); } catch (e) {} } };
+          if (reason) callbackWithError(String(reason), tell); else tell();
         }
         var port = {
           name: host,

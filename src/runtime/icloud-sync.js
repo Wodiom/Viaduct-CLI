@@ -1,7 +1,7 @@
   // ── chrome.storage.sync over iCloud key-value storage (viaduct --icloud-sync) ──
   // Spliced in by shimSource() over its marker only when the conversion asked for
   // it, so a default build carries none of this. It runs inside the shim's IIFE and
-  // uses its helpers (api, mutableNamespace, installOverride, setLastErr, dbg,
+  // uses its helpers (api, mutableNamespace, installOverride, setLastErr, callbackWithError, dbg,
   // c2sIsBackgroundDoc).
   //
   // Every context keeps the sync area as a replica in storage.local, one entry per
@@ -84,9 +84,7 @@
           try { p = Promise.resolve(run.apply(null, a)); } catch (e) { p = Promise.reject(e); }
           if (!cb) return p;
           p.then(function (r) { setLastErr(null); try { cb(r); } catch (e) {} }, function (err) {
-            setLastErr({ message: (err && err.message) || String(err) });
-            try { cb(); } catch (e) {}
-            setLastErr(null);
+            callbackWithError((err && err.message) || String(err), cb);
           });
           return undefined;
         };
@@ -311,9 +309,7 @@
         });
         if (!cb) return p;
         p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (err) {
-          setLastErr({ message: (err && err.message) || String(err) });
-          try { cb(); } catch (e) {}
-          setLastErr(null);
+          callbackWithError((err && err.message) || String(err), cb);
         });
         return undefined;
       });
