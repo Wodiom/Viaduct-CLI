@@ -9238,7 +9238,20 @@ var __C2S_DEBUG__ = false;
       var _setRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
       var _getResponseHeader = XMLHttpRequest.prototype.getResponseHeader;
       var _getAllResponseHeaders = XMLHttpRequest.prototype.getAllResponseHeaders;
-      var _abort = XMLHttpRequest.prototype.abort;
+      // open() starts a new request on the same object. End the emulated one the last
+      // send() may have left on it: cancel it if it is still running, and take its
+      // members off so the native ones answer again. A member the page has replaced
+      // since is the page's.
+      var dropEmulation = function (xhr) {
+        var own = xhr.__c2sEmulated;
+        if (!own) return;
+        xhr.__c2sEmulated = null;
+        own.cancel();
+        for (var name in own.members) {
+          var d = Object.getOwnPropertyDescriptor(xhr, name);
+          if (d && (d.get || d.value) === own.members[name]) delete xhr[name];
+        }
+      };
       // XHR is stateful: open() names the target, setRequestHeader() accumulates
       // headers, send() carries the body. Capture all three so a proxy host can be
       // replayed out-of-process exactly like the fetch wrapper above — same reason
@@ -9246,6 +9259,7 @@ var __C2S_DEBUG__ = false;
       // strips the site's cookies as third-party). Extensions that speak only XHR
       // (e.g. Salesforce Inspector's sfConn.rest/soap) get the identical rescue.
       XMLHttpRequest.prototype.open = function (m, u) {
+        try { dropEmulation(this); } catch (e) {}
         try {
           this.__c2sAnthropic = ANTH.test(String(u));
           this.__c2sMethod = String(m || "GET");
@@ -9296,7 +9310,8 @@ var __C2S_DEBUG__ = false;
         // so the caller observes the proxied result. Populated once the Response
         // is decoded; before that they mirror the pre-send state.
         var state = { readyState: 1, status: 0, statusText: "", responseText: "", response: rtype === "json" ? null : (rtype === "text" || rtype === "" ? "" : null), headers: {} };
-        function def(name, get) { try { Object.defineProperty(xhr, name, { configurable: true, get: get }); } catch (e) {} }
+        var own = xhr.__c2sEmulated = { members: {}, cancel: cancel };
+        function def(name, get) { try { Object.defineProperty(xhr, name, { configurable: true, get: get }); own.members[name] = get; } catch (e) {} }
         def("readyState", function () { return state.readyState; });
         def("status", function () { return state.status; });
         def("statusText", function () { return state.statusText; });
@@ -9308,13 +9323,13 @@ var __C2S_DEBUG__ = false;
         def("response", function () { return state.response; });
         def("responseURL", function () { return xhr.__c2sUrl || ""; });
         try {
-          xhr.getResponseHeader = function (name) {
+          own.members.getResponseHeader = xhr.getResponseHeader = function (name) {
             if (state.readyState < 2) return _getResponseHeader ? _getResponseHeader.apply(xhr, arguments) : null;
             var want = String(name).toLowerCase(), src = state.headers || {};
             for (var k in src) { if (Object.prototype.hasOwnProperty.call(src, k) && k.toLowerCase() === want) return src[k]; }
             return null;
           };
-          xhr.getAllResponseHeaders = function () {
+          own.members.getAllResponseHeaders = xhr.getAllResponseHeaders = function () {
             if (state.readyState < 2) return _getAllResponseHeaders ? _getAllResponseHeaders.apply(xhr, arguments) : "";
             var out = "", src = state.headers || {};
             for (var k in src) { if (Object.prototype.hasOwnProperty.call(src, k)) out += k.toLowerCase() + ": " + src[k] + "\r\n"; }
@@ -9362,19 +9377,23 @@ var __C2S_DEBUG__ = false;
         // fires nothing; the fetch result would then still arrive as a load. Abort
         // the emulated request the way the spec aborts a real one: cancel the fetch,
         // DONE with a network error, readystatechange, abort, loadend, then UNSENT.
-        var nativeSent = false, ctrl = null;
+        var ctrl = null;
         try { if (typeof AbortController === "function") { ctrl = new AbortController(); init.signal = ctrl.signal; } } catch (e) {}
+        // Stop the request without telling the caller. True when it was still running.
+        function cancel() {
+          if (settled) return false;
+          settled = true;
+          if (timer) { try { clearTimeout(timer); } catch (e) {} }
+          if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+          return true;
+        }
         function networkError() {
           state.status = 0; state.statusText = ""; state.headers = {}; state.responseText = "";
           state.response = (rtype === "" || rtype === "text") ? "" : null;
         }
         try {
-          xhr.abort = function () {
-            if (nativeSent) return _abort ? _abort.apply(xhr, arguments) : undefined;
-            if (!settled) {
-              settled = true;
-              if (timer) { try { clearTimeout(timer); } catch (e) {} }
-              if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+          own.members.abort = xhr.abort = function () {
+            if (cancel()) {
               networkError();
               state.readyState = 4;
               fire("readystatechange");
@@ -9431,9 +9450,8 @@ var __C2S_DEBUG__ = false;
         } catch (e) {
           // Synchronous throw building/dispatching the fetch: don't hang, don't
           // swallow — fall back to a native send (best effort for a direct hit).
-          if (timer) { try { clearTimeout(timer); } catch (e2) {} }
-          nativeSent = true;
-          try { return _send.apply(xhr, arguments); } catch (e2) { fail(e); }
+          dropEmulation(xhr);
+          return _send.apply(xhr, arguments);
         }
       };
       XMLHttpRequest.prototype.__c2sPatched = true;
