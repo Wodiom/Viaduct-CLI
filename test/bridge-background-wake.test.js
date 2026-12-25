@@ -33,7 +33,7 @@ const REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:", BELL = "__c2sMbxBell";
  *  - `storage`: give the realm a storage.local + onChanged so the mailbox fallback is
  *    available, and model the background's side of the shim's mailbox protocol.
  */
-function relayRealm({ nativeAnswersFrom = 1, storage = false, backgroundAnswers = true } = {}) {
+function relayRealm({ nativeAnswersFrom = 1, storage = false, backgroundAnswers = true, payloadTakesMs = 0 } = {}) {
   const sent = [];
   const errors = [];
   const mailbox = { requests: [], data: Object.create(null) };
@@ -78,10 +78,13 @@ function relayRealm({ nativeAnswersFrom = 1, storage = false, backgroundAnswers 
             const rec = o[k];
             mailbox.requests.push(rec);
             if (!backgroundAnswers) continue;
+            const wait = rec.msg.__bridgePing ? 0 : payloadTakesMs;
+            // A listener that returned true: the shim says an answer is on its way.
+            if (wait) mailbox.data[RSP + rec.id] = { from: "bg", pending: true, t: Date.now() };
             setTimeout(() => {
               const resp = answer(rec.msg);
               mailbox.data[RSP + rec.id] = { from: "bg", has: resp !== undefined, resp, t: Date.now() };
-            }, 30);
+            }, 30 + wait);
           }
           if (typeof cb === "function") cb();
         },
@@ -242,4 +245,11 @@ test("a tab going away is abandoned quietly, not blamed on the background", asyn
   assert.deepEqual(errors, [], "no diagnosis: the extension is fine, the page is leaving");
   assert.equal(sent.filter((m) => m.__bridgePing).length, 1, "one ping, then stop — no retry storm");
   assert.equal(win._posted.length, 0, "nothing posted back into an unloading page to reject");
+});
+
+test("a slow answer over the mailbox is waited for, not taken as empty", async () => {
+  const { win } = relayRealm({ nativeAnswersFrom: Infinity, storage: true, payloadTakesMs: 900 });
+  pageSends(win, { type: "oauth_redirect", redirect_uri: "https://x/cb?code=1" });
+  await tick(7000);
+  assert.deepEqual(plain(win._posted[0]?.response), { relayed: true, got: { type: "oauth_redirect", redirect_uri: "https://x/cb?code=1" } });
 });

@@ -36,6 +36,7 @@
   // and fewer repeats than a native send that may simply never settle.
   var MBX_WINDOW_MS = 2000, MBX_TRIES = 3;
   var PAYLOAD_TIMEOUT_MS = 30000;
+  var PENDING_MS = 30000; // how long a "still working on it" record holds good
 
   // The shim's storage mailbox, verbatim: the background mirrors any
   // __c2sMbxReq:<id> record into its own onMessage listeners (via storage.onChanged, a
@@ -121,7 +122,24 @@
         try { store.local.remove([rspKey, reqKey]); } catch (e) {}
         resolve({ value: v, gone: false });
       }
-      function accept(nv) { finish(nv && nv.has ? nv.resp : undefined); }
+      // A pending record says the background is still working on the answer (an OAuth code
+      // exchange takes seconds) and repeats while it is, as long as the request shows
+      // somebody waiting. Same protocol as the shim's own sender. True once it's final.
+      var touched = Date.now();
+      function accept(nv) {
+        if (nv && nv.pending) {
+          var now = Date.now();
+          deadline = Math.max(deadline, (nv.t || now) + PENDING_MS);
+          if (now - touched > PENDING_MS / 3) {
+            touched = now;
+            var alive = {}; alive[reqKey] = req; req.alive = now;
+            try { store.local.set(alive); } catch (e) {}
+          }
+          return false;
+        }
+        finish(nv && nv.has ? nv.resp : undefined);
+        return true;
+      }
       // Safari's cross-context storage.onChanged is unreliable in both directions, but
       // storage.local.get always reads the committed value — so poll, and keep
       // onChanged as a best-effort fast path (same rule as the shim's own sender).
@@ -132,14 +150,14 @@
           store.local.get([rspKey], function (res) {
             if (done) return;
             var nv = res && res[rspKey];
-            if (nv) { accept(nv); return; }
+            if (nv && accept(nv)) return;
             pollT = setTimeout(poll, 120);
           });
         } catch (e) { pollT = setTimeout(poll, 120); }
       }
       try { store.onChanged.addListener(onCh); } catch (e) {}
       var o = {};
-      o[reqKey] = { id: id, from: id, sender: pageSender(), msg: msg, t: Date.now() };
+      var req = o[reqKey] = { id: id, from: id, sender: pageSender(), msg: msg, t: Date.now() };
       o[BELL] = Date.now();
       try { store.local.set(o, function () { poll(); }); } catch (e) { finish(undefined); }
     });
