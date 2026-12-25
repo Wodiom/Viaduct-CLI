@@ -7,7 +7,7 @@ import type { StaticHeaderRuleset } from "../manifest/dnr-header-rules.js";
 import { TEMPLATE_DIR, RUNTIME_DIR } from "../paths.js";
 import { resolveI18nString } from "../manifest/manifest.js";
 import { walkScripts } from "../input/stage.js";
-import { importScriptsCalls, resolveScriptRef } from "./background-files.js";
+import { importScriptsCalls, resolveScriptRef, webpackChunkGlobals } from "./background-files.js";
 import { readActionClick } from "./action-click.js";
 import { matchBalancedParen, matchesInCode, memberChainStart, walkCode } from "./js-source.js";
 import { warn } from "../util.js";
@@ -1522,14 +1522,6 @@ function hasNoStatements(src: string, from: number, to: number): boolean {
   }
   // Past the end: the range stopped inside a comment, so what follows isn't code.
   return i === to;
-}
-
-// The chunk-loading global, dot or bracket form: globalThis.webpackChunkfoo = ... Built for
-// a recent browser, webpack writes `globalThis.webpackChunkfoo ||= []` for all of it.
-const WEBPACK_CHUNK_GLOBAL_RE = /(?:globalThis|self|window)\s*(?:\.\s*(webpackChunk[$\w]*)|\[\s*["'](webpackChunk[^"'\\]*)["']\s*\])\s*(?:\|\|)?=(?!=)/g;
-
-function webpackChunkGlobals(src: string): string[] {
-  return [...src.matchAll(WEBPACK_CHUNK_GLOBAL_RE)].map((m) => m[1] ?? m[2]);
 }
 
 /**

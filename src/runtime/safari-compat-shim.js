@@ -4621,7 +4621,7 @@ var __C2S_DEBUG__ = false;
     }
     var worker = {
       state: "activated",
-      scriptURL: (function () { try { return rt.getURL ? rt.getURL("/background.html") : ""; } catch (e) { return ""; } })(),
+      scriptURL: (function () { try { return rt.getURL("/" + ((rt.getManifest().background || {}).page || "background.html").replace(/^\/+/, "")); } catch (e) { return ""; } })(),
       onstatechange: null,
       addEventListener: function () {}, removeEventListener: function () {},
       postMessage: function (data, transfer) {

@@ -4,6 +4,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import vm from "node:vm";
+import { scanExtension } from "../dist/analyze/analyze.js";
 import { convertServiceWorkerToBackgroundPage } from "../dist/runtime/shim.js";
 
 // A webpack worker build loads its async chunks with a synchronous importScripts.
@@ -79,4 +80,12 @@ test("the loader is found through a local name for importScripts, with ||= chunk
   const loader = ALIASED_LOADER;
   const chunk = CHUNK.replace("self.webpackChunk=self.webpackChunk||[]", "globalThis.webpackChunk||=[]");
   assert.equal(await runBackground(loader, chunk), "chunk ran");
+});
+
+test("the analyzer knows a loader with ||= chunks is handled", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "viaduct-chunk-scan-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "sw.js"), "r.f.i=(t,n)=>{e[t]||importScripts(r.p+r.u(t))};(globalThis.webpackChunk||=[]).push.bind(0);");
+  const [issue] = scanExtension(dir, { manifest_version: 3, name: "T", version: "1", background: { service_worker: "sw.js" } }, "macos").filter((i) => /importScripts/.test(i.message));
+  assert.equal(issue.severity, "info");
 });

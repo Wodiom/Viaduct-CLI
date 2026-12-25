@@ -304,3 +304,10 @@ test("a background that handles fetch gets no emulated controller, ready still t
   assert.equal(connects.length, 1);
   assert.deepEqual(plain(connects[0].sent[0]).data, { hello: 1 });
 });
+
+test("the worker's scriptURL is the page the background really runs in", async (t) => {
+  const { sandbox, dispose } = runShim("safari-web-extension://abc/popup.html", { serviceWorker: deadContainer(), manifest: { manifest_version: 3, background: { page: "src/bg/background.html" } } });
+  t.after(dispose);
+  const reg = await readyWithin(sandbox.navigator.serviceWorker);
+  assert.match(reg.active.scriptURL, /\/src\/bg\/background\.html$/);
+});

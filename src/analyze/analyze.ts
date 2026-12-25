@@ -3,7 +3,7 @@ import { join, relative } from "node:path";
 import type { Issue, Manifest, Platforms } from "../types.js";
 import { UNSUPPORTED_APIS, parseJsonc, resolveI18nStringStrict } from "../manifest/manifest.js";
 import { matchBalancedParen } from "../runtime/js-source.js";
-import { backgroundScriptPaths, importScriptsCalls } from "../runtime/background-files.js";
+import { backgroundScriptPaths, importScriptsCalls, webpackChunkGlobals } from "../runtime/background-files.js";
 
 /**
  * Recursive file finder. Dirent-based so each entry costs no extra stat (only
@@ -348,9 +348,8 @@ function scanJsContent(content: string, rel: string, issues: Issue[], isServiceW
   // pre-registers the bundle's async chunks in background.html (matching the
   // webpackChunk global), so r.e() finds them loaded and never calls importScripts.
   // Only a NON-webpack dynamic call still means dead code in the converted page.
-  const WEBPACK_CHUNK_GLOBAL_RE = /(?:globalThis|self|window)\s*(?:\.\s*webpackChunk[$\w]*|\[\s*["']webpackChunk[^"'\\]*["']\s*\])\s*=(?!=)/;
   if (isFirstAt !== -1) {
-    issues.push(isDynamicAt !== -1 ? (WEBPACK_CHUNK_GLOBAL_RE.test(content) ? {
+    issues.push(isDynamicAt !== -1 ? (webpackChunkGlobals(content).length > 0 ? {
       severity: "info",
       category: "background",
       message: "Dynamic importScripts() is webpack's worker chunk loader; the bundle's async chunks are pre-registered in background.html so chunk loading keeps working.",

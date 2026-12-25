@@ -65,6 +65,15 @@ export function importScriptsCalls(src: string): ImportScriptsCall[] {
   return calls;
 }
 
+// The chunk-loading global, dot or bracket form: globalThis.webpackChunkfoo = ... Built for
+// a recent browser, webpack writes `globalThis.webpackChunkfoo ||= []` for all of it.
+const WEBPACK_CHUNK_GLOBAL_RE = /(?:globalThis|self|window)\s*(?:\.\s*(webpackChunk[$\w]*)|\[\s*["'](webpackChunk[^"'\\]*)["']\s*\])\s*(?:\|\|)?=(?!=)/g;
+
+/** The names of the webpack chunk globals a script declares. */
+export function webpackChunkGlobals(src: string): string[] {
+  return [...src.matchAll(WEBPACK_CHUNK_GLOBAL_RE)].map((m) => m[1] ?? m[2]);
+}
+
 // `importScripts(chrome.runtime.getURL("js/a.js"))` (Wappalyzer) names a file as surely
 // as a bare literal does, but relative to the extension ROOT, not the worker's dir.
 // Rewrite each such call to the root-absolute literal "/js/a.js" before the argument
