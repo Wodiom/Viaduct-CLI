@@ -8168,7 +8168,13 @@ var __C2S_DEBUG__ = false;
       var nativeSend = probe.runtime.sendMessage.bind(probe.runtime);
       var bgLacksShim = c2sBackgroundLacksShim();
       var SELF = uid("ctx-");
-      var REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:", BELL = "__c2sMbxBell";
+      var REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:", ACK = "__c2sMbxAck:", BELL = "__c2sMbxBell";
+      var isBg = c2sIsBackgroundDoc(), bootedAt = Date.now(), BOOT_MS = 10000;
+      // Whether some other context will always report on a message (see conclude): the
+      // background does, once it is awake, unless the extension has none or it runs
+      // without the shim. An unreadable manifest counts as having one.
+      var awaitBg = !isBg && !bgLacksShim;
+      try { awaitBg = awaitBg && !!probe.runtime.getManifest().background; } catch (e) {}
       var listeners = [];
       // The real Chrome extension id, recovered from the baked chrome-extension origin
       // (empty when the source had no derivable id). Used to spoof runtime.id below.
@@ -8207,7 +8213,7 @@ var __C2S_DEBUG__ = false;
             if (!all) return;
             var now = Date.now(), del = [];
             for (var k in all) {
-              if (k.indexOf(REQ) !== 0 && k.indexOf(RSP) !== 0) continue;
+              if (k.indexOf(REQ) !== 0 && k.indexOf(RSP) !== 0 && k.indexOf(ACK) !== 0) continue;
               // `alive`: a sender still waiting on a pending reply refreshes it.
               var rec = all[k], t = Math.max((rec && rec.t) || 0, (rec && rec.alive) || 0);
               if (!t || now - t > MBX_TTL) del.push(k);
@@ -8218,8 +8224,13 @@ var __C2S_DEBUG__ = false;
       }
       // Receiver: mirror an incoming request into local listeners; the first listener
       // that answers (sync sendResponse, returned Promise, or `return true` + async
-      // sendResponse) writes the response. Contexts with no answering listener stay
-      // silent so they can't race a real responder to an undefined reply.
+      // sendResponse) writes the response. A context whose listeners all return without
+      // answering says so in a record of its own, never in the response record, so it
+      // can't race a real responder to an undefined reply.
+      function conclude(rec, heard) {
+        var o = {}; o[ACK + rec.id + (isBg ? ":bg" : ":pg")] = { from: SELF, bg: isBg, heard: heard, t: Date.now() };
+        try { store.local.set(o); } catch (e) {}
+      }
       // Whether the message has somewhere to go. The listeners viaduct's own scripts
       // register at boot don't count for the extension's messages: handing those out
       // before the bundle's listener exists would use them up unheard.
@@ -8243,7 +8254,13 @@ var __C2S_DEBUG__ = false;
         }
         // No listener registered yet (shim runs before the app's bg bundle): leave the
         // request in storage for a later scan once listeners exist.
-        if (!hasReceiver(rec.msg)) return;
+        // Once the page has had ample time to boot, there is none, and the sender is told.
+        if (!hasReceiver(rec.msg)) {
+          if (Date.now() - bootedAt < BOOT_MS) return;
+          processed[rec.id] = true;
+          if (isBg || rec.bg) conclude(rec, false);
+          return;
+        }
         processed[rec.id] = true;
         var responded = false, beat = null;
         var sr = function (resp) {
@@ -8261,6 +8278,7 @@ var __C2S_DEBUG__ = false;
             else if (ret && typeof ret.then === "function") { willAnswer = true; ret.then(function (v) { sr(v); }, function () { sr(undefined); }); }
           } catch (e) {}
         }
+        if (!willAnswer && !responded) conclude(rec, true);
         // A listener that answers later can take as long as it likes in Chrome; Web
         // Scraper's `scrape` resolves only when its scraper window closes, minutes on.
         // Tell the sender the answer is coming, and keep saying so, so it waits past
@@ -8271,17 +8289,19 @@ var __C2S_DEBUG__ = false;
         // removes its request when it finishes and stops refreshing it when its page
         // goes away (the sweep then removes it), so a missing request ends the beat.
         if (willAnswer && !responded) {
-          var pend = function () {
-            if (responded) return;
+          // Never over an answer another context has already written.
+          var pend = function (r) {
+            var cur = r && r[RSP + rec.id];
+            if (responded || (cur && !cur.pending)) return;
             var o = {}; o[RSP + rec.id] = { from: SELF, pending: true, t: Date.now() };
             try { store.local.set(o); } catch (e) {}
           };
-          pend();
+          try { store.local.get([RSP + rec.id], pend); } catch (e) {}
           beat = setInterval(function () {
             try {
-              store.local.get([REQ + rec.id], function (r) {
+              store.local.get([REQ + rec.id, RSP + rec.id], function (r) {
                 if (responded) return;
-                if (r && r[REQ + rec.id]) { pend(); return; }
+                if (r && r[REQ + rec.id]) { pend(r); return; }
                 responded = true;
                 if (beat) { clearInterval(beat); beat = null; }
                 rm(RSP + rec.id);
@@ -8324,6 +8344,18 @@ var __C2S_DEBUG__ = false;
       // immediately. So delivery relies on polling: the sender polls the reply key here,
       // and the bg polls the BELL doorbell (below) to pick up requests within ~200ms.
       // onChanged stays wired as a best-effort fast path.
+      //
+      // A storage event crosses contexts in a few milliseconds (measured in WebKit), so
+      // these silences are generous: after a context reported, with no report at all, and
+      // with no report while another extension page is known to be open and may be busy.
+      var QUIET_MS = 150, LONE_MS = 250, VIEW_MS = 1000;
+      function otherViewOpen() {
+        try {
+          var v = probe.extension.getViews();
+          for (var i = 0; i < v.length; i++) if (v[i] !== window) return true;
+        } catch (e) {}
+        return false;
+      }
       function bridgeSend() {
         // Chrome's signature is sendMessage([extensionId], message, [options], [callback]):
         // a trailing function is the callback, three arguments left are (id, message,
@@ -8335,45 +8367,78 @@ var __C2S_DEBUG__ = false;
           : (a.length === 2 && (typeof a[0] === "string" || a[0] == null)) ? a[1]
           : a[0];
         if (bgLacksShim && !isInternalMessage(msg)) return cb ? nativeSend(msg, cb) : nativeSend(msg);
-        var id = uid("m-"), reqKey = REQ + id, rspKey = RSP + id;
-        var p = new Promise(function (resolve) {
-          var done = false, pollT = null, deadline = Date.now() + 30000;
+        var id = uid("m-"), reqKey = REQ + id, rspKey = RSP + id, ackKeys = [ACK + id + ":bg", ACK + id + ":pg"];
+        var p = new Promise(function (resolve, reject) {
+          var done = false, pollT = null, quietT = null, deadline = Date.now() + MBX_TTL;
+          // Per receiving context: `working` maps one that promised an answer to its last
+          // heartbeat, `through` marks one that finished without answering.
+          var working = {}, through = {}, heard = false, bgOut = !awaitBg, reported = false;
           function finish(v) {
             if (done) return; done = true;
-            clearTimeout(pollT);
+            clearTimeout(pollT); clearTimeout(quietT);
             try { store.onChanged.removeListener(onCh); } catch (e) {}
-            rm(rspKey); rm(reqKey); resolve(v);
+            try { store.local.remove([rspKey, reqKey].concat(ackKeys)); } catch (e) {}
+            resolve(v);
           }
-          // A pending record means the receiver is still working on it: wait as long
-          // as its heartbeat stays fresh. Returns true once the reply is final.
+          // As in Chrome: undefined when somebody heard it, an error when nobody did.
+          function giveUp() {
+            if (!heard && !done) reject(new Error("Could not establish connection. Receiving end does not exist."));
+            finish(undefined);
+          }
+          // Once the background is through with the message, or when it isn't the one to
+          // wait for, a short silence from every other page means no answer is coming.
+          function review(quiet) {
+            clearTimeout(quietT);
+            if (done || !bgOut) return;
+            for (var c in working) if (Date.now() - working[c] <= MBX_TTL) return;
+            quietT = setTimeout(giveUp, quiet);
+          }
+          // Returns true once the reply is final. A pending record means the receiver is
+          // still working on it: wait as long as its heartbeat stays fresh.
           function accept(nv) {
             if (nv && nv.pending) {
-              deadline = Math.max(deadline, (nv.t || 0) + MBX_TTL);
+              if (through[nv.from]) return false;
+              heard = true;
+              working[nv.from] = nv.t || 0;
+              deadline = Math.max(deadline, working[nv.from] + MBX_TTL);
+              clearTimeout(quietT);
               return false;
             }
             finish(nv && nv.has ? nv.resp : undefined);
             return true;
           }
+          function noteAck(a) {
+            if (!a || through[a.from]) return;
+            through[a.from] = reported = true;
+            delete working[a.from];
+            if (a.heard) heard = true;
+            if (a.bg) bgOut = true;
+            review(QUIET_MS);
+          }
           var onCh = internalListener(function (ch, area) {
-            if (area !== "local" || done || !ch[rspKey]) return;
-            var nv = ch[rspKey].newValue; if (nv) accept(nv);
+            if (area !== "local" || done) return;
+            for (var i = 0; i < ackKeys.length; i++) if (ch[ackKeys[i]]) noteAck(ch[ackKeys[i]].newValue);
+            var nv = ch[rspKey] && ch[rspKey].newValue; if (nv) accept(nv);
           });
           try { store.onChanged.addListener(onCh); } catch (e) {}
           function poll() {
             if (done) return;
-            if (Date.now() > deadline) { finish(undefined); return; }
+            if (Date.now() > deadline) { giveUp(); return; }
             try {
-              store.local.get([rspKey], function (res) {
+              store.local.get([rspKey].concat(ackKeys), function (res) {
                 if (done) return;
                 var nv = res && res[rspKey];
                 if (nv && accept(nv)) return;
-                if (nv && nv.pending) keepAlive();
+                for (var i = 0; i < ackKeys.length; i++) noteAck(res && res[ackKeys[i]]);
+                var pending = false;
+                for (var c in working) pending = true;
+                if (pending) keepAlive();
                 // A reply known to be on its way needs no 120 ms polling.
-                pollT = setTimeout(poll, nv && nv.pending ? 1000 : 120);
+                pollT = setTimeout(poll, pending ? 1000 : 120);
               });
             } catch (e) { pollT = setTimeout(poll, 120); }
           }
-          var req = { id: id, from: SELF, sender: selfSender(), msg: msg, t: Date.now() }, touched = req.t;
+          var req = { id: id, from: SELF, bg: isBg, sender: selfSender(), msg: msg, t: Date.now() }, touched = req.t;
           // While a receiver says the reply is coming, tell it this page is still
           // waiting. `t` stays the send time, so no late context runs the request.
           function keepAlive() {
@@ -8384,9 +8449,16 @@ var __C2S_DEBUG__ = false;
             try { store.local.set(ko); } catch (e) {}
           }
           var o = {}; o[reqKey] = req; o[BELL] = Date.now();
-          try { store.local.set(o, function () { poll(); }); } catch (e) { finish(undefined); }
+          try { store.local.set(o, function () { poll(); if (!reported) review(otherViewOpen() ? VIEW_MS : LONE_MS); }); } catch (e) { finish(undefined); }
         });
-        if (cb) { p.then(function (v) { try { cb(v); } catch (e) {} }); return; }
+        if (cb) {
+          p.then(function (v) { try { cb(v); } catch (e) {} }, function (err) {
+            setLastErr({ message: err.message });
+            try { cb(); } catch (e) {}
+            setLastErr(null);
+          });
+          return;
+        }
         return p;
       }
       function makeFacade(base) {
@@ -8469,7 +8541,7 @@ var __C2S_DEBUG__ = false;
       // Catch-up scans: a request may land before the app's listeners register. Also
       // sweep orphaned mailbox records on init (and shortly after) so a store bloated by
       // past sessions doesn't stall this open's request delivery.
-      try { sweepStale(); setTimeout(sweepStale, 2000); setTimeout(scanPending, 400); setTimeout(scanPending, 1500); setTimeout(scanPending, 4000); } catch (e) {}
+      try { sweepStale(); setTimeout(sweepStale, 2000); setTimeout(scanPending, 400); setTimeout(scanPending, 1500); setTimeout(scanPending, 4000); setTimeout(scanPending, BOOT_MS + 50); } catch (e) {}
       // Replacing an EXTENSION PAGE's global api object with a Proxy makes Safari stop
       // delivering content-script messages to that page entirely — bisected live: a
       // background page that only differed by this swap received nothing, and a listener
