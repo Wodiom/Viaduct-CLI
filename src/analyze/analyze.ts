@@ -624,8 +624,10 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
     // Chrome substitutes a token anywhere in the string ("__MSG_appName__ Beta"),
     // so check every token, not only a whole-string placeholder.
     if (typeof raw !== "string") continue;
+    // A blank message is a message: a description may be empty, a name may not.
+    const blankName = field === "name" && resolveI18nStringStrict(raw, extPath, defaultLocale)?.trim() === "";
     const missing = [...new Set(raw.match(MSG_TOKEN_RE) ?? [])].filter(
-      (token) => resolveI18nStringStrict(token, extPath, defaultLocale) === undefined,
+      (token) => blankName || resolveI18nStringStrict(token, extPath, defaultLocale) === undefined,
     );
     if (missing.length > 0) {
       issues.push({

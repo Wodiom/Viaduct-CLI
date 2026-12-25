@@ -120,7 +120,7 @@ export function resolveI18nString(value: string | undefined, extPath: string, de
     }
     for (const msgs of catalogs) {
       const msg = msgs.get(key);
-      if (msg !== undefined) return msg;
+      if (msg) return msg; // a blank message makes no label; try the next locale
     }
     return undefined;
   });
@@ -145,7 +145,7 @@ function substituteMessages(value: string, lookup: (key: string) => string | und
   return unresolved ? undefined : out;
 }
 
-/** A messages.json as lowercased name → trimmed non-empty message, or null when unreadable. */
+/** A messages.json as lowercased name → trimmed message ("" when blank), or null when unreadable. */
 function readMessages(p: string): Map<string, string> | null {
   if (!existsSync(p)) return null;
   try {
@@ -154,7 +154,7 @@ function readMessages(p: string): Map<string, string> | null {
     for (const k of Object.keys(msgs)) {
       const msg = msgs[k]?.message;
       const key = k.toLowerCase();
-      if (typeof msg === "string" && msg.trim() && !out.has(key)) out.set(key, msg.trim());
+      if (typeof msg === "string" && !out.get(key)) out.set(key, msg.trim());
     }
     return out;
   } catch {
@@ -169,8 +169,8 @@ function readMessages(p: string): Map<string, string> | null {
  * from default_locale 'de' is NOT substituted: Chrome/Safari render the literal token.
  * resolveI18nString's broad cross-locale fallback would find the 'en' value and hide
  * that, so the analyzer must resolve against default_locale only. Returns the resolved
- * message, or undefined if the key is absent from the default locale (the real error
- * condition). The lenient resolveI18nString stays the right choice for deriving a
+ * message ("" for one declared blank, which Chrome accepts), or undefined if the key is
+ * absent from the default locale (the real error condition). The lenient resolveI18nString stays the right choice for deriving a
  * human label (a real name beats a literal token), but not for correctness checking.
  */
 export function resolveI18nStringStrict(value: string | undefined, extPath: string, defaultLocale?: string): string | undefined {
