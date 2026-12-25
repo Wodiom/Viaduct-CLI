@@ -6,7 +6,7 @@ import type { StaticHeaderRuleset } from "../manifest/dnr-header-rules.js";
 import { TEMPLATE_DIR, RUNTIME_DIR } from "../paths.js";
 import { resolveI18nString } from "../manifest/manifest.js";
 import { walkScripts } from "../input/stage.js";
-import { importScriptsCalls } from "./background-files.js";
+import { importScriptsCalls, resolveScriptRef } from "./background-files.js";
 import { isWordChar, matchBalancedParen, walkCode } from "./js-source.js";
 import { warn } from "../util.js";
 
@@ -640,7 +640,7 @@ export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Mani
   // runtime sees it registered and the neutralized importScripts is never reached.
   const chunkFiles = hoist.dynamic ? collectWebpackChunks(dir, sw, hoist.hoisted) : [];
   const chunkTags = chunkFiles.length
-    ? chunkFiles.map((rel) => `<script defer src="${rel}"></script>`).join("\n") + "\n"
+    ? chunkFiles.map((rel) => `<script defer src="${srcAttr(rel)}"></script>`).join("\n") + "\n"
     : "";
 
   // SW-lifecycle emulation (self.serviceWorker state machine + synthetic
@@ -1384,7 +1384,7 @@ function hoistImportScripts(dir: string, swPath: string): HoistResult {
       if (seen.has(target)) continue;
       seen.add(target);
       hoistFile(target);
-      tags.push(`<script src="${target}"></script>`);
+      tags.push(`<script src="${srcAttr(target)}"></script>`);
     }
   };
   hoistFile(swPath);
@@ -1479,26 +1479,19 @@ function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: strin
     if (call.dynamic) dynamic = true;
     for (const literal of call.literals) {
       // importScripts resolves each URL against the worker's location, so a leading
-      // "/" is root-absolute — the extension root — while everything else is relative
-      // to the worker's own dir. join() collapses the two: join("src",
-      // "/src/lib/actions.js") is "src/src/lib/actions.js", which exists nowhere, so
-      // the target was dropped while the call was still neutralized. The background
-      // then came up with none of the libraries it imports and every message handler
-      // threw on the first missing global — live on Replace AI Translator API, whose
-      // popup could never read its settings (the background answered GET_STATE with
-      // {ok:false,error:"exception"}), so picking a provider did nothing. Only bites a
-      // worker in a subdirectory: join(".", "/a.js") normalizes to "a.js" by luck.
-      const fromRoot = (literal.startsWith("/") ? literal.slice(1) : join(resolveDir, literal))
-        .split("\\").join("/");
+      // "/" is root-absolute (the extension root) while everything else is relative to
+      // the worker's own dir. Joining both onto the worker's dir once dropped every
+      // library of a worker in a subdirectory while still neutralizing the call; live
+      // on Replace AI Translator API, whose background came up without a single one of
+      // its globals and answered every message with an exception.
+      const rel = resolveScriptRef(literal, resolveDir);
       // A target outside the extension is never read, rewritten or tagged: the hoist
       // would otherwise neutralize the importScripts calls inside it, in place.
-      const target = stagePath(dir, fromRoot);
-      if (!target) {
-        warn(`importScripts("${literal}") in ${rootRel} points outside the extension; not hoisted.`);
-        continue;
-      }
-      // Unresolved, or not a file → skip the tag; the no-op replacement still applies.
-      if (isFile(target)) targets.push(fromRoot);
+      const target = /^[a-z][a-z0-9+.-]*:/i.test(literal) ? undefined : stagePath(dir, rel);
+      if (target === null) warn(`importScripts("${literal}") in ${rootRel} points outside the extension; not hoisted.`);
+      // The call is neutralized either way, so say when its code is lost with it.
+      else if (target === undefined || !isFile(target)) warn(`importScripts("${literal}") in ${rootRel} names no file in the extension; its code won't run.`);
+      else targets.push(rel);
     }
     // The receiver goes with the call: `self.importScripts(...)` is the idiomatic
     // Workbox / TS-WebWorker form, bundlers alias it (`var g=self; g.importScripts(…)`),
@@ -1515,6 +1508,11 @@ function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: strin
   // de-fanged (it would throw on the undefined global), not just hoisted ones.
   if (last > 0) writeFileSync(filePath, out + src.slice(last), "utf-8");
   return { targets, dynamic };
+}
+
+/** A staged path as a <script src>: the characters that would end the path or the attribute are escaped. */
+function srcAttr(rel: string): string {
+  return rel.replace(/[%?#"]/g, encodeURIComponent);
 }
 
 function isFile(path: string): boolean {
