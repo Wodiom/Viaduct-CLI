@@ -5859,14 +5859,16 @@ var __C2S_DEBUG__ = false;
       var __navWanted = function () {
         try { return histEv._count() > 0 || fragEv._count() > 0; } catch (e) { return false; }
       };
-      var __lastTabUrl = Object.create(null);
+      // tab id → frame id → { url, doc, at }: where each frame was last seen. `doc` is the
+      // document's performance.timeOrigin, null when only tabs.onUpdated spoke for it.
+      var __lastNav = Object.create(null);
       var __stripHash = function (u) { var i = u.indexOf("#"); return i < 0 ? u : u.slice(0, i); };
       // Both sources can describe the same navigation; emitting twice would double every
       // listener's work (Cloaked would install its bridge twice).
       var __recentNav = Object.create(null);
       var __emitNav = function (tabId, prev, next, frameId, documentId) {
         if (!next || prev === next) return;
-        var key = tabId + "|" + next;
+        var key = tabId + "|" + (frameId || 0) + "|" + next;
         var now = Date.now();
         if (__recentNav[key] && now - __recentNav[key] < 1500) return;
         __recentNav[key] = now;
@@ -5904,9 +5906,17 @@ var __C2S_DEBUG__ = false;
             // The sender is stateless by necessity, so the previous URL is ours to keep.
             // No record yet means the tab's first report: a full load, which is
             // onCommitted's event, not one of ours.
-            var prev = __lastTabUrl[tabId];
-            __lastTabUrl[tabId] = next;
-            if (prev) __emitNav(tabId, prev, next, sender.frameId, sender.documentId);
+            // Another document in the same frame is a load as well: only a URL that moves
+            // under one document is a history change. Iframes have URLs of their own.
+            var frames = __lastNav[tabId] || (__lastNav[tabId] = Object.create(null));
+            var frame = sender.frameId || 0, doc = msg.__c2sNav.doc, prev = frames[frame];
+            var same = !!prev && (doc === undefined || prev.doc === doc);
+            if (prev && !same && !frame) {
+              // A new page: forget the frames last heard from before the one it replaces.
+              for (var f in frames) if (frames[f].at < prev.at) delete frames[f];
+            }
+            frames[frame] = { url: next, doc: doc === undefined ? null : doc, at: Date.now() };
+            if (same) __emitNav(tabId, prev.url, next, frame, sender.documentId);
             // Only a context that listens answers. The report reaches every open extension
             // page and the first reply wins, so an options page saying "not here" would
             // talk the tab out of the watch the background needs.
@@ -5917,15 +5927,23 @@ var __C2S_DEBUG__ = false;
 
       try {
         if (__isExtensionCtx && chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === "function") {
-          chrome.tabs.onUpdated.addListener(function (tabId, changeInfo) {
-            // A real load reports status:"loading" first; that is onCommitted's job.
-            if (!changeInfo || !changeInfo.url || changeInfo.status === "loading") return;
-            var prev = __lastTabUrl[tabId];
-            __lastTabUrl[tabId] = changeInfo.url;
-            if (prev) __emitNav(tabId, prev, changeInfo.url, 0);
+          chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
+            if (!changeInfo || !changeInfo.url) return;
+            var frames = __lastNav[tabId] || (__lastNav[tabId] = Object.create(null));
+            var prev = frames[0], next = { url: changeInfo.url, doc: prev ? prev.doc : null, at: Date.now() };
+            // A real load is onCommitted's job. It comes with a status, or while the tab
+            // is loading; WebKit can fold the whole load into one {url, status:"complete"}
+            // (measured). The page's own report then tells which document it is, so only
+            // a tab that has none takes its baseline from here.
+            if (changeInfo.status !== undefined || (tab && tab.status === "loading")) {
+              if (changeInfo.status !== "loading" && (!prev || prev.doc === null)) frames[0] = next;
+              return;
+            }
+            frames[0] = next;
+            if (prev) __emitNav(tabId, prev.url, changeInfo.url, 0);
           });
           if (chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addListener === "function") {
-            chrome.tabs.onRemoved.addListener(function (tabId) { delete __lastTabUrl[tabId]; });
+            chrome.tabs.onRemoved.addListener(function (tabId) { delete __lastNav[tabId]; });
           }
         }
       } catch (e) {}
@@ -9726,6 +9744,9 @@ var __C2S_DEBUG__ = false;
       // very URL being detected. So just announce the current URL on every injection and
       // let the background, which does persist, decide whether it changed.
       var __lastSent = null;
+      // Which document this is; the same in every world and injection (see onUpdated above).
+      var __navDoc;
+      try { __navDoc = performance.timeOrigin; } catch (e) {}
       // Standing watch, armed by the background's answer to a report (below). Top frame
       // only: an SPA route change is the top document's, and one timer per page is the
       // budget. Safari freezes a hidden tab's timers outright (measured: a 1s interval
@@ -9748,7 +9769,7 @@ var __C2S_DEBUG__ = false;
           if (resp && resp.__c2sNavWatch) __standingWatch();
         };
         try {
-          var r = chrome.runtime.sendMessage({ __c2sNav: { url: next } }, answered);
+          var r = chrome.runtime.sendMessage({ __c2sNav: { url: next, doc: __navDoc } }, answered);
           if (r && typeof r.then === "function") r.then(answered, function () {});
         } catch (e) {}
       };
