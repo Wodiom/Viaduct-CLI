@@ -305,8 +305,10 @@
     // never reach a page opened later (a side panel tab the background just
     // created); the port closes after the first reply, or after 30s unanswered.
     if (!isExtPage && typeof window !== "undefined") {
+      // Taken now: a bundle that scuttles its globals makes window.postMessage throw later.
+      var post = window.postMessage;
       var reply = function (id, res) {
-        try { window.postMessage({ __viaduct_rpc_reply: { id: id, res: res } }, "*"); } catch (e) {}
+        try { post.call(window, { __viaduct_rpc_reply: { id: id, res: res } }, "*"); } catch (e) {}
       };
       var send = function (req) {
         var p = api.runtime.connect({ name: PORT });

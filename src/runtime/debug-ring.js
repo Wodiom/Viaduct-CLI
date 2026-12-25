@@ -10,7 +10,11 @@
 // storage.local under __viaduct_debug_log__ capped to the last 2000 entries.
 // Read them back with `viaduct --logs <name>` (Safari keeps storage.local as
 // SQLite on disk) or the console one-liner in wiki/Testing-and-Debugging.md.
-var __C2S_DEBUG_WRITE__ = (function () {
+// The globals are parameters for the reason given at the shim's own IIFE.
+var __C2S_DEBUG_WRITE__ = (function (
+  chrome, browser, window, self, document, location, console, setTimeout, clearTimeout, Promise,
+  Object, Array, String, JSON, Date, Error
+) {
   try {
     var KEY = "__viaduct_debug_log__";
     var CAP = 2000;
@@ -158,4 +162,21 @@ var __C2S_DEBUG_WRITE__ = (function () {
   } catch (e) {
     return function () {};
   }
-})();
+})(
+  typeof chrome === "undefined" ? undefined : chrome,
+  typeof browser === "undefined" ? undefined : browser,
+  typeof window === "undefined" ? undefined : window,
+  typeof self === "undefined" ? undefined : self,
+  typeof document === "undefined" ? undefined : document,
+  typeof location === "undefined" ? undefined : location,
+  typeof console === "undefined" ? undefined : console,
+  typeof setTimeout === "undefined" ? undefined : setTimeout,
+  typeof clearTimeout === "undefined" ? undefined : clearTimeout,
+  typeof Promise === "undefined" ? undefined : Promise,
+  typeof Object === "undefined" ? undefined : Object,
+  typeof Array === "undefined" ? undefined : Array,
+  typeof String === "undefined" ? undefined : String,
+  typeof JSON === "undefined" ? undefined : JSON,
+  typeof Date === "undefined" ? undefined : Date,
+  typeof Error === "undefined" ? undefined : Error
+);

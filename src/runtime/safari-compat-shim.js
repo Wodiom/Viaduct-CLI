@@ -19,7 +19,20 @@ var __C2S_CDP__; try { __C2S_CDP__ = !(__C2S_PROXY_CONFIG__ && __C2S_PROXY_CONFI
 // so no ring write path ever ships disabled-but-present.
 var __C2S_DEBUG__ = false;
 // __C2S_DEBUG_RING__
-(function () {
+// Every global the shim uses after boot is a parameter, bound to the value it has now. A
+// hardened bundle takes the globals away once it has booted: LavaMoat's "scuttling"
+// (MetaMask) replaces each property of globalThis with an accessor that throws. A timer or a
+// listener of ours that then named setTimeout, console or chrome threw too, in content
+// scripts and in the background alike, and took the extension's own messaging with it.
+// fetch, XMLHttpRequest and WebSocket are left out: the shim replaces those on the global.
+(function (
+  chrome, browser, window, self, document, location, history, navigator, console, setTimeout,
+  clearTimeout, setInterval, clearInterval, performance, crypto, atob, btoa, structuredClone,
+  Promise, Object, Array, String, Number, Boolean, Math, Date, JSON, RegExp, Error, TypeError,
+  Map, Set, WeakMap, WeakSet, Proxy, Symbol, ArrayBuffer, Uint8Array, encodeURIComponent,
+  decodeURIComponent, URL, URLSearchParams, Event, MessageEvent, CustomEvent, EventTarget,
+  CloseEvent, Blob, Headers, Request, Response, AbortController
+) {
   "use strict";
   var api = typeof browser !== "undefined" ? browser : (typeof chrome !== "undefined" ? chrome : null);
   if (!api) return;
@@ -84,7 +97,7 @@ var __C2S_DEBUG__ = false;
       var __g = (typeof globalThis !== "undefined") ? globalThis
         : (typeof self !== "undefined") ? self
         : (typeof window !== "undefined") ? window : null;
-      if (__g) __g.chrome = browser;
+      if (__g) { __g.chrome = browser; chrome = browser; }
     } catch (e) {}
   }
   var hasChrome = typeof chrome !== "undefined";
@@ -121,6 +134,8 @@ var __C2S_DEBUG__ = false;
     try { if (typeof window !== "undefined" && __globals.indexOf(window) < 0) __globals.push(window); } catch (e) {}
   })();
   function __publishGlobal(name, value) {
+    if (name === "chrome") chrome = value;
+    else if (name === "browser") browser = value;
     for (var gi = 0; gi < __globals.length; gi++) {
       var g = __globals[gi];
       try { g[name] = value; if (g[name] === value) continue; } catch (e) {}
@@ -10097,4 +10112,57 @@ var __C2S_DEBUG__ = false;
       try { if (typeof __C2S_DEBUG_WRITE__ === "function") __C2S_DEBUG_WRITE__(["[c2s] shim aborted early: " + String((__shimErr && __shimErr.message) || __shimErr)]); } catch (e) {}
     }
   }
-})();
+})(
+  typeof chrome === "undefined" ? undefined : chrome,
+  typeof browser === "undefined" ? undefined : browser,
+  typeof window === "undefined" ? undefined : window,
+  typeof self === "undefined" ? undefined : self,
+  typeof document === "undefined" ? undefined : document,
+  typeof location === "undefined" ? undefined : location,
+  typeof history === "undefined" ? undefined : history,
+  typeof navigator === "undefined" ? undefined : navigator,
+  typeof console === "undefined" ? undefined : console,
+  typeof setTimeout === "undefined" ? undefined : setTimeout,
+  typeof clearTimeout === "undefined" ? undefined : clearTimeout,
+  typeof setInterval === "undefined" ? undefined : setInterval,
+  typeof clearInterval === "undefined" ? undefined : clearInterval,
+  typeof performance === "undefined" ? undefined : performance,
+  typeof crypto === "undefined" ? undefined : crypto,
+  typeof atob === "undefined" ? undefined : atob,
+  typeof btoa === "undefined" ? undefined : btoa,
+  typeof structuredClone === "undefined" ? undefined : structuredClone,
+  typeof Promise === "undefined" ? undefined : Promise,
+  typeof Object === "undefined" ? undefined : Object,
+  typeof Array === "undefined" ? undefined : Array,
+  typeof String === "undefined" ? undefined : String,
+  typeof Number === "undefined" ? undefined : Number,
+  typeof Boolean === "undefined" ? undefined : Boolean,
+  typeof Math === "undefined" ? undefined : Math,
+  typeof Date === "undefined" ? undefined : Date,
+  typeof JSON === "undefined" ? undefined : JSON,
+  typeof RegExp === "undefined" ? undefined : RegExp,
+  typeof Error === "undefined" ? undefined : Error,
+  typeof TypeError === "undefined" ? undefined : TypeError,
+  typeof Map === "undefined" ? undefined : Map,
+  typeof Set === "undefined" ? undefined : Set,
+  typeof WeakMap === "undefined" ? undefined : WeakMap,
+  typeof WeakSet === "undefined" ? undefined : WeakSet,
+  typeof Proxy === "undefined" ? undefined : Proxy,
+  typeof Symbol === "undefined" ? undefined : Symbol,
+  typeof ArrayBuffer === "undefined" ? undefined : ArrayBuffer,
+  typeof Uint8Array === "undefined" ? undefined : Uint8Array,
+  typeof encodeURIComponent === "undefined" ? undefined : encodeURIComponent,
+  typeof decodeURIComponent === "undefined" ? undefined : decodeURIComponent,
+  typeof URL === "undefined" ? undefined : URL,
+  typeof URLSearchParams === "undefined" ? undefined : URLSearchParams,
+  typeof Event === "undefined" ? undefined : Event,
+  typeof MessageEvent === "undefined" ? undefined : MessageEvent,
+  typeof CustomEvent === "undefined" ? undefined : CustomEvent,
+  typeof EventTarget === "undefined" ? undefined : EventTarget,
+  typeof CloseEvent === "undefined" ? undefined : CloseEvent,
+  typeof Blob === "undefined" ? undefined : Blob,
+  typeof Headers === "undefined" ? undefined : Headers,
+  typeof Request === "undefined" ? undefined : Request,
+  typeof Response === "undefined" ? undefined : Response,
+  typeof AbortController === "undefined" ? undefined : AbortController
+);
