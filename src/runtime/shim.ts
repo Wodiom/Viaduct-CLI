@@ -1,4 +1,5 @@
-import { writeFileSync, readFileSync, readdirSync, copyFileSync, existsSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { writeFileSync, readFileSync, readdirSync, copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { join, dirname, relative, basename, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import type { Manifest } from "../types.js";
@@ -36,6 +37,10 @@ export const ICLOUD_SYNC_FILENAME = "icloud-sync.js";
 /** Where convert() leaves a --debug build's RPC token: next to CONVERSION_REPORT.md. */
 export const DEBUG_RPC_TOKEN_FILENAME = "debug-rpc.token";
 
+/** Isolated-world half of the page-world fallback, and the directory of the MAIN-world halves. */
+const PAGE_WORLD_FILENAME = "__viaduct-page-world.js";
+const PAGE_WORLD_DIR = "__viaduct-page-world";
+
 /** Scripts viaduct stages itself; a scan of the extension's own code passes over them. */
 const OWN_FILES = [
   SHIM_FILENAME,
@@ -45,6 +50,7 @@ const OWN_FILES = [
   ACTION_HOTKEY_FILENAME,
   USERSCRIPTS_CS_FILENAME,
   PAGE_SCRIPT_FILENAME,
+  PAGE_WORLD_FILENAME,
 ];
 
 /**
@@ -594,11 +600,11 @@ const MODULE_SYNTAX_RE =
   /(?<![\w$.])(?:import\s*(?:\.\s*meta\b|["'`{*])|import\s+[\w$]+\s*(?:,\s*[{*]|from\b)|export\s*(?:default\b|[{*]|(?:const|let|var|function|class|async)\b))/g;
 
 /**
- * True when a converted service-worker bundle genuinely needs ES-module loading: it
- * uses `import`/`export` statements or `import.meta`. Dynamic `import()` is legal in a
- * classic script and does NOT count, nor does an example in a comment or a string.
+ * True when a script can only run as an ES module: it uses `import`/`export` statements
+ * or `import.meta`. Dynamic `import()` is legal in a classic script and does NOT count,
+ * nor does an example in a comment or a string.
  */
-function swNeedsModule(src: string): boolean {
+function hasModuleSyntax(src: string): boolean {
   return matchesInCode(src, MODULE_SYNTAX_RE).length > 0;
 }
 
@@ -707,7 +713,7 @@ export function convertServiceWorkerToBackgroundPage(
   // — identity-polyfill.js already loads as a classic <script> above. Strip it so the
   // bundle can load classic; keep it (and module) when the SW has other ESM syntax.
   const swWithoutInjected = swSrc.replace(/^import\s+["'][^"']*identity-polyfill\.js["'];\s*\n?/, "");
-  const useModule = manifest.background?.type === "module" || (chunkFiles.length > 0 && webpackChunkGlobals(swSrc).length > 0) || swNeedsModule(swWithoutInjected);
+  const useModule = manifest.background?.type === "module" || (chunkFiles.length > 0 && webpackChunkGlobals(swSrc).length > 0) || hasModuleSyntax(swWithoutInjected);
   if (!useModule) {
     // Written as a module, run as a classic script on a page: its top level would be
     // the window's. `const top` is a syntax error there, `var status = false` becomes
@@ -956,26 +962,6 @@ const PAGE_WORLD_INJECT_RES = [
 ];
 
 /**
- * Re-declare every page-world script a content script injects via
- * `<script src=runtime.getURL(X)>` as a `world:"MAIN"` content script. Safari runs
- * MAIN-world content scripts with extension privilege — CSP-exempt — reproducing the
- * Chrome behavior where web-accessible-resource scripts bypass the page CSP. This is the
- * generic fix for "extension works in Chrome, its page-world script is CSP-blocked in
- * Safari"; the injected targets are read straight from the bundled source, nothing is
- * extension-specific.
- *
- * Scans ALL bundled scripts, not just declared content_scripts, because the injecting
- * script is often registered dynamically from background code (chrome.scripting.
- * registerContentScripts) rather than declared in the manifest.
- *
- * world:"MAIN" needs Safari 18.4+. On older Safari the entry is ignored (or run in the
- * isolated world, where proxying the isolated globals is a harmless no-op) — the page-world
- * code stays dead exactly as it is today, so there is no regression. The extension's own
- * (now redundant) `<script>` injection is left in place: it still fails the page CSP
- * harmlessly while the MAIN-world content script does the real work. Returns the wired
- * resource paths.
- */
-/**
  * Give chrome.userScripts a way to actually reach the page.
  *
  * The shim's userScripts registry has no way to inject on its own: it lives in the
@@ -1110,20 +1096,79 @@ export function wireUserScriptsContentScript(
   return USERSCRIPTS_CS_FILENAME;
 }
 
-export function wirePageWorldMainInjection(dir: string, manifest: Manifest): string[] {
-  if (!Array.isArray(manifest.content_scripts)) manifest.content_scripts = [];
+/**
+ * Where a page may load `path` as a web-accessible resource: match patterns, or null
+ * when the manifest doesn't list it. MV2 lists plain names, open to every page.
+ */
+function webAccessibleFrom(manifest: Manifest, path: string): string[] | null {
+  const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  const names = (resources: string[]) => resources.some((glob) =>
+    new RegExp(`^/*${glob.replace(/^\/+/, "").replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*+/g, ".*")}$`).test(path));
+  const war = manifest.web_accessible_resources;
+  if (names(strings(war))) return ["<all_urls>"];
+  const from = new Set<string>();
+  for (const entry of Array.isArray(war) ? war : []) {
+    if (entry && typeof entry === "object" && names(strings(entry.resources))) strings(entry.matches).forEach((m) => from.add(m));
+  }
+  return from.size > 0 ? [...from] : null;
+}
+
+/**
+ * Code that puts the names a script declares at its top level on the window. In a
+ * <script> every later script on the page sees them; from a function body they have to
+ * be handed out.
+ */
+function handOutTopLevelNames(src: string): string {
+  const out = new Map<string, string>();
+  const declaration = /(?<![\w$.])(?:(let|const|class)|var|(?:async\s+)?function\s*\*?)\s+([A-Za-z_$][\w$]*)/y;
+  let depth = 0;
+  walkCode(src, 0, (c, i) => {
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (depth === 0 && (c === "v" || c === "l" || c === "c" || c === "f" || c === "a")) {
+      declaration.lastIndex = i;
+      const m = declaration.exec(src);
+      // `const name` leaves window.name alone; `var name` is window.name.
+      if (m) out.set(m[2], `${m[1] ? `if(!(${JSON.stringify(m[2])} in window))` : ""}window[${JSON.stringify(m[2])}]=${m[2]};`);
+    }
+    return false;
+  });
+  return [...out.values()].join("");
+}
+
+/**
+ * Keep page-world scripts working where the page's CSP refuses them. A content script
+ * puts one in the page with `<script src=runtime.getURL(X)>`; Chrome exempts
+ * web-accessible resources from the page CSP and Safari versions have not, so under a
+ * strict policy (YouTube) the element fires `error` and X never runs. A world:"MAIN"
+ * content script is exempt (Safari 18.4+), so each X gets a twin declared as one.
+ *
+ * The twin holds X's code without running it. An isolated-world script watches the
+ * elements the extension's own code points at X, and only when one fails does it have
+ * the twin run, in that element's place: `document.currentScript` is the element, and
+ * the element then fires `load`. So X runs once per injection, when Chrome would run
+ * it, whether the page allows the element or not. (Declaring X itself as a MAIN-world
+ * script ran it at document_start on every matched page, and a second time wherever the
+ * element was allowed.) Where the entry is ignored the failed element fails as before.
+ *
+ * Scans ALL bundled scripts, not just declared content_scripts, because the injecting
+ * script is often registered dynamically from background code (chrome.scripting.
+ * registerContentScripts). Only web-accessible targets count: a page can load nothing
+ * else, so any other is a script an extension page loads for itself.
+ *
+ * Returns each wired resource with the content script that stands in for it.
+ */
+export function wirePageWorldMainInjection(dir: string, manifest: Manifest): Array<{ target: string; twin: string }> {
   // target → the files (staged-relative) that inject it
   const targets = new Map<string, Set<string>>();
   for (const file of walkScripts(dir)) {
-    if (OWN_FILES.includes(basename(file))) continue;
+    const rel = relative(dir, file).replace(/\\/g, "/");
+    if (OWN_FILES.includes(basename(file)) || rel.startsWith(`${PAGE_WORLD_DIR}/`)) continue;
     let src: string;
     try { src = readFileSync(file, "utf-8"); } catch { continue; }
     if (src.indexOf(".getURL") === -1) continue;
-    const rel = relative(dir, file).replace(/\\/g, "/");
     for (const re of PAGE_WORLD_INJECT_RES) {
-      re.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(src)) !== null) {
+      for (const m of src.matchAll(re)) {
         const t = m[2].replace(/^\.?\/+/, "");
         if (!targets.has(t)) targets.set(t, new Set());
         targets.get(t)!.add(rel);
@@ -1133,48 +1178,120 @@ export function wirePageWorldMainInjection(dir: string, manifest: Manifest): str
   if (targets.size === 0) return [];
 
   // Mirror the content-script reach (match patterns + frame options) of the entries whose
-  // files inject the target, so the MAIN-world twin runs exactly where its injector would.
+  // files inject the target, so the MAIN-world twin is there exactly where its injector is.
   // One extension can stage a different page script per site (Language Reactor: YouTube,
   // Netflix, Amazon); each twin keeps to its own site. An injector no declared entry lists
-  // (registered at runtime) falls back to the reach of every declared entry.
-  const reachOf = (entries: NonNullable<Manifest["content_scripts"]>) => {
-    const matches = new Set<string>();
-    let allFrames = false;
-    let matchAboutBlank = false;
-    for (const cs of entries) {
-      for (const mt of cs.matches ?? []) matches.add(mt);
-      if (cs.all_frames) allFrames = true;
-      if (cs.match_about_blank) matchAboutBlank = true;
-    }
-    return { matches: matches.size > 0 ? [...matches] : ["<all_urls>"], allFrames, matchAboutBlank };
+  // (registered at runtime) falls back to the reach of every declared entry, or with none
+  // to the pages the resource is open to.
+  type ContentScripts = NonNullable<Manifest["content_scripts"]>;
+  const reachOf = (entries: ContentScripts, orElse: string[]) => {
+    const matches = new Set(entries.flatMap((cs) => cs.matches ?? []));
+    return {
+      matches: matches.size > 0 ? [...matches] : orElse,
+      all_frames: entries.some((cs) => cs.all_frames) || undefined,
+      match_about_blank: entries.some((cs) => cs.match_about_blank) || undefined,
+    };
   };
-  const isolated = manifest.content_scripts.filter((cs) => cs.world !== "MAIN");
+  const files = (cs: ContentScripts[number]) =>
+    (Array.isArray(cs.js) ? cs.js : []).map((p) => (typeof p === "string" ? p.replace(/^\.?\/+/, "").replace(/\\/g, "/") : ""));
+  const scripts: ContentScripts = Array.isArray(manifest.content_scripts) ? manifest.content_scripts : [];
+  const isolated = scripts.filter((cs) => cs.world !== "MAIN");
+  // The page can see and send this event, which gets it nothing it can't have by loading
+  // the web-accessible file itself. The hash keeps two converted extensions apart.
+  const event = `__viaduct-page-world-${createHash("sha256").update(JSON.stringify([manifest.name, [...targets.keys()]])).digest("hex").slice(0, 16)}`;
 
-  const wired: string[] = [];
+  const wired: Array<{ target: string; twin: string }> = [];
+  const twins: ContentScripts = [];
   for (const [target, injectors] of targets) {
     if (OWN_FILES.includes(basename(target))) continue;
     // Must be a real file we can run as a content script.
-    if (!existsSync(join(dir, target))) continue;
-    // Idempotent: skip if already a MAIN-world entry (re-convert, or the OAuth
-    // page-bridge which registers its own MAIN-world script).
-    const already = manifest.content_scripts.some(
-      (cs) => cs.world === "MAIN" && Array.isArray(cs.js) && cs.js.includes(target),
-    );
-    if (already) continue;
-    const owners = isolated.filter(
-      (cs) => Array.isArray(cs.js) && cs.js.some((j) => typeof j === "string" && injectors.has(j.replace(/^\.?\/+/, "").replace(/\\/g, "/"))),
-    );
-    const { matches, allFrames, matchAboutBlank } = reachOf(owners.length > 0 ? owners : isolated);
-    manifest.content_scripts.push({
-      matches,
-      js: [target],
-      run_at: "document_start",
-      all_frames: allFrames || undefined,
-      match_about_blank: matchAboutBlank || undefined,
-      world: "MAIN",
-    });
-    wired.push(target);
+    const file = stagePath(dir, target);
+    if (!file || !isFile(file)) continue;
+    const openTo = webAccessibleFrom(manifest, target);
+    if (!openTo) continue;
+    // Skip one already declared for the MAIN world: by the author, by the OAuth
+    // page bridge, or by an earlier run of this step.
+    const twin = `${PAGE_WORLD_DIR}/${target}`;
+    if (scripts.some((cs) => cs.world === "MAIN" && files(cs).some((f) => f === target || f === twin))) continue;
+    const src = readFileSync(file, "utf-8").replace(/^\uFEFF/, "");
+    // A content script is a classic script and its body can't sit in a function.
+    if (hasModuleSyntax(src)) continue;
+    const owners = isolated.filter((cs) => files(cs).some((f) => injectors.has(f)));
+    mkdirSync(dirname(join(dir, twin)), { recursive: true });
+    writeFileSync(join(dir, twin), `(function(){var run=function(){${src}
+;${handOutTopLevelNames(src)}};
+document.addEventListener(${JSON.stringify(event)}, function (e) {
+  if (e.detail !== ${JSON.stringify(target)} || e.defaultPrevented) return;
+  e.preventDefault();
+  var el = e.target;
+  var isScript = !!el && el.nodeName === "SCRIPT";
+  if (isScript) try { Object.defineProperty(document, "currentScript", { configurable: true, get: function () { return el; } }); } catch (x) {}
+  try { run.call(window); } finally { if (isScript) delete document.currentScript; }
+}, true);
+})();
+`, "utf-8");
+    twins.push({ ...reachOf(owners.length > 0 ? owners : isolated, openTo), js: [twin], run_at: "document_start", world: "MAIN" });
+    wired.push({ target, twin });
   }
+  if (wired.length === 0) return [];
+
+  writeFileSync(join(dir, PAGE_WORLD_FILENAME), `(function () {
+  // Extension code runs in this world, and setting a script's src here is how it puts a
+  // file of its own into the page. When the page's CSP refuses one, have the world:"MAIN"
+  // script that holds the same code run it instead. The page has its own prototypes and
+  // sees none of this.
+  var TARGETS = ${JSON.stringify(wired.map((w) => w.target))};
+  var EVENT = ${JSON.stringify(event)};
+  var api = typeof browser !== "undefined" && browser && browser.runtime ? browser : chrome;
+  var proto = HTMLScriptElement.prototype;
+  var src = Object.getOwnPropertyDescriptor(proto, "src");
+  if (!src || !src.set) return;
+  var root = new URL(api.runtime.getURL(""));
+  function targetOf(url) {
+    try {
+      var u = new URL(String(url), location.href);
+      // Safari spells the extension's host in upper case in some places, lower in others.
+      if (u.protocol !== root.protocol || u.host.toLowerCase() !== root.host.toLowerCase()) return "";
+      var path = decodeURIComponent(u.pathname).replace(/^\\/+/, "");
+      return TARGETS.indexOf(path) >= 0 ? path : "";
+    } catch (e) { return ""; }
+  }
+  var watched = new WeakMap();
+  function watch(el, url) {
+    var target = targetOf(url);
+    var known = watched.has(el);
+    if (known || target) watched.set(el, target);
+    if (known || !target) return;
+    el.addEventListener("error", function (e) {
+      var target = watched.get(el);
+      if (!target) return;
+      var ask = new CustomEvent(EVENT, { detail: target, bubbles: true, composed: true, cancelable: true });
+      (el.isConnected ? el : document).dispatchEvent(ask);
+      // Nobody took it (Safari before 18.4 ignores world:"MAIN"): the failure stands.
+      if (!ask.defaultPrevented) return;
+      e.stopImmediatePropagation();
+      el.dispatchEvent(new Event("load"));
+    }, true);
+  }
+  var setAttribute = proto.setAttribute;
+  try {
+    Object.defineProperty(proto, "src", {
+      configurable: true, enumerable: src.enumerable, get: src.get,
+      set: function (url) { watch(this, url); src.set.call(this, url); },
+    });
+    proto.setAttribute = function (name, value) {
+      if (String(name).toLowerCase() === "src") watch(this, value);
+      return setAttribute.apply(this, arguments);
+    };
+  } catch (e) {}
+})();
+`, "utf-8");
+  // First, so it is in place before the extension's own document_start scripts.
+  manifest.content_scripts = [
+    { ...reachOf(twins, []), js: [PAGE_WORLD_FILENAME], run_at: "document_start" },
+    ...scripts,
+    ...twins,
+  ];
   return wired;
 }
 
