@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { matchBalancedParen } from "../dist/runtime/shim.js";
+import { matchBalancedParen } from "../dist/runtime/js-source.js";
 
 // Index of the `(` that opens an importScripts(...) call.
 const open = (s) => { const m = /\bimportScripts\s*\(/.exec(s); return m.index + m[0].length - 1; };
@@ -52,4 +52,15 @@ for (const kw of ["return", "in", "of", "new", "delete", "void", "case", "do",
 test("a genuine keyword-led regex is still a regex (return /x/)", () => {
   assert.equal(callOf('importScripts((function(){return /a)b/})(), "w.js")'),
     '((function(){return /a)b/})(), "w.js")');
+});
+
+test("a regex after an if head or a spread, and a division after ++ or a minified `of`, stay in step", () => {
+  assert.equal(callOf(`importScripts((()=>{if(a)/["')]/.test(b)})(), "w.js")`), `((()=>{if(a)/["')]/.test(b)})(), "w.js")`);
+  assert.equal(callOf(`importScripts([.../["')]/.exec(b)], "w.js")`), `([.../["')]/.exec(b)], "w.js")`);
+  assert.equal(callOf(`importScripts(i++/2, ")", 1/2)`), `(i++/2, ")", 1/2)`);
+  assert.equal(callOf(`importScripts(of/2, ")", 1/2)`), `(of/2, ")", 1/2)`);
+});
+
+test("a keyword after a sentence-ending comment still takes a regex", () => {
+  assert.equal(callOf(`importScripts(function(){ // done.\n return /[)"]/.test(b)}())`), `(function(){ // done.\n return /[)"]/.test(b)}())`);
 });
