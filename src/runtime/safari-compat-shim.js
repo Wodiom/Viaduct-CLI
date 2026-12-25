@@ -8418,6 +8418,12 @@ var __C2S_DEBUG__ = false;
         } catch (e) {}
         return false;
       }
+      // Only decidable when the extension's own Chrome id is known; a bundle may spell
+      // that one out where runtime.id is Safari's.
+      function otherExtension(to) {
+        if (!to || typeof to !== "string" || !CHROME_ID || to === CHROME_ID) return false;
+        try { return to !== probe.runtime.id; } catch (e) { return false; }
+      }
       function bridgeSend() {
         // Chrome's signature is sendMessage([extensionId], message, [options], [callback]):
         // a trailing function is the callback, three arguments left are (id, message,
@@ -8428,6 +8434,8 @@ var __C2S_DEBUG__ = false;
         var msg = a.length >= 3 ? a[1]
           : (a.length === 2 && (typeof a[0] === "string" || a[0] == null)) ? a[1]
           : a[0];
+        var to = (a.length >= 3 || (a.length === 2 && typeof a[0] === "string")) ? a[0] : null;
+        if (otherExtension(to)) return nativeSend.apply(null, arguments);
         if (bgLacksShim && !isInternalMessage(msg)) return cb ? nativeSend(msg, cb) : nativeSend(msg);
         var id = uid("m-"), reqKey = REQ + id, rspKey = RSP + id, ackKeys = [ACK + id + ":bg", ACK + id + ":pg"];
         var p = new Promise(function (resolve, reject) {

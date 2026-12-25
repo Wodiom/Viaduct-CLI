@@ -116,7 +116,7 @@ export function extension({ manifest = { background: { page: "background.html" }
     vm.createContext(sandbox);
     const realm = { chrome, natives, timers, onChanged, onMessage, sandbox, close() { clk.close(path); realms.splice(realms.indexOf(realm), 1); } };
     realms.push(realm);
-    vm.runInContext(shimSource({ origin: chromeId ? "chrome-extension://" + chromeId : "", hosts: [] }), sandbox);
+    vm.runInContext(shimSource({ chromeOrigin: chromeId ? "chrome-extension://" + chromeId : "" }), sandbox);
     natives.length = 0; // the shim's own boot traffic
     return realm;
   }
