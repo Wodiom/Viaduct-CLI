@@ -1,6 +1,7 @@
 import { cpSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync, lstatSync, statSync, realpathSync, copyFileSync } from "node:fs";
 import { basename, join, dirname, resolve, relative, sep, posix } from "node:path";
 import { cleanExtendedAttributes } from "./extract.js";
+import { parseJsonc } from "../manifest/manifest.js";
 import type { Manifest } from "../types.js";
 
 /** Names/globs excluded from the clean staged extension. */
@@ -244,6 +245,7 @@ export function guardLocaleTailMessage(stageDir: string): number {
     const file = join(localesDir, entry.name, "messages.json");
     if (!existsSync(file)) continue;
     let raw: string;
+    let rewritten = false;
     try {
       raw = readFileSync(file, "utf-8");
     } catch {
@@ -252,24 +254,30 @@ export function guardLocaleTailMessage(stageDir: string): number {
     // Only touch a catalog we can confirm is a non-empty JSON object — a broken or
     // empty one has no last message to lose, and rewriting it could only make things
     // worse. A leading BOM is fine (Chrome accepts it, and many catalogs ship one), and
-    // the textual insert below keeps it. Otherwise strict: after a trailing comma the
-    // insert would produce `,,`.
+    // the textual insert below keeps it.
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
     } catch {
-      continue;
+      // Chrome also accepts comments in a catalog. Safari doesn't: it drops the whole
+      // file, so every getMessage is "" and a __MSG_ name leaves the manifest without
+      // one. Write those back as plain JSON (a trailing comma goes the same way).
+      try {
+        parsed = parseJsonc(raw);
+      } catch {
+        continue;
+      }
+      raw = JSON.stringify(parsed, null, 2);
+      rewritten = true;
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
     const keys = Object.keys(parsed as Record<string, unknown>);
-    if (keys.length === 0 || keys[keys.length - 1] === LOCALE_TAIL_GUARD) continue;
-    const close = raw.lastIndexOf("}");
-    if (close < 0) continue;
-    const next =
-      raw.slice(0, close) +
-      `,"${LOCALE_TAIL_GUARD}":{"message":"viaduct"}` +
-      raw.slice(close);
-    writeFileSync(file, next, "utf-8");
+    if (keys.length === 0) continue;
+    if (keys[keys.length - 1] !== LOCALE_TAIL_GUARD) {
+      const close = raw.lastIndexOf("}");
+      raw = raw.slice(0, close) + `,"${LOCALE_TAIL_GUARD}":{"message":"viaduct"}` + raw.slice(close);
+    } else if (!rewritten) continue;
+    writeFileSync(file, raw, "utf-8");
     modified++;
   }
   return modified;
