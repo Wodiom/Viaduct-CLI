@@ -4617,19 +4617,14 @@ var __C2S_DEBUG__ = false;
     chrome.pageCapture = chrome.pageCapture || {};
     fill(chrome.pageCapture, { saveAsMHTML: rejectUnsupported("pageCapture") });
 
-    // chrome.readingList — Safari's native Reading List has no JS API, so emulate
-    // it over an extension-private store in storage.local (like bookmarks): real
-    // add/remove/update/query keyed by URL, with live events. Not the user's actual
-    // Safari Reading List (unreachable), but the API behaves and persists.
-    chrome.readingList = chrome.readingList || {};
-    (function () {
-      var KEY = "__viaduct_readinglist__";
-      var added = eventList(), removed = eventList(), updated = eventList();
-      // Every call reads the list from storage and a change writes it straight back,
-      // one call at a time. A copy kept across calls was written back wholesale, so an
-      // entry another context added in between (the popup, next to a background that
-      // had already loaded) was lost everywhere.
-      var memory = {}; // no storage.local: this context only
+    // A store in storage.local behind an emulated API. Every call reads it from storage
+    // and a change writes it straight back, one call at a time. A copy kept across calls
+    // was written back wholesale, so an entry another context added in between (the popup,
+    // next to a background that had already loaded) was lost everywhere. `initial()` makes
+    // the value for an empty store. run(fn, cb, writes): fn(value) returns the call's
+    // result, `writes` saves value afterwards.
+    var storedCalls = function (KEY, initial) {
+      var memory = initial(); // no storage.local: this context only
       var area = function () { try { return chrome.storage && chrome.storage.local; } catch (e) { return null; } };
       var settleOnce = function (resolve) {
         var done = false;
@@ -4639,41 +4634,44 @@ var __C2S_DEBUG__ = false;
         return new Promise(function (resolve) {
           var a = area();
           if (!a) { resolve(memory); return; }
-          var fin = settleOnce(function (g) { var v = g && g[KEY]; resolve(v && typeof v === "object" ? v : {}); });
+          var fin = settleOnce(function (g) { var v = g && g[KEY]; resolve(v && typeof v === "object" ? v : initial()); });
           try {
             var r = a.get(KEY, function (g) { try { void chrome.runtime.lastError; } catch (e) {} fin(g); });
             if (r && typeof r.then === "function") r.then(fin, function () { fin(null); });
           } catch (e) { fin(null); }
         });
       };
-      var save = function (entries) {
+      var save = function (value) {
         return new Promise(function (resolve) {
           var a = area();
-          if (!a) { memory = entries; resolve(); return; }
+          if (!a) { memory = value; resolve(); return; }
           var fin = settleOnce(resolve);
           try {
-            var b = {}; b[KEY] = entries;
+            var b = {}; b[KEY] = value;
             var r = a.set(b, function () { try { void chrome.runtime.lastError; } catch (e) {} fin(); });
             if (r && typeof r.then === "function") r.then(fin, fin);
           } catch (e) { fin(); }
         });
       };
       var chain = Promise.resolve();
-      // fn(entries) returns the call's result; `writes` saves entries afterwards.
-      var run = function (fn, cb, writes) {
-        var p = chain.then(load).then(function (entries) {
-          var v = fn(entries);
-          return writes ? save(entries).then(function () { return v; }) : v;
+      return function (fn, cb, writes) {
+        var p = chain.then(load).then(function (value) {
+          var v = fn(value);
+          return writes ? save(value).then(function () { return v; }) : v;
         });
         chain = p.then(function () {}, function () {});
-        if (typeof cb !== "function") return p;
-        p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (e) {
-          setLastErr({ message: e.message });
-          try { cb(undefined); } catch (e2) {}
-          setLastErr(null);
-        });
-        return undefined;
+        return settleCall(p, cb);
       };
+    };
+
+    // chrome.readingList — Safari's native Reading List has no JS API, so emulate
+    // it over an extension-private store in storage.local (like bookmarks): real
+    // add/remove/update/query keyed by URL, with live events. Not the user's actual
+    // Safari Reading List (unreachable), but the API behaves and persists.
+    chrome.readingList = chrome.readingList || {};
+    (function () {
+      var added = eventList(), removed = eventList(), updated = eventList();
+      var run = storedCalls("__viaduct_readinglist__", function () { return {}; });
       var norm = function (e) { return { url: e.url, title: e.title || "", hasBeenRead: !!e.hasBeenRead, creationTime: e.creationTime || Date.now(), lastUpdateTime: e.lastUpdateTime || Date.now() }; };
       fill(chrome.readingList, {
         addEntry: function (entry, cb) {
@@ -5701,60 +5699,41 @@ var __C2S_DEBUG__ = false;
     });
 
     // chrome.bookmarks — Safari exposes no bookmark API, so emulate the whole thing
-    // against a flat node map persisted in chrome.storage.local. Real CRUD, search,
+    // against a flat node map kept in chrome.storage.local. Real CRUD, search,
     // tree assembly, and live events (onCreated/onRemoved/onChanged/onMoved). The
     // store is per-extension (not the user's real Safari bookmarks — impossible to
     // reach), but every method behaves and persists, so extensions that keep their
     // own bookmark-like data work end-to-end.
-    // In-memory cache + write-through to storage.local; single-context
-    // correctness. Cross-context live sync would need storage.onChanged rebroadcast —
-    // add if a real extension drives bookmarks from both popup and SW at once.
+    // Every context reads and writes the one stored tree; events fire only in the context
+    // that made the change.
     chrome.bookmarks = chrome.bookmarks || {};
     (function () {
-      var KEY = "__viaduct_bookmarks__";
-      var nodes = null;      // id -> { id, parentId, index, title, url?, dateAdded }
-      var nextId = 3;        // 0/1/2 reserved for roots
-      var loaded = false, loadQueue = [];
+      // The stored tree while a call runs on it, id -> { id, parentId, index, title, url?,
+      // dateAdded }. 0/1/2 are the root folders.
+      var nodes = null, nextId = 3;
       var bmEvent = function () { var ls = []; return { _ls: ls,
         addListener: function (f) { if (typeof f === "function") ls.push(f); },
         removeListener: function (f) { var i = ls.indexOf(f); if (i >= 0) ls.splice(i, 1); },
         hasListener: function (f) { return ls.indexOf(f) >= 0; },
         _emit: function () { var a = arguments, snap = ls.slice(); for (var i = 0; i < snap.length; i++) { try { snap[i].apply(null, a); } catch (e) {} } } }; };
       var onCreated = bmEvent(), onRemoved = bmEvent(), onChanged = bmEvent(), onMoved = bmEvent();
-      var seed = function () {
-        nodes = {
-          "0": { id: "0", title: "", index: 0, children: ["1", "2"] },
+      var run = storedCalls("__viaduct_bookmarks__", function () {
+        return { nextId: 3, nodes: {
+          "0": { id: "0", title: "", index: 0 },
           "1": { id: "1", parentId: "0", index: 0, title: "Bookmarks Bar", dateAdded: Date.now(), dateGroupModified: Date.now() },
           "2": { id: "2", parentId: "0", index: 1, title: "Other Bookmarks", dateAdded: Date.now(), dateGroupModified: Date.now() },
-        };
-        nextId = 3;
+        } };
+      });
+      var onTree = function (fn, cb, writes) {
+        return run(function (store) {
+          nodes = store.nodes; nextId = store.nextId;
+          var v = fn();
+          store.nextId = nextId;
+          return v;
+        }, cb, writes);
       };
-      var persist = function () {
-        try {
-          if (chrome.storage && chrome.storage.local) {
-            var blob = {}; blob[KEY] = { nodes: nodes, nextId: nextId };
-            chrome.storage.local.set(blob);
-          }
-        } catch (e) {}
-      };
-      var ensure = function (cb) {
-        if (loaded) { cb(); return; }
-        loadQueue.push(cb);
-        if (loadQueue.length > 1) return; // a load is already in flight
-        var finish = function () { loaded = true; var q = loadQueue.slice(); loadQueue = []; for (var i = 0; i < q.length; i++) try { q[i](); } catch (e) {} };
-        try {
-          if (chrome.storage && chrome.storage.local) {
-            chrome.storage.local.get(KEY, function (got) {
-              var saved = got && got[KEY];
-              if (saved && saved.nodes && saved.nodes["0"]) { nodes = saved.nodes; nextId = saved.nextId || 3; }
-              else seed();
-              finish();
-            });
-            return;
-          }
-        } catch (e) {}
-        seed(); finish();
-      };
+      var read = function (fn, cb) { return onTree(fn, cb, false); };
+      var change = function (fn, cb) { return onTree(fn, cb, true); };
       // Public node shape (Chrome omits children for leaves; parentId/url only when set).
       var pub = function (id) {
         var n = nodes[id]; if (!n) return null;
@@ -5773,17 +5752,17 @@ var __C2S_DEBUG__ = false;
       var reindex = function (parentId) { var ids = childIds(parentId); for (var i = 0; i < ids.length; i++) nodes[ids[i]].index = i; };
 
       fill(chrome.bookmarks, {
-        getTree: function (cb) { return promiseOrCb(function () { return [subtree("0")]; }, cb); },
-        getSubTree: function (id, cb) { return promiseOrCb(function () { var t = subtree(id); return t ? [t] : []; }, cb); },
+        getTree: function (cb) { return read(function () { return [subtree("0")]; }, cb); },
+        getSubTree: function (id, cb) { return read(function () { var t = subtree(id); return t ? [t] : []; }, cb); },
         get: function (ids, cb) {
-          return promiseOrCb(function () {
+          return read(function () {
             var arr = Array.isArray(ids) ? ids : [ids];
             return arr.map(function (i) { return pub(String(i)); }).filter(Boolean);
           }, cb);
         },
-        getChildren: function (id, cb) { return promiseOrCb(function () { return childIds(String(id)).map(pub); }, cb); },
+        getChildren: function (id, cb) { return read(function () { return childIds(String(id)).map(pub); }, cb); },
         getRecent: function (n, cb) {
-          return promiseOrCb(function () {
+          return read(function () {
             var leaves = [];
             for (var k in nodes) if (nodes[k].url != null) leaves.push(pub(k));
             leaves.sort(function (a, b) { return (b.dateAdded || 0) - (a.dateAdded || 0); });
@@ -5791,7 +5770,7 @@ var __C2S_DEBUG__ = false;
           }, cb);
         },
         search: function (query, cb) {
-          return promiseOrCb(function () {
+          return read(function () {
             var q = typeof query === "string" ? { query: query } : (query || {});
             var terms = q.query ? String(q.query).toLowerCase().split(/\s+/).filter(Boolean) : [];
             var out = [];
@@ -5810,7 +5789,7 @@ var __C2S_DEBUG__ = false;
           }, cb);
         },
         create: function (b, cb) {
-          return promiseOrCb(function () {
+          return change(function () {
             b = b || {};
             var parentId = b.parentId != null ? String(b.parentId) : "1";
             if (!nodes[parentId]) throw new Error("Can't find parent bookmark for new bookmark.");
@@ -5822,21 +5801,20 @@ var __C2S_DEBUG__ = false;
             // shift siblings at/after idx
             var sib = childIds(parentId);
             for (var i = 0; i < sib.length; i++) if (sib[i] !== id && nodes[sib[i]].index >= idx) nodes[sib[i]].index++;
-            reindex(parentId); persist();
+            reindex(parentId);
             var node = pub(id); onCreated._emit(id, node); return node;
           }, cb);
         },
         update: function (id, changes, cb) {
-          return promiseOrCb(function () {
+          return change(function () {
             id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
             if (changes) { if (changes.title != null) n.title = changes.title; if (changes.url != null && n.url != null) n.url = changes.url; }
-            persist();
             var info = { title: n.title || "" }; if (n.url != null) info.url = n.url;
             onChanged._emit(id, info); return pub(id);
           }, cb);
         },
         move: function (id, dest, cb) {
-          return promiseOrCb(function () {
+          return change(function () {
             id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
             if (id === "0" || id === "1" || id === "2") throw new Error("Can't modify the root bookmark folders.");
             var oldParent = n.parentId, oldIndex = n.index;
@@ -5852,52 +5830,31 @@ var __C2S_DEBUG__ = false;
             var count = childIds(newParent).filter(function (c) { return c !== id; }).length;
             var newIndex = dest && dest.index != null ? Math.max(0, Math.min(dest.index, count)) : count;
             n.parentId = newParent; n.index = newIndex;
-            reindex(oldParent); reindex(newParent); persist();
+            reindex(oldParent); reindex(newParent);
             onMoved._emit(id, { parentId: newParent, index: n.index, oldParentId: oldParent, oldIndex: oldIndex });
             return pub(id);
           }, cb);
         },
         remove: function (id, cb) {
-          return promiseOrCb(function () {
+          return change(function () {
             id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
             if (n.url == null && childIds(id).length) throw new Error("Can't remove non-empty folder (use removeTree).");
-            var parentId = n.parentId, index = n.index; delete nodes[id]; reindex(parentId); persist();
+            var parentId = n.parentId, index = n.index; delete nodes[id]; reindex(parentId);
             onRemoved._emit(id, { parentId: parentId, index: index, node: n }); return undefined;
           }, cb);
         },
         removeTree: function (id, cb) {
-          return promiseOrCb(function () {
+          return change(function () {
             id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
             var parentId = n.parentId, index = n.index;
             (function rm(x) { var kids = childIds(x); for (var i = 0; i < kids.length; i++) rm(kids[i]); delete nodes[x]; })(id);
-            reindex(parentId); persist();
+            reindex(parentId);
             onRemoved._emit(id, { parentId: parentId, index: index, node: n }); return undefined;
           }, cb);
         },
         onCreated: onCreated, onRemoved: onRemoved, onChanged: onChanged, onMoved: onMoved,
         onChildrenReordered: event(), onImportBegan: event(), onImportEnded: event(),
       });
-
-      // Run fn after the store loads; honor callback form, else return a promise.
-      // Errors surface as a rejected promise / chrome.runtime.lastError + callback.
-      function promiseOrCb(fn, cb) {
-        if (typeof cb === "function") {
-          ensure(function () {
-            var v;
-            try { v = fn(); }
-            catch (e) {
-              setLastErr({ message: e.message });
-              try { cb(undefined); } finally { setLastErr(null); }
-              return;
-            }
-            setLastErr(null); cb(v);
-          });
-          return undefined;
-        }
-        return new Promise(function (resolve, reject) {
-          ensure(function () { try { resolve(fn()); } catch (e) { reject(e); } });
-        });
-      }
     })();
 
     // chrome.sessions / chrome.topSites — no Safari surface; empty reads.
