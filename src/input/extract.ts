@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, readdirSync, statSync, fstatSync, lstatSync, writeFileSync, mkdirSync, openSync, readSync, closeSync, realpathSync, rmSync } from "node:fs";
-import { join, extname, resolve, sep } from "node:path";
+import { existsSync, readFileSync, readdirSync, statSync, fstatSync, lstatSync, writeFileSync, mkdirSync, openSync, readSync, closeSync, realpathSync, rmSync, renameSync, cpSync } from "node:fs";
+import { join, extname, dirname, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { run } from "../util.js";
 import { parseJsonc } from "../manifest/manifest.js";
@@ -105,6 +105,39 @@ function unzipTo(zipPath: string, destDir: string): void {
   }
   makeWritable(destDir);
   assertNoPathEscape(destDir);
+  splitBackslashNames(destDir);
+}
+
+/**
+ * Some Windows zip tools write entry names with backslashes ("js\bg.js"). Both extractors
+ * take those as one file name, so every path the manifest names looks missing. Move each
+ * such file to the path it stands for. Runs after assertNoPathEscape, which leaves no
+ * symlink a move could follow out of the tree.
+ */
+function splitBackslashNames(destDir: string): void {
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      if (!entry.name.includes("\\")) continue;
+      const parts = entry.name.split("\\").filter((p) => p && p !== ".");
+      if (parts.includes("..")) {
+        throw new Error(`Refusing archive: entry escapes extraction directory (zip-slip): ${entry.name}`);
+      }
+      const target = join(dir, ...parts);
+      // "js\" is a folder entry, which comes out as an empty file; "a\b/c.js" as a folder
+      // named "a\b", whose contents may have to join files already moved to a/b.
+      if (entry.isDirectory()) cpSync(full, target, { recursive: true });
+      else if (entry.name.endsWith("\\")) mkdirSync(target, { recursive: true });
+      else {
+        mkdirSync(dirname(target), { recursive: true });
+        renameSync(full, target);
+        continue;
+      }
+      rmSync(full, { recursive: true, force: true });
+    }
+  };
+  walk(destDir);
 }
 
 /**
