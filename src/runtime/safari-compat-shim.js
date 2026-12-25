@@ -183,6 +183,27 @@ var __C2S_DEBUG__ = false;
   hasChrome = typeof chrome !== "undefined";
   if (!api) return;
 
+  // WebKit caches the JS wrapper of a namespace, storage area or event weakly, and the
+  // shim's patches live on that wrapper (or on the prototype it holds). A local array does
+  // not keep one alive: it is reachable only from closures the wrapper itself holds, so the
+  // whole cycle is garbage once the boot-time work settles. Parsing a large bundle then
+  // collects it, and the bundle's own read gets a fresh wrapper with the native methods
+  // (live: chrome.runtime.onInstalled, so Claude opened a sign-in tab on every reload;
+  // measured for scripting and storage.sync too). Root every patched object on the page's
+  // global, which lives as long as the listeners do.
+  var c2sPins = null;
+  function pin(obj) {
+    if (!c2sPins) {
+      var g = __globals[0] || {};
+      try { c2sPins = g.__c2sPins; } catch (e) {}
+      if (!Array.isArray(c2sPins)) {
+        c2sPins = [];
+        try { Object.defineProperty(g, "__c2sPins", { value: c2sPins, configurable: true }); } catch (e) {}
+      }
+    }
+    if (c2sPins.indexOf(obj) < 0) c2sPins.push(obj);
+  }
+
   // Chrome's namespace functions don't care what `this` is: bundles copy them out
   //   scripting: { executeScript: chrome.scripting.executeScript }   // Hypothesis
   // and call them off another object. WebKit keeps them on the namespace's prototype
@@ -204,6 +225,7 @@ var __C2S_DEBUG__ = false;
         for (var ki = 0; ki < keys.length; ki++) {
           var ns; try { ns = roots[ri][keys[ki]]; } catch (e) { continue; }
           if (!ns || typeof ns !== "object") continue;
+          pin(ns);
           var proto = Object.getPrototypeOf(ns);
           // A plain object's prototype is some realm's Object.prototype (null above it);
           // rebinding that would rebind isPrototypeOf itself. Only real namespace
@@ -619,21 +641,9 @@ var __C2S_DEBUG__ = false;
       // In place on the native event, the same move the storage relay makes on
       // runtime.onMessage; the bundle keeps its own function, so removeListener and
       // hasListener translate it to the wrapper the native event holds.
-      // WebKit caches an event's JS wrapper weakly, and the overrides below live on
-      // that wrapper. A local array does not hold it: the array is reachable only from
-      // closures the wrapper itself holds, so once the storage read above settles the
-      // whole cycle is garbage. Parsing a large bundle's module chunks then collects it,
-      // and the bundle's own chrome.runtime.onInstalled read gets a fresh wrapper with
-      // the native addListener, so the raw "install" reaches it (live: Claude opened a
-      // sign-in tab on every reload even with the version recorded). Root the wrappers
-      // on the page's global object, which lives as long as the listeners do.
-      var pinned = [];
-      try { Object.defineProperty(window, "__c2sInstallPins", { value: pinned, configurable: true }); } catch (e) {}
-      if (window.__c2sInstallPins !== pinned) { try { window.__c2sInstallPins = pinned; } catch (e) {} }
       function patch(rt) {
         var ev = rt && rt.onInstalled;
         if (!ev || typeof ev.addListener !== "function" || ev.addListener.__c2sInstallCorrected) return;
-        pinned.push(ev);
         var add = ev.addListener, remove = ev.removeListener, has = ev.hasListener;
         var addW = function (fn) { return add.call(ev, correct(fn)); };
         addW.__c2sInstallCorrected = true;
@@ -1204,6 +1214,7 @@ var __C2S_DEBUG__ = false;
   // assignment fails on that descriptor, so try assignment first (cheap, works when the
   // slot is writable) and fall back to defineProperty, verifying each took.
   function installOverride(obj, name, fn) {
+    pin(obj);
     try { obj[name] = fn; if (obj[name] === fn) return true; } catch (e) {}
     try { Object.defineProperty(obj, name, { value: fn, writable: true, configurable: true }); if (obj[name] === fn) return true; } catch (e) {}
     return false;
