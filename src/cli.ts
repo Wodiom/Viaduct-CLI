@@ -726,7 +726,7 @@ async function main(): Promise<void> {
   let archiveMode = values.archive || exportMethod !== undefined;
   // A config's category is the default for the runs that archive; the others ignore it.
   if (configApplied.has("app-category") && !archiveMode) values["app-category"] = undefined;
-  if (values.upload && exportMethod !== "app-store" && exportMethod !== "testflight") {
+  if (values.upload && exportMethod !== "app-store" && exportMethod !== "testflight" && !(exportMethod !== undefined && configYields("upload", "export"))) {
     fail(
       exportMethod === undefined
         ? "--upload sends an export to App Store Connect; add --export app-store or --export testflight."
@@ -783,7 +783,7 @@ async function main(): Promise<void> {
       fail("--ipa writes the app to a file instead of installing it; pass --ipa or --install, not both.");
       process.exit(2);
     }
-    if (values["no-build"] || values["temp-load"]) {
+    if (values["temp-load"] || (values["no-build"] && !configYields("no-build", "ipa"))) {
       fail("--ipa requires a build; remove --no-build / --temp-load.");
       process.exit(2);
     }
