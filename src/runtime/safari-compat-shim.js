@@ -2294,10 +2294,13 @@ var __C2S_DEBUG__ = false;
     // context reloads on change, and reads wait for the first load. Stale tab ids
     // from an earlier browser session are pruned against the live tab list.
     var GROUPS_KEY = "__c2sTabGroups";
+    var c2sGroupsWriter = uid(Math.random().toString(36).slice(2)); // names this context's writes
+    var c2sGroupsLoaded = false;
+    var c2sGroupsChanged = null; // (before) => raise the events for what another context did
     var c2sGroupsWrite = function () {
       try {
         if (!(chrome.storage && chrome.storage.local)) return;
-        var o = {}; o[GROUPS_KEY] = { groups: c2sGroups, map: c2sTabGroup, next: c2sNextGid };
+        var o = {}; o[GROUPS_KEY] = { groups: c2sGroups, map: c2sTabGroup, next: c2sNextGid, by: c2sGroupsWriter };
         var p = chrome.storage.local.set(o, function () { try { void chrome.runtime.lastError; } catch (e) {} });
         if (p && typeof p.catch === "function") p.catch(function () {});
       } catch (e) {}
@@ -2352,6 +2355,7 @@ var __C2S_DEBUG__ = false;
                 for (var g in c2sGroups) { var any = false; for (var t2 in c2sTabGroup) if (c2sTabGroup[t2] === +g) { any = true; break; } if (!any) { delete c2sGroups[g]; changed = true; } }
                 if (changed) c2sGroupsWrite();
               }
+              c2sGroupsLoaded = true;
               resolve();
             };
             setTimeout(function () { finish(null); }, 2000);
@@ -2368,7 +2372,13 @@ var __C2S_DEBUG__ = false;
         });
         if (chrome.storage.onChanged && chrome.storage.onChanged.addListener) {
           chrome.storage.onChanged.addListener(internalListener(function (changes, area) {
-            if (area === "local" && changes && changes[GROUPS_KEY]) c2sGroupsLoad(changes[GROUPS_KEY].newValue);
+            if (area !== "local" || !changes || !changes[GROUPS_KEY]) return;
+            var v = changes[GROUPS_KEY].newValue;
+            // Our own write coming back: already applied, and maybe changed since.
+            if (v && v.by === c2sGroupsWriter) return;
+            var before = Object.assign({}, c2sGroups);
+            c2sGroupsLoad(v);
+            if (c2sGroupsLoaded && c2sGroupsChanged) c2sGroupsChanged(before);
           }));
         }
       }
@@ -2391,6 +2401,15 @@ var __C2S_DEBUG__ = false;
       var evCreated = liveEvent(), evUpdated = liveEvent(), evRemoved = liveEvent(), evMoved = liveEvent();
       var tabsOf = function (gid) {
         var ids = []; for (var t in c2sTabGroup) if (c2sTabGroup[t] === gid) ids.push(+t); return ids;
+      };
+      c2sGroupsChanged = function (before) {
+        var id, g, was;
+        for (id in c2sGroups) {
+          g = c2sGroups[id]; was = before[id];
+          if (!was) evCreated.__emit(Object.assign({}, g));
+          else if (was.title !== g.title || was.color !== g.color || was.collapsed !== g.collapsed || was.windowId !== g.windowId) evUpdated.__emit(Object.assign({}, g));
+        }
+        for (id in before) if (!c2sGroups[id]) evRemoved.__emit(Object.assign({}, before[id]));
       };
       // A group ends with its last tab.
       var dropIfEmpty = function (gid) {
