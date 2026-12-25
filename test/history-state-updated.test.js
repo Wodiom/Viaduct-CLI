@@ -69,7 +69,7 @@ function runShim() {
   return { chrome, update, close, relay, relayRaw, answerTo, dispose };
 }
 
-test("the answer to a report says whether anything is listening", (t) => {
+test("a report is answered when something is listening", (t) => {
   // A page-world pushState with no preceding input is invisible to a content script that
   // only watches in bursts after input (measured on Safari 26: no re-injection, no report),
   // and that is the navigation Cloaked's login turns on. So the content script watches
@@ -78,7 +78,7 @@ test("the answer to a report says whether anything is listening", (t) => {
   t.after(dispose);
 
   // The answer object comes out of the VM realm, so read the field rather than compare shapes.
-  assert.equal(answerTo("https://a.example/1").__c2sNavWatch, false, "nobody listens yet");
+  assert.equal(answerTo("https://a.example/1"), undefined, "nobody listens yet");
 
   const fn = () => {};
   chrome.webNavigation.onHistoryStateUpdated.addListener(fn);
@@ -89,13 +89,23 @@ test("the answer to a report says whether anything is listening", (t) => {
   assert.equal(answerTo("https://a.example/3").__c2sNavWatch, true, "the fragment listener still wants it");
 });
 
+// A report reaches every open extension page and the first answer wins. An options page
+// answering "nobody listens" could beat the background, and the tab never armed the watch.
+test("a context without a listener stays silent instead of answering no", (t) => {
+  const page = runShim(), bg = runShim();
+  t.after(() => { page.dispose(); bg.dispose(); });
+  bg.chrome.webNavigation.onHistoryStateUpdated.addListener(() => {});
+  assert.equal(page.answerTo("https://a.example/"), undefined);
+  assert.equal(bg.answerTo("https://a.example/").__c2sNavWatch, true);
+});
+
 test("dropping the last listener stops asking pages for a standing watch", (t) => {
   const { chrome, answerTo, dispose } = runShim();
   t.after(dispose);
   const fn = () => {};
   chrome.webNavigation.onHistoryStateUpdated.addListener(fn);
   chrome.webNavigation.onHistoryStateUpdated.removeListener(fn);
-  assert.equal(answerTo("https://a.example/9").__c2sNavWatch, false);
+  assert.equal(answerTo("https://a.example/9"), undefined);
 });
 
 test("a same-document URL change fires onHistoryStateUpdated", (t) => {

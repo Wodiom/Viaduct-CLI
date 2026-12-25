@@ -5852,7 +5852,7 @@ var __C2S_DEBUG__ = false;
       chrome.webNavigation.onReferenceFragmentUpdated = fragEv;
       // A content script cannot see the page's own pushState, and watching for one costs a
       // timer in the page — a cost nobody should pay for an event their extension never
-      // reads. So the answer to each report below says whether anything is listening here,
+      // reads. So a context with a listener says so in answer to each report below,
       // and the sender turns that into a standing watch. It rides the report that already
       // exists: no extra message, and no storage key for a bundle that enumerates
       // storage.local to trip over.
@@ -5907,8 +5907,10 @@ var __C2S_DEBUG__ = false;
             var prev = __lastTabUrl[tabId];
             __lastTabUrl[tabId] = next;
             if (prev) __emitNav(tabId, prev, next, sender.frameId, sender.documentId);
-            // Answered synchronously, so this reply wins over any the bundle might send.
-            try { if (typeof respond === "function") respond({ __c2sNavWatch: __navWanted() }); } catch (e) {}
+            // Only a context that listens answers. The report reaches every open extension
+            // page and the first reply wins, so an options page saying "not here" would
+            // talk the tab out of the watch the background needs.
+            try { if (typeof respond === "function" && __navWanted()) respond({ __c2sNavWatch: true }); } catch (e) {}
           }));
         }
       } catch (e) {}
