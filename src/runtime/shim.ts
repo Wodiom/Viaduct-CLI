@@ -354,16 +354,29 @@ function headInsertIndex(html: string): number {
   return -1;
 }
 
+// A page is read and written as latin1, one character per byte: it can be in any
+// encoding (windows-1251, Shift_JIS), the markup looked for and inserted is ASCII, and
+// decoding it as UTF-8 would replace every other character for good.
+const readPage = (file: string) => readFileSync(file, "latin1");
+const writePage = (file: string, page: string) => writeFileSync(file, page, "latin1");
+const UTF8_BOM = "\u00EF\u00BB\u00BF";
+
 /**
  * Insert markup at the top of the page's head. A page with no `<head>` tag gets it
  * after its doctype: anything but whitespace or comments ahead of `<!DOCTYPE html>`
  * drops the page into quirks mode, which reflows layout built for standards mode
  * (Violentmonkey's install page ships `<!DOCTYPE html>` with no head).
  */
-function insertAtHeadStart(html: string, markup: string): string {
+function insertAtHeadStart(page: string, markup: string): string {
+  // A byte order mark counts only as the file's first bytes.
+  const bom = page.startsWith(UTF8_BOM) ? UTF8_BOM : "";
+  return bom + insertAtTop(page.slice(bom.length), markup);
+}
+
+function insertAtTop(html: string, markup: string): string {
   const at = headInsertIndex(html);
   if (at >= 0) return html.slice(0, at) + "\n    " + markup + html.slice(at);
-  const doctype = /^(?:\uFEFF)?(?:\s|<!--[\s\S]*?-->)*<!doctype\b[^>]*>/i.exec(html);
+  const doctype = /^(?:\s|<!--[\s\S]*?-->)*<!doctype\b[^>]*>/i.exec(html);
   if (doctype) return html.slice(0, doctype[0].length) + "\n" + markup + html.slice(doctype[0].length);
   return markup + "\n" + html;
 }
@@ -380,7 +393,7 @@ function walkHtmlFiles(dir: string, acc: string[] = []): string[] {
     if (name === "node_modules" || name === ".git" || name.startsWith("__MACOSX")) continue;
     const full = join(dir, name);
     if (entry.isDirectory()) walkHtmlFiles(full, acc);
-    else if (entry.isFile() && name.toLowerCase().endsWith(".html")) acc.push(full);
+    else if (entry.isFile() && /\.html?$/i.test(name)) acc.push(full);
   }
   return acc;
 }
@@ -434,7 +447,7 @@ function pageHandlesDarkMode(dir: string, htmlFile: string, html: string): boole
 }
 
 /**
- * Is this .html file a page, rather than a markup partial the extension fetches and
+ * Is this HTML file a page, rather than a markup partial the extension fetches and
  * inserts into a live document? A partial (LastPass ships `<div id='alertText'></div>`
  * dialogs that jQuery `.load()`s into its vault) must be left alone: tags injected into
  * it are inserted along with it, and jQuery runs each `<script src>` it inserts through
@@ -452,7 +465,7 @@ export function injectShimIntoHtmlPages(dir: string, polyfillFile?: string): num
   const polyTag = polyfillFile ? `<script src="/${polyfillFile}"></script>` : "";
   let count = 0;
   for (const file of walkHtmlFiles(dir)) {
-    let html = readFileSync(file, "utf-8");
+    let html = readPage(file);
     if (!isHtmlDocument(html)) continue;
     // A light page needs Chrome's light rendering. `color-scheme:light` alone is not
     // enough: Safari sets the scheme but leaves the canvas transparent and the
@@ -483,7 +496,7 @@ export function injectShimIntoHtmlPages(dir: string, polyfillFile?: string): num
     const missing = [polyTag, shimTag, csTag].filter((t) => t && !html.includes(t));
     if (missing.length === 0) continue;
     html = insertAtHeadStart(html, missing.join("\n    "));
-    writeFileSync(file, html, "utf-8");
+    writePage(file, html);
     count++;
   }
   return count;
@@ -499,11 +512,11 @@ export function injectPageScript(dir: string, source: string): number {
   const shimTag = `<script src="/${SHIM_FILENAME}"></script>`;
   let count = 0;
   for (const file of walkHtmlFiles(dir)) {
-    let html = readFileSync(file, "utf-8");
+    let html = readPage(file);
     if (html.includes(tag) || !isHtmlDocument(html)) continue;
     const at = html.indexOf(shimTag);
     html = at >= 0 ? html.slice(0, at + shimTag.length) + "\n    " + tag + html.slice(at + shimTag.length) : insertAtHeadStart(html, tag);
-    writeFileSync(file, html, "utf-8");
+    writePage(file, html);
     count++;
   }
   return count;
@@ -540,7 +553,7 @@ export function injectPopupSizing(dir: string, popupFile: string, fullHeight = f
   }
   let html: string;
   try {
-    html = readFileSync(file, "utf-8");
+    html = readPage(file);
   } catch {
     return;
   }
@@ -592,8 +605,7 @@ export function injectPopupSizing(dir: string, popupFile: string, fullHeight = f
   // the specificity tiebreak, which is why a plain `:root` override didn't take.
   const flexAnchor = `:root:root:root{justify-content:flex-start!important;align-items:flex-start!important;}`;
   const style = `<style id="${marker}">:root{color-scheme:light dark;}${sizeFloor}${flexAnchor}</style>`;
-  html = insertAtHeadStart(html, style);
-  writeFileSync(file, html, "utf-8");
+  writePage(file, insertAtHeadStart(html, style));
 }
 
 const MODULE_SYNTAX_RE =
