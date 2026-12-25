@@ -678,7 +678,7 @@ export function analyzeManifest(m: Manifest): ManifestAnalysis {
     });
   }
 
-  if (mv === 3 && m.background?.type === "module") {
+  if (mv === 3 && m.background?.type === "module" && typeof m.background.service_worker === "string") {
     issues.push({
       severity: "warning",
       category: "background",
@@ -1076,7 +1076,10 @@ export function transformManifest(
   if (mv === 2 && out.background && typeof out.background === "object") {
     out.background.persistent = false;
   }
-  if (mv === 3 && out.background?.type === "module" && !opts.keepModuleBackground) {
+  // Only a worker is rebuilt as background.html, which picks module or classic from the
+  // source. A background.scripts list (Firefox-style MV3) reaches Safari as declared, and
+  // Safari loads it as modules only while the type is there.
+  if (mv === 3 && out.background?.type === "module" && typeof out.background.service_worker === "string" && !opts.keepModuleBackground) {
     delete out.background.type;
   }
 
