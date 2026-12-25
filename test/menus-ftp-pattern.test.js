@@ -9,6 +9,7 @@ import { shimSource } from "../dist/runtime/shim.js";
 // accept; ftp had been wrongly whitelisted, so it slipped through. It must be stripped.
 function makeContext() {
   const created = [];
+  const updated = [];
   const sandbox = {
     console,
     setTimeout, clearTimeout, setInterval, clearInterval,
@@ -25,6 +26,7 @@ function makeContext() {
       contextMenus: {
         // Native create records what it actually received (after shim sanitization).
         create(props, cb) { created.push(props); if (typeof cb === "function") cb(); return 1; },
+        update(...args) { updated.push(args); return Promise.resolve(); },
       },
     },
   };
@@ -33,7 +35,7 @@ function makeContext() {
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(shimSource(), sandbox);
-  return { sandbox, created };
+  return { sandbox, created, updated };
 }
 
 test("menus.create strips ftp://, rewrites host-wildcard file://, keeps http/https", () => {
@@ -70,10 +72,27 @@ test("menus.create registers nothing when every context is Safari-less", () => {
   assert.equal(id, undefined);
 });
 
-test("menus.create drops documentUrlPatterns entirely when only ftp was present", () => {
+test("an item whose patterns are all unknown to Safari shows up nowhere, not everywhere", () => {
   const { sandbox, created } = makeContext();
   sandbox.chrome.contextMenus.create({ id: "x", documentUrlPatterns: ["ftp://*/*"] });
-  assert.equal(created.length, 1);
+  assert.equal(created.length, 1, "it still exists, for its children and for update()");
+  assert.deepEqual(Array.from(created[0].documentUrlPatterns), ["https://viaduct.invalid/*"]);
+  sandbox.chrome.contextMenus.create({ id: "y", documentUrlPatterns: [] });
   // An empty array is itself invalid, so the key must be removed, not left as [].
-  assert.equal(created[0].documentUrlPatterns, undefined);
+  assert.ok(!("documentUrlPatterns" in created[1]));
+});
+
+test("an item for the extension's own pages keeps its pattern", () => {
+  const { sandbox, created } = makeContext();
+  const own = sandbox.chrome.runtime.getURL("*");
+  sandbox.chrome.contextMenus.create({ id: "a", contexts: ["page"], documentUrlPatterns: [own] });
+  assert.deepEqual(Array.from(created[0].documentUrlPatterns), [own]);
+});
+
+test("menus.update is held to the same rules as create", () => {
+  const { sandbox, updated } = makeContext();
+  const props = { contexts: ["browser_action", "page"], documentUrlPatterns: ["https://*/*", "ftp://*/*"] };
+  sandbox.chrome.contextMenus.update("a", props);
+  assert.deepEqual(JSON.parse(JSON.stringify(updated)), [["a", { contexts: ["action", "page"], documentUrlPatterns: ["https://*/*"] }]]);
+  assert.equal(props.documentUrlPatterns.length, 2, "the caller's object is left alone");
 });

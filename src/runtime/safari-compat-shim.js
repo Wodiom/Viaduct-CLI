@@ -5141,7 +5141,8 @@ var __C2S_DEBUG__ = false;
     // scheme it doesn't recognize ("'abp:*' is not a valid pattern") and throws,
     // aborting the caller. Chrome silently ignores unknown patterns. uBlock registers
     // an "abp:*" targetUrlPattern. Wrap create to drop patterns that don't parse as a
-    // standard http/https/file/ftp/* match so the menu item still registers.
+    // standard http/https/file/ftp/* match so the menu item still registers. The
+    // extension's own pages count: Safari parses its own scheme in any host case.
     try {
       var __menuNs = chrome.contextMenus || chrome.menus;
       if (__menuNs && typeof __menuNs.create === "function" && !__menuNs.__c2sCreate) {
@@ -5149,8 +5150,12 @@ var __C2S_DEBUG__ = false;
         var __okPattern = function (p) {
           // Safari's menus.create ALSO rejects ftp:// patterns ("'ftp://*/*' is not a
           // valid pattern" — TWP registers them), so ftp is NOT in the allowed set.
-          return typeof p === "string" && (p === "<all_urls>" || /^(\*|https?|file):\/\//i.test(p));
+          return typeof p === "string" && (p === "<all_urls>" || /^(\*|https?|file|safari-web-extension):\/\//i.test(p));
         };
+        // An item whose patterns Safari knows none of shows up nowhere in practice, where
+        // one without patterns shows up everywhere. It still has to exist, for its children
+        // and for a later update(), so it gets a pattern no page can match.
+        var __NO_PAGE = "https://viaduct.invalid/*";
         var __sanitizePatterns = function (arr) {
           if (!Array.isArray(arr)) return arr;
           var out = arr.filter(__okPattern).map(function (p) {
@@ -5160,7 +5165,8 @@ var __C2S_DEBUG__ = false;
             // local file"; rewrite to the hostless form Safari parses.
             return /^file:\/\/\*\//i.test(p) ? p.replace(/^file:\/\/\*\//i, "file:///") : p;
           });
-          return out.length ? out : undefined; // empty array would itself be invalid
+          if (out.length) return out;
+          return arr.length ? [__NO_PAGE] : undefined; // an empty array would itself be invalid
         };
         // Safari (current) rejects Chrome's MV2-era context aliases with a throw that
         // aborts the create ("'page_action' is not a valid context" — TWP, live in the
@@ -5178,28 +5184,40 @@ var __C2S_DEBUG__ = false;
           }
           return out.length ? out : undefined;
         };
+        // Sanitize a shallow COPY — callers reuse/inspect their properties object, and
+        // Chrome never mutates it.
+        var __sanitizeMenuProps = function (props) {
+          if (!props || typeof props !== "object") return props;
+          var out = {}; for (var __ck in props) out[__ck] = props[__ck];
+          ["targetUrlPatterns", "documentUrlPatterns"].forEach(function (k) {
+            if (!(k in out)) return;
+            out[k] = __sanitizePatterns(out[k]);
+            if (out[k] === undefined) delete out[k];
+          });
+          if (Array.isArray(out.contexts)) out.contexts = __sanitizeContexts(out.contexts);
+          else delete out.contexts;
+          return out;
+        };
         var __wrapMenuCreate = function (props, cb) {
-          if (props && typeof props === "object") {
-            try {
-              // Sanitize a shallow COPY — callers reuse/inspect their properties
-              // object, and Chrome's create() never mutates it.
-              var __copy = {}; for (var __ck in props) __copy[__ck] = props[__ck]; props = __copy;
-              if ("targetUrlPatterns" in props) props.targetUrlPatterns = __sanitizePatterns(props.targetUrlPatterns);
-              if ("documentUrlPatterns" in props) props.documentUrlPatterns = __sanitizePatterns(props.documentUrlPatterns);
-              if ("contexts" in props) {
-                props.contexts = __sanitizeContexts(props.contexts);
-                // A contexts array that sanitized to nothing means the item only
-                // existed for surfaces Safari doesn't have; register nothing.
-                if (props.contexts === undefined) return undefined;
-              }
-              if (props.targetUrlPatterns === undefined) delete props.targetUrlPatterns;
-              if (props.documentUrlPatterns === undefined) delete props.documentUrlPatterns;
-            } catch (e) {}
-          }
+          props = __sanitizeMenuProps(props);
+          // A contexts array that sanitized to nothing means the item only existed for
+          // surfaces Safari doesn't have; register nothing.
+          if (props && "contexts" in props && props.contexts === undefined) return undefined;
           return __createRetryingWithoutCb(function (c) { return c ? __menuCreate(props, c) : __menuCreate(props); }, cb);
         };
         try { __menuNs.create = __wrapMenuCreate; __menuNs.__c2sCreate = true; } catch (e) {
           try { Object.defineProperty(__menuNs, "create", { value: __wrapMenuCreate, writable: true, configurable: true }); __menuNs.__c2sCreate = true; } catch (e2) {}
+        }
+        if (typeof __menuNs.update === "function") {
+          var __menuUpdate = __menuNs.update.bind(__menuNs);
+          installOverride(__menuNs, "update", function (id, props) {
+            var args = Array.prototype.slice.call(arguments);
+            if (props && typeof props === "object") {
+              args[1] = __sanitizeMenuProps(props);
+              if (args[1].contexts === undefined) delete args[1].contexts;
+            }
+            return __menuUpdate.apply(null, args);
+          });
         }
       }
     } catch (e) {}
