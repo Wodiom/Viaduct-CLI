@@ -7111,6 +7111,18 @@ var __C2S_DEBUG__ = false;
   try { if (Array.isArray(__C2S_PROXY_CONFIG__.dnrStatic)) dnrStaticRulesets = __C2S_PROXY_CONFIG__.dnrStatic; } catch (e) {}
   var dnrStaticEnabled = Object.create(null);
   var DNR_STATIC_KEY = "__c2sDnrStaticRulesets";
+  // Single static rules turned off with updateStaticRules: { rulesetId: [ruleId] }.
+  var dnrDisabledStatic = {};
+  var DNR_DISABLED_KEY = "__c2sDnrDisabledStaticRules";
+  function dnrReadDisabledStatic() {
+    return new Promise(function (resolve) {
+      var fin = function (res) { resolve((res && res[DNR_DISABLED_KEY]) || {}); };
+      try {
+        var p = api.storage.local.get(DNR_DISABLED_KEY, function (res) { try { void (api.runtime && api.runtime.lastError); } catch (e) {} fin(res); });
+        if (p && typeof p.then === "function") p.then(fin, function () { fin(null); });
+      } catch (e) { fin(null); }
+    });
+  }
   var dnrStaticStored = null; // the id list last read from or written to storage, as JSON
   var dnrStaticFromSafari = false;
   function dnrSetStaticEnabled(ids) {
@@ -7175,7 +7187,9 @@ var __C2S_DEBUG__ = false;
         });
         if (api.storage.onChanged && api.storage.onChanged.addListener) {
           api.storage.onChanged.addListener(internalListener(function (changes, area) {
-            if (area !== "local" || !changes || !changes[DNR_STATIC_KEY]) return;
+            if (area !== "local" || !changes) return;
+            if (changes[DNR_DISABLED_KEY]) dnrDisabledStatic = changes[DNR_DISABLED_KEY].newValue || {};
+            if (!changes[DNR_STATIC_KEY]) return;
             var nv = changes[DNR_STATIC_KEY].newValue;
             if (!Array.isArray(nv)) return;
             dnrStaticStored = JSON.stringify(nv.map(String).sort());
@@ -7183,6 +7197,7 @@ var __C2S_DEBUG__ = false;
           }));
         }
       }
+      dnrReadDisabledStatic().then(function (map) { dnrDisabledStatic = map; });
       // Safari's own answer outranks the stored copy; read it after the storage
       // load so the mirror only writes when the two differ.
       (sp || Promise.resolve()).then(dnrRefreshStaticEnabled).catch(function () {});
@@ -7197,7 +7212,8 @@ var __C2S_DEBUG__ = false;
     for (var si = 0; si < dnrStaticRulesets.length; si++) {
       var srs = dnrStaticRulesets[si];
       if (!srs || !dnrStaticEnabled[String(srs.id)] || !Array.isArray(srs.rules)) continue;
-      for (var sj = 0; sj < srs.rules.length; sj++) { if (dnrRuleMatchesOwnRequest(srs.rules[sj], url, method)) rules.push(srs.rules[sj]); }
+      var off = dnrDisabledStatic[srs.id] || [];
+      for (var sj = 0; sj < srs.rules.length; sj++) { if (off.indexOf(srs.rules[sj].id) < 0 && dnrRuleMatchesOwnRequest(srs.rules[sj], url, method)) rules.push(srs.rules[sj]); }
     }
     // Session after dynamic, so at equal priority the session rule wins.
     ["dynamic", "session"].forEach(function (store) {
@@ -7326,6 +7342,71 @@ var __C2S_DEBUG__ = false;
       UnsupportedRegexReason: { SYNTAX_ERROR: "syntaxError", MEMORY_LIMIT_EXCEEDED: "memoryLimitExceeded" },
     };
     for (var dk in dnrEnums) { if (!dnrNs[dk]) { try { dnrNs[dk] = dnrEnums[dk]; } catch (e) {} } }
+    // Chrome's limits and ruleset ids. Safari ships only the ruleset counts and the
+    // combined dynamic + session cap.
+    var dnrConsts = {
+      DYNAMIC_RULESET_ID: "_dynamic", SESSION_RULESET_ID: "_session",
+      GUARANTEED_MINIMUM_STATIC_RULES: 30000,
+      MAX_NUMBER_OF_STATIC_RULESETS: 100, MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: 50,
+      MAX_NUMBER_OF_DYNAMIC_RULES: 30000, MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES: 5000,
+      MAX_NUMBER_OF_SESSION_RULES: 5000, MAX_NUMBER_OF_UNSAFE_SESSION_RULES: 5000,
+      MAX_NUMBER_OF_REGEX_RULES: 1000,
+      GETMATCHEDRULES_QUOTA_INTERVAL: 10, MAX_GETMATCHEDRULES_CALLS_PER_INTERVAL: 20,
+    };
+    for (var dc in dnrConsts) { if (dnrNs[dc] === undefined) { try { dnrNs[dc] = dnrConsts[dc]; } catch (e) {} } }
+    var dnrDual = function (p, cb) {
+      if (typeof cb !== "function") return p;
+      p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (e) {
+        setLastErr({ message: String((e && e.message) || e) });
+        try { cb(); } catch (e2) {}
+        setLastErr(null);
+      });
+    };
+    // Safari can't turn off a single static rule. Remember which ones the extension
+    // turned off, so what it reads back is what it set and a blocker that asks before
+    // registering its own rules (AdGuard) gets past the question. Safari keeps applying
+    // the rule; only the header rules the shim applies itself really stop.
+    if (typeof dnrNs.updateStaticRules !== "function" && typeof dnrNs.getDisabledRuleIds !== "function") {
+      var dnrStaticTail = Promise.resolve();
+      installOverride(dnrNs, "getDisabledRuleIds", function (opts, cb) {
+        return dnrDual(dnrStaticTail.then(dnrReadDisabledStatic).then(function (map) {
+          return (map[opts && opts.rulesetId] || []).slice();
+        }), cb);
+      });
+      installOverride(dnrNs, "updateStaticRules", function (opts, cb) {
+        var update = dnrStaticTail.then(dnrReadDisabledStatic).then(function (map) {
+          var id = opts && opts.rulesetId, on = (opts && opts.enableRuleIds) || [], off = (opts && opts.disableRuleIds) || [];
+          var ids = (map[id] || []).filter(function (r) { return on.indexOf(r) < 0 && off.indexOf(r) < 0; }).concat(off);
+          if (ids.length) map[id] = ids; else delete map[id];
+          dnrDisabledStatic = map;
+          if (off.length) dbg("[c2s] DNR updateStaticRules: Safari keeps applying " + off.length + " rule(s) turned off in " + id);
+          var obj = {}; obj[DNR_DISABLED_KEY] = map;
+          return api.storage.local.set(obj);
+        }).then(function () {});
+        dnrStaticTail = update.catch(function () {});
+        return dnrDual(update, cb);
+      });
+    }
+    // What is left of the guaranteed minimum once the enabled rulesets are counted.
+    // The rule files can't change while the extension runs, so each is counted once.
+    if (typeof dnrNs.getAvailableStaticRuleCount !== "function") {
+      var dnrRuleCounts = Object.create(null);
+      var dnrCountRules = function (path) {
+        if (!dnrRuleCounts[path]) {
+          dnrRuleCounts[path] = fetch(chrome.runtime.getURL(path)).then(function (r) { return r.json(); })
+            .then(function (rules) { return Array.isArray(rules) ? rules.length : 0; }, function () { return 0; });
+        }
+        return dnrRuleCounts[path];
+      };
+      installOverride(dnrNs, "getAvailableStaticRuleCount", function (cb) {
+        return dnrDual(dnrReadStaticEnabled().then(function (ids) {
+          var m = chrome.runtime.getManifest(), res = (m.declarative_net_request && m.declarative_net_request.rule_resources) || [];
+          return Promise.all(res.filter(function (r) { return ids ? ids.indexOf(r.id) >= 0 : r.enabled; }).map(function (r) { return dnrCountRules(r.path); }));
+        }).then(function (counts) {
+          return Math.max(0, dnrNs.GUARANTEED_MINIMUM_STATIC_RULES - counts.reduce(function (a, b) { return a + b; }, 0));
+        }), cb);
+      });
+    }
     if (!dnrNs.onRuleMatchedDebug) { try { dnrNs.onRuleMatchedDebug = event(); } catch (e) {} }
     var stripModifyHeaders = function (opts) {
       if (!opts || !Array.isArray(opts.addRules)) return opts;
@@ -7532,12 +7613,7 @@ var __C2S_DEBUG__ = false;
         }).then(function (list) {
           return dnrKeptHeaderRules(store, filter).then(function (kept) { return (Array.isArray(list) ? list : []).concat(kept); });
         });
-        if (typeof cb !== "function") return listed;
-        listed.then(function (list) { setLastErr(null); try { cb(list); } catch (e) {} }, function (e) {
-          setLastErr({ message: String((e && e.message) || e) });
-          try { cb(); } catch (e2) {}
-          setLastErr(null);
-        });
+        return dnrDual(listed, cb);
       };
       if (installOverride(dnrNs, name, wrapped)) wrapped.__c2sWrapped = true;
     };
