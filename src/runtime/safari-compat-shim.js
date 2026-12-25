@@ -884,6 +884,21 @@ var __C2S_DEBUG__ = false;
     if (!rt || typeof rt.connect !== "function" || rt.__c2sConnect) return;
     var nativeConnect = rt.connect; // already bound to the real runtime by mutableNamespace
     var nativeSend = (typeof rt.sendMessage === "function") ? rt.sendMessage.bind(rt) : null;
+    // Both ports below hold the caller's listeners themselves and call them with the
+    // object the caller has, in the argument slots Chrome puts the port in.
+    function fanOut(listeners, args) {
+      var list = listeners.slice();
+      for (var i = 0; i < list.length; i++) { try { list[i].apply(null, args); } catch (e) { try { console.error(e); } catch (x) {} } }
+    }
+    function portListeners(fns) {
+      return {
+        addListener: function (f) { if (typeof f === "function" && fns.indexOf(f) < 0) fns.push(f); },
+        removeListener: function (f) { var i = fns.indexOf(f); if (i >= 0) fns.splice(i, 1); },
+        hasListener: function (f) { return fns.indexOf(f) >= 0; },
+        hasListeners: function () { return fns.length > 0; },
+      };
+    }
+    function throwDisconnected() { throw new Error("Attempting to use a disconnected port object"); }
     function makeProxyPort(connectArgs) {
       var real = null;            // the real Port once connect() succeeds
       var queued = [];            // postMessage payloads buffered pre-connect
@@ -899,8 +914,6 @@ var __C2S_DEBUG__ = false;
         // the bg's onDisconnect fires.
         if (closed) { try { p.disconnect(); } catch (e) {} return; }
         real = p;
-        try { for (var i = 0; i < msgListeners.length; i++) p.onMessage.addListener(msgListeners[i]); } catch (e) {}
-        try { for (var j = 0; j < discListeners.length; j++) p.onDisconnect.addListener(discListeners[j]); } catch (e) {}
         try { for (var k = 0; k < queued.length; k++) p.postMessage(queued[k]); } catch (e) {}
         queued = [];
       }
@@ -911,24 +924,19 @@ var __C2S_DEBUG__ = false;
       // caller is stuck with a disconnected channel.
       function confirmReal(p) {
         if (closed) { try { p.disconnect(); } catch (e) {} return; }
-        var early = true;
         var died = false;
-        try { p.onDisconnect.addListener(function () { if (early) died = true; }); } catch (e) {}
+        try { p.onDisconnect.addListener(function () { if (real === p) lost(); else died = true; }); } catch (e) {}
         // WebKit drops a port message nobody listens for, so listen from the start: a
-        // background that greets in onConnect speaks before the port is confirmed. The
-        // caller's listeners go on after the message in hand, so pass that one on here.
-        var first = function (m) {
-          try { p.onMessage.removeListener(first); } catch (e) {}
-          if (real || closed) return;
-          for (var i = 0, list = msgListeners.slice(); i < list.length; i++) { try { list[i](m, p); } catch (e) {} }
-          wireReal(p);
-        };
-        try { p.onMessage.addListener(first); } catch (e) {}
+        // background that greets in onConnect speaks before the port is confirmed.
+        try {
+          p.onMessage.addListener(function (m) {
+            if (!real) wireReal(p);
+            if (real === p && !closed) fanOut(msgListeners, [m, port]);
+          });
+        } catch (e) {}
         setTimeout(function () {
-          early = false;
           if (real) return;
           if (died && !closed) { setTimeout(tryConnect, CONNECT_RETRY_MS); return; }
-          try { p.onMessage.removeListener(first); } catch (e) {}
           wireReal(p);
         }, 60);
       }
@@ -940,10 +948,12 @@ var __C2S_DEBUG__ = false;
         // caller awaiting onDisconnect to recover/retry hangs forever. Mark closed
         // first so a re-entrant disconnect() in a listener is a no-op, then dispatch
         // the buffered onDisconnect listeners.
+        lost();
+      }
+      function lost() {
         if (closed) return;
         closed = true;
-        var list = discListeners.slice();
-        for (var i = 0; i < list.length; i++) { try { list[i](); } catch (e) {} }
+        fanOut(discListeners, [port]);
       }
       var CONNECT_RETRY_MS = 150, CONNECT_MAX_WAIT_MS = 6000; // single source for the giveUp ceiling
       function tryConnect() {
@@ -956,23 +966,16 @@ var __C2S_DEBUG__ = false;
         if (p) { confirmReal(p); return; }
         setTimeout(tryConnect, CONNECT_RETRY_MS);
       }
-      tryConnect();
       // The proxy Port: same shape as a real Port, forwards to `real` once available.
-      return {
+      var port = {
         name: name,
-        postMessage: function (m) { if (real) { try { return real.postMessage(m); } catch (e) {} } else if (!closed) queued.push(m); },
-        disconnect: function () { closed = true; if (real) { try { return real.disconnect(); } catch (e) {} } },
-        onMessage: {
-          addListener: function (f) { if (typeof f !== "function") return; msgListeners.push(f); if (real) { try { real.onMessage.addListener(f); } catch (e) {} } },
-          removeListener: function (f) { var i = msgListeners.indexOf(f); if (i >= 0) msgListeners.splice(i, 1); if (real) { try { real.onMessage.removeListener(f); } catch (e) {} } },
-          hasListener: function (f) { return msgListeners.indexOf(f) >= 0; },
-        },
-        onDisconnect: {
-          addListener: function (f) { if (typeof f !== "function") return; discListeners.push(f); if (real) { try { real.onDisconnect.addListener(f); } catch (e) {} } },
-          removeListener: function (f) { var i = discListeners.indexOf(f); if (i >= 0) discListeners.splice(i, 1); if (real) { try { real.onDisconnect.removeListener(f); } catch (e) {} } },
-          hasListener: function (f) { return discListeners.indexOf(f) >= 0; },
-        },
+        postMessage: function (m) { if (closed) throwDisconnected(); if (real) return real.postMessage(m); queued.push(m); },
+        disconnect: function () { if (closed) return; closed = true; if (real) { try { real.disconnect(); } catch (e) {} } },
+        onMessage: portListeners(msgListeners),
+        onDisconnect: portListeners(discListeners),
       };
+      tryConnect();
+      return port;
     }
     function wrapped() {
       var args = Array.prototype.slice.call(arguments);
@@ -1024,53 +1027,46 @@ var __C2S_DEBUG__ = false;
       // dispatch to the caller's lists.
       var swapped = null;       // the proxy port, once we fall back
       var settled = false;      // got a message, swapped, or outlived EARLY_MS → stop watching for early-disc
-      var closedByCaller = false;
       var msgListeners = [];
       var discListeners = [];
       var queued = [];          // sends inside the early window, replayed after a swap
-      function fanMsg() { var a = [].slice.call(arguments); var s = msgListeners.slice(); for (var i = 0; i < s.length; i++) { try { s[i].apply(null, a); } catch (e) {} } }
-      function fanDisc() { var s = discListeners.slice(); for (var i = 0; i < s.length; i++) { try { s[i](); } catch (e) {} } }
-      function bind(port) {
-        try { port.onMessage.addListener(function () { settled = true; queued = []; fanMsg.apply(null, arguments); }); } catch (e) {}
+      var gone = false;         // disconnected for good, by either side
+      function bind(from) {
+        try { from.onMessage.addListener(function (m) { settled = true; queued = []; if (!gone) fanOut(msgListeners, [m, port]); }); } catch (e) {}
         try {
-          port.onDisconnect.addListener(function () {
-            if (port === nativePort && !settled && !closedByCaller) { onEarlyDisconnect(); return; } // absorb — swap instead
-            fanDisc();
+          from.onDisconnect.addListener(function () {
+            if (gone) return;
+            if (from === nativePort && !settled) { onEarlyDisconnect(); return; } // absorb — swap instead
+            gone = true;
+            fanOut(discListeners, [port]);
           });
         } catch (e) {}
       }
       function onEarlyDisconnect() {
-        if (settled || closedByCaller) return;
         settled = true;
         swapped = makeProxyPort(connectArgs); // wakes bg, retries connect
         bind(swapped);
         for (var i = 0; i < queued.length; i++) { try { swapped.postMessage(queued[i]); } catch (e) {} }
         queued = [];
       }
-      try { bind(nativePort); } catch (e) { return nativePort; } // can't observe → pass-through
-      setTimeout(function () { if (!settled) { settled = true; queued = []; } }, EARLY_MS);
       function active() { return swapped || nativePort; }
-      return {
+      var port = {
         name: nativePort.name,
         postMessage: function (m) {
+          if (gone) throwDisconnected();
           // Inside the early window the native port may already be dead; buffer so
           // nothing is lost, then replay onto the proxy. Once the port has proved
           // good (a message, or outliving the window), send directly.
-          if (!swapped && !settled && !closedByCaller) { queued.push(m); try { nativePort.postMessage(m); } catch (e) {} return; }
-          try { return active().postMessage(m); } catch (e) {}
+          if (!swapped && !settled) { queued.push(m); try { nativePort.postMessage(m); } catch (e) {} return; }
+          return active().postMessage(m);
         },
-        disconnect: function () { closedByCaller = true; try { return active().disconnect(); } catch (e) {} },
-        onMessage: {
-          addListener: function (f) { if (typeof f === "function") msgListeners.push(f); },
-          removeListener: function (f) { var i = msgListeners.indexOf(f); if (i >= 0) msgListeners.splice(i, 1); },
-          hasListener: function (f) { return msgListeners.indexOf(f) >= 0; },
-        },
-        onDisconnect: {
-          addListener: function (f) { if (typeof f === "function") discListeners.push(f); },
-          removeListener: function (f) { var i = discListeners.indexOf(f); if (i >= 0) discListeners.splice(i, 1); },
-          hasListener: function (f) { return discListeners.indexOf(f) >= 0; },
-        },
+        disconnect: function () { if (gone) return; gone = true; try { active().disconnect(); } catch (e) {} },
+        onMessage: portListeners(msgListeners),
+        onDisconnect: portListeners(discListeners),
       };
+      bind(nativePort);
+      setTimeout(function () { if (!settled) { settled = true; queued = []; } }, EARLY_MS);
+      return port;
     }
     try { rt.connect = wrapped; rt.__c2sConnect = true; } catch (e) {
       try { Object.defineProperty(rt, "connect", { value: wrapped, writable: true, configurable: true }); rt.__c2sConnect = true; } catch (e2) {}
