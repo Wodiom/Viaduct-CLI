@@ -8114,7 +8114,11 @@ var __C2S_DEBUG__ = false;
     }
 
     // Minimal WebSocket implementation over the broker relay.
-    function TunnelWS(url) {
+    function TunnelWS(url, protocols) {
+      var offered = protocols === undefined ? [] : [].concat(protocols).map(String);
+      offered.forEach(function (p, i) {
+        if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+$/i.test(p) || offered.indexOf(p) !== i) throw new DOMException("Wrong protocol for WebSocket '" + p + "'", "SyntaxError");
+      });
       var self = socketBase(url);
       var id = uid("ws-"), openFired = false, closedFired = false, queued = [], pollT = null, chunks = {};
       function fire(type, ev) { try { self.dispatchEvent(ev); } catch (e) {} }
@@ -8124,9 +8128,9 @@ var __C2S_DEBUG__ = false;
         else { env.kind = "binary"; env.b64 = b64encode(data); }
         callHost(env).then(function () {}, function () {});
       }
-      function markOpen() {
+      function markOpen(protocol) {
         if (openFired || self.readyState === 3) return;
-        openFired = true; self.readyState = 1;
+        openFired = true; self.readyState = 1; self.protocol = protocol || "";
         dbg("[c2s] ws tunnel open " + self.url.replace(/\?.*$/, ""));
         var q = queued; queued = [];
         for (var i = 0; i < q.length; i++) rawSend(q[i]);
@@ -8178,7 +8182,7 @@ var __C2S_DEBUG__ = false;
         callHost({ op: "wspoll", wsId: id }).then(function (r) {
           if (self.readyState === 3) return;
           if (!r) { pollT = setTimeout(poll, 200); return; }
-          if (r.open) markOpen();
+          if (r.open) markOpen(r.protocol);
           var msgs = r.messages;
           if (msgs && msgs.length) for (var i = 0; i < msgs.length; i++) deliver(msgs[i]);
           if (r.closed) { closeLocal(r.code || 1006, false); return; }
@@ -8198,7 +8202,9 @@ var __C2S_DEBUG__ = false;
         callHost({ op: "wsclose", wsId: id }).then(function () {}, function () {});
         closeLocal(code || 1000, true);
       };
-      callHost({ op: "wsopen", wsId: id, url: self.url, origin: ORIGIN }).then(function (r) {
+      var openEnv = { op: "wsopen", wsId: id, url: self.url, origin: ORIGIN };
+      if (offered.length) openEnv.protocols = offered;
+      callHost(openEnv).then(function (r) {
         if (r && r.error) { fail(); return; }
         poll();
       }, function () { fail(); });
@@ -8278,7 +8284,7 @@ var __C2S_DEBUG__ = false;
           if (!opened && !tunneled && !closedByApp) {
             tunneled = true;
             dbg("[c2s] ws handshake refused by " + self.url.replace(/\?.*$/, "") + " (code=" + (ev && ev.code) + "), re-establishing through the native tunnel");
-            attach(TunnelWS(self.url));
+            attach(TunnelWS(self.url, protocols));
             return;
           }
           self.readyState = 3;
@@ -8303,7 +8309,7 @@ var __C2S_DEBUG__ = false;
     }
 
     function WS(url, protocols) {
-      if (shouldTunnel(url)) return TunnelWS(url);
+      if (shouldTunnel(url)) return TunnelWS(url, protocols);
       if (isDeclaredBackend(url)) return FailoverWS(url, protocols);
       var ws = (protocols === undefined) ? new Native(url) : new Native(url, protocols);
       traceNative(ws, url);
