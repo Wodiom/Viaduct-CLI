@@ -1,5 +1,5 @@
 import { watch as fsWatch, readdirSync, lstatSync, existsSync, realpathSync, type FSWatcher } from "node:fs";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { ConvertOptions, ConvertResult } from "./types.js";
 import { convert } from "./convert.js";
 import { resolveExtensionRoot } from "./input/extract.js";
@@ -212,6 +212,13 @@ export function watchExtension({ convertOptions, initial, before }: WatchOptions
     backgroundLaunch: true,
   };
 
+  // The default output dir is named after the extension. Safari and Xcode have the
+  // first one open, so a name change must not send later runs somewhere else.
+  const pinOutput = (r: ConvertResult | undefined) => {
+    if (r?.success && r.stagedPath) rerun.output ??= dirname(r.stagedPath);
+  };
+  pinOutput(initial);
+
   let outputRel: string | undefined;
   let stagedPath = initial?.stagedPath;
   const updateOutputRel = (staged: string | undefined) => {
@@ -259,6 +266,7 @@ export function watchExtension({ convertOptions, initial, before }: WatchOptions
     }
     if (result?.success && !result.installFailed) {
       baseline = now;
+      pinOutput(result);
       stagedPath = result.stagedPath ?? stagedPath;
       updateOutputRel(stagedPath);
       ok(`${action === "restage" ? "Restaged" : "Re-converted"} in ${seconds(started)}. ${nextStep(rerun, result)}`);
