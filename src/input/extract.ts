@@ -9,6 +9,15 @@ export function cleanExtendedAttributes(path: string): void {
   run("xattr", ["-cr", path]);
 }
 
+/**
+ * Give the owner write access throughout a tree we made. Archives and copies keep the
+ * source's modes, and a read-only file can't be rewritten by the passes that follow, nor
+ * can a read-only folder be emptied when the tree is deleted.
+ */
+export function makeWritable(path: string): void {
+  run("chmod", ["-R", "u+rwX", path]);
+}
+
 // The download cap bounds the archive, not what it expands to: deflate reaches about
 // 1000:1, so a 100 MB file from an arbitrary URL could write ~100 GB to the scratch
 // dir and the same again when staged. The largest real extension we've seen expands
@@ -94,6 +103,7 @@ function unzipTo(zipPath: string, destDir: string): void {
       throw new Error(`Failed to unzip ${zipPath}: ${r.stderr || u.stderr}`);
     }
   }
+  makeWritable(destDir);
   assertNoPathEscape(destDir);
 }
 

@@ -1,6 +1,6 @@
 import { cpSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync, lstatSync, statSync, realpathSync, copyFileSync } from "node:fs";
 import { basename, join, dirname, resolve, relative, sep, posix } from "node:path";
-import { cleanExtendedAttributes } from "./extract.js";
+import { cleanExtendedAttributes, makeWritable } from "./extract.js";
 import { parseJsonc } from "../manifest/manifest.js";
 import type { Manifest } from "../types.js";
 
@@ -216,6 +216,7 @@ export function stageExtension(sourceDir: string, stageDir: string, manifestKeep
     catch { dropped.push(rel); }
   }
 
+  makeWritable(stageDir);
   cleanExtendedAttributes(stageDir);
   return dropped;
 }
