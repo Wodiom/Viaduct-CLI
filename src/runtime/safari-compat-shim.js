@@ -914,9 +914,21 @@ var __C2S_DEBUG__ = false;
         var early = true;
         var died = false;
         try { p.onDisconnect.addListener(function () { if (early) died = true; }); } catch (e) {}
+        // WebKit drops a port message nobody listens for, so listen from the start: a
+        // background that greets in onConnect speaks before the port is confirmed. The
+        // caller's listeners go on after the message in hand, so pass that one on here.
+        var first = function (m) {
+          try { p.onMessage.removeListener(first); } catch (e) {}
+          if (real || closed) return;
+          for (var i = 0, list = msgListeners.slice(); i < list.length; i++) { try { list[i](m, p); } catch (e) {} }
+          wireReal(p);
+        };
+        try { p.onMessage.addListener(first); } catch (e) {}
         setTimeout(function () {
           early = false;
-          if (died || real || closed) { if (died && !real && !closed) setTimeout(tryConnect, CONNECT_RETRY_MS); return; }
+          if (real) return;
+          if (died && !closed) { setTimeout(tryConnect, CONNECT_RETRY_MS); return; }
+          try { p.onMessage.removeListener(first); } catch (e) {}
           wireReal(p);
         }, 60);
       }
