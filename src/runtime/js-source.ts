@@ -218,3 +218,24 @@ export function matchesInCode(src: string, re: RegExp): RegExpExecArray[] {
   }
   return inCode;
 }
+
+/**
+ * Start of the member chain (`a.b?.c[0].`) whose last name starts at `at`: `at` itself
+ * for a bare name, or null when what precedes the dot isn't a plain chain.
+ */
+export function memberChainStart(src: string, at: number): number | null {
+  const skipSpace = (i: number) => { while (i > 0 && /\s/.test(src[i - 1])) i--; return i; };
+  let start = at;
+  for (;;) {
+    let i = skipSpace(start);
+    if (src[i - 1] !== ".") return start;
+    i--;
+    if (src[i - 1] === "?") i--;
+    i = skipSpace(i);
+    while (src[i - 1] === "]") i = skipSpace(Math.max(0, src.lastIndexOf("[", i - 1)));
+    const end = i;
+    while (isWordChar(src[i - 1])) i--;
+    if (i === end) return null;
+    start = i;
+  }
+}

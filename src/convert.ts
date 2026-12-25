@@ -377,7 +377,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const emptyCommands = dropEmptyReservedCommands(transformed);
     if (emptyCommands.length) ok(`Dropped empty ${emptyCommands.join(", ")} command (Safari flags it; it synthesizes the same command)`);
 
-    if (convertServiceWorkerToBackgroundPage(stageDir, transformed, polyfillFile)) {
+    if (convertServiceWorkerToBackgroundPage(stageDir, transformed, polyfillFile, manifest.background?.type === "module")) {
       ok("Service worker → persistent background page (Safari reachability)");
     }
 
@@ -385,11 +385,12 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       ok("CDP keep-alive content script wired (holds Safari background loaded during debugger sessions)");
     }
 
-    // Content scripts that inject a page-world <script src=getURL(X)> are CSP-blocked in
-    // Safari (Chrome exempts web-accessible-resource scripts from the page CSP; Safari
-    // doesn't). Re-declare each X as a world:"MAIN" content script, which Safari runs
-    // CSP-exempt (Jump Cutter's MediaSource-clone bridge on YouTube).
-    const mainWorld = wirePageWorldMainInjection(stageDir, transformed);
+    // Content scripts that inject a page-world <script src=getURL(X)> can be CSP-blocked
+    // in Safari (Chrome exempts web-accessible-resource scripts from the page CSP). Give
+    // each X a world:"MAIN" stand-in, which Safari runs CSP-exempt, for the pages that
+    // refuse it (Jump Cutter's MediaSource-clone bridge on YouTube).
+    const pageWorld = wirePageWorldMainInjection(stageDir, transformed);
+    const mainWorld = pageWorld.map((w) => w.target);
     if (mainWorld.length > 0) {
       ok(`Page-world injection → world:"MAIN" content script (Safari 18.4+, CSP-exempt): ${mainWorld.join(", ")}`);
     }
@@ -418,7 +419,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     // compatibility claim (the analyzer warns and tells them to degrade), and the OAuth
     // page bridge recovers on its own by re-injecting from the isolated world. Last step
     // before the manifest is written.
-    const raisedFrom = raiseMinVersionForMainWorld(transformed, mainWorld);
+    const raisedFrom = raiseMinVersionForMainWorld(transformed, pageWorld.map((w) => w.twin));
     if (raisedFrom) {
       const line = `Safari strict_min_version ${raisedFrom} → ${MAIN_WORLD_MIN_SAFARI_VERSION} (required by the world:"MAIN" content script(s) this conversion injected: ${mainWorld.join(", ")})`;
       if (opts.minSafariVersion) warn(line + `. This overrides --min-safari ${opts.minSafariVersion}`);

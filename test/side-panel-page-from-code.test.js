@@ -55,7 +55,7 @@ test("nothing is invented: a missing page, a dynamic path, or no sidePanel permi
     [{ "bg.js": 'chrome.sidePanel.setOptions({path:"panels/main.html"})' }, { permissions: [] }],
   ]) {
     const out = transform(t, files, manifest);
-    assert.equal(out.action, undefined);
+    assert.deepEqual(out.action, {});
     assert.equal(out.side_panel, undefined);
   }
 });

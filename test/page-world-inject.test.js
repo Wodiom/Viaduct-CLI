@@ -9,8 +9,8 @@ import { wirePageWorldMainInjection } from "../dist/runtime/shim.js";
 // (`el.src = runtime.getURL("x.js")`) runs in the page's MAIN world in Chrome, exempt
 // from the page CSP. Safari enforces the page CSP against the extension scheme, so the
 // injection is refused and the page-world code silently dies. wirePageWorldMainInjection
-// re-declares each injected target as a world:"MAIN" content script (CSP-exempt on
-// Safari 18.4+).
+// gives each injected target a twin declared as a world:"MAIN" content script
+// (CSP-exempt on Safari 18.4+).
 
 function stage(files) {
   const dir = mkdtempSync(join(tmpdir(), "viaduct-pw-"));
@@ -22,23 +22,28 @@ function stage(files) {
   return dir;
 }
 
+// Chrome lets a page load only what web_accessible_resources lists.
+const WAR = [{ resources: ["*.js"], matches: ["<all_urls>"] }];
+const TWINS = "__viaduct-page-world";
+const targets = (wired) => wired.map((w) => w.target);
 const mainEntries = (m) => m.content_scripts.filter((cs) => cs.world === "MAIN");
 
-test("re-declares an injected page-world script as a world:MAIN content script", () => {
+test("gives an injected page-world script a world:MAIN twin", () => {
   const dir = stage({
     "cs.js": 'const s=document.createElement("script");s.src=chrome.runtime.getURL("page/world.js");document.head.append(s);',
     "page/world.js": "globalThis.__ran = true;",
   });
   const manifest = {
     manifest_version: 3,
+    web_accessible_resources: WAR,
     content_scripts: [{ matches: ["https://*/*"], js: ["cs.js"], all_frames: true }],
   };
   try {
     const wired = wirePageWorldMainInjection(dir, manifest);
-    assert.deepEqual(wired, ["page/world.js"]);
+    assert.deepEqual(wired, [{ target: "page/world.js", twin: `${TWINS}/page/world.js` }]);
     const main = mainEntries(manifest);
     assert.equal(main.length, 1);
-    assert.deepEqual(main[0].js, ["page/world.js"]);
+    assert.deepEqual(main[0].js, [`${TWINS}/page/world.js`]);
     assert.equal(main[0].world, "MAIN");
     assert.equal(main[0].run_at, "document_start");
     // mirrors the extension's own reach, never broader
@@ -59,11 +64,12 @@ test("detects injection from a NON-declared script (dynamically registered conte
   });
   const manifest = {
     manifest_version: 3,
+    web_accessible_resources: WAR,
     content_scripts: [{ matches: ["http://*/*", "https://*/*"], js: ["content/main.js"], match_about_blank: true }],
   };
   try {
     const wired = wirePageWorldMainInjection(dir, manifest);
-    assert.deepEqual(wired, ["content/page-world.js"]);
+    assert.deepEqual(targets(wired), ["content/page-world.js"]);
     const main = mainEntries(manifest);
     assert.equal(main.length, 1);
     assert.deepEqual(main[0].matches, ["http://*/*", "https://*/*"]);
@@ -78,7 +84,7 @@ test("does nothing when no page-world injection exists", () => {
     "cs.js": 'chrome.runtime.getURL("some/asset.png"); fetch(chrome.runtime.getURL("data.js"));',
     "data.js": "1;",
   });
-  const manifest = { manifest_version: 3, content_scripts: [{ matches: ["https://*/*"], js: ["cs.js"] }] };
+  const manifest = { manifest_version: 3, web_accessible_resources: WAR, content_scripts: [{ matches: ["https://*/*"], js: ["cs.js"] }] };
   try {
     // fetch(getURL(...)) is not a <script>.src injection — must not be wired.
     assert.deepEqual(wirePageWorldMainInjection(dir, manifest), []);
@@ -92,7 +98,7 @@ test("skips targets that do not exist on disk", () => {
   const dir = stage({
     "cs.js": 'x.src=chrome.runtime.getURL("missing.js");',
   });
-  const manifest = { manifest_version: 3, content_scripts: [{ matches: ["https://*/*"], js: ["cs.js"] }] };
+  const manifest = { manifest_version: 3, web_accessible_resources: WAR, content_scripts: [{ matches: ["https://*/*"], js: ["cs.js"] }] };
   try {
     assert.deepEqual(wirePageWorldMainInjection(dir, manifest), []);
     assert.equal(mainEntries(manifest).length, 0);
@@ -106,9 +112,9 @@ test("is idempotent — a second run does not duplicate the MAIN-world entry", (
     "cs.js": 'e.src=chrome.runtime.getURL("world.js");',
     "world.js": "1;",
   });
-  const manifest = { manifest_version: 3, content_scripts: [{ matches: ["https://*/*"], js: ["cs.js"] }] };
+  const manifest = { manifest_version: 3, web_accessible_resources: WAR, content_scripts: [{ matches: ["https://*/*"], js: ["cs.js"] }] };
   try {
-    assert.deepEqual(wirePageWorldMainInjection(dir, manifest), ["world.js"]);
+    assert.deepEqual(targets(wirePageWorldMainInjection(dir, manifest)), ["world.js"]);
     assert.deepEqual(wirePageWorldMainInjection(dir, manifest), []); // already wired
     assert.equal(mainEntries(manifest).length, 1);
   } finally {
@@ -116,15 +122,18 @@ test("is idempotent — a second run does not duplicate the MAIN-world entry", (
   }
 });
 
-test("falls back to <all_urls> when the extension declares no content-script matches", () => {
+test("falls back to the pages the resource is open to when no content script is declared", () => {
   const dir = stage({
     "injector.js": 'a.src=chrome.runtime.getURL("pw.js");',
     "pw.js": "1;",
   });
-  const manifest = { manifest_version: 3 }; // no content_scripts at all
+  const manifest = { // no content_scripts at all
+    manifest_version: 3,
+    web_accessible_resources: [{ resources: ["/pw.js"], matches: ["https://a.test/*"] }, { resources: ["other.js"], matches: ["<all_urls>"] }],
+  };
   try {
-    assert.deepEqual(wirePageWorldMainInjection(dir, manifest), ["pw.js"]);
-    assert.deepEqual(mainEntries(manifest)[0].matches, ["<all_urls>"]);
+    assert.deepEqual(targets(wirePageWorldMainInjection(dir, manifest)), ["pw.js"]);
+    assert.deepEqual(mainEntries(manifest)[0].matches, ["https://a.test/*"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -136,9 +145,9 @@ test("detects a page-world script staged through setAttribute(\"src\", …)", ()
     "content_youtube.js": 'const n=document.createElement("script");n.setAttribute("src",chrome.runtime.getURL("pageScript_lly.min.js")),(document.head||document.documentElement).appendChild(n);',
     "pageScript_lly.min.js": "1;",
   });
-  const manifest = { manifest_version: 3, content_scripts: [{ matches: ["*://*.youtube.com/*"], js: ["content_youtube.js"] }] };
+  const manifest = { manifest_version: 3, web_accessible_resources: WAR, content_scripts: [{ matches: ["*://*.youtube.com/*"], js: ["content_youtube.js"] }] };
   try {
-    assert.deepEqual(wirePageWorldMainInjection(dir, manifest), ["pageScript_lly.min.js"]);
+    assert.deepEqual(targets(wirePageWorldMainInjection(dir, manifest)), ["pageScript_lly.min.js"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -154,6 +163,7 @@ test("each page-world twin keeps to the sites of the content script that injects
   });
   const manifest = {
     manifest_version: 3,
+    web_accessible_resources: WAR,
     content_scripts: [
       { matches: ["https://*.netflix.com/*"], js: ["content_netflix.js"] },
       { matches: ["*://*.youtube.com/*"], js: ["./content_youtube.js"], all_frames: true },
@@ -162,10 +172,38 @@ test("each page-world twin keeps to the sites of the content script that injects
   try {
     wirePageWorldMainInjection(dir, manifest);
     const byFile = Object.fromEntries(mainEntries(manifest).map((e) => [e.js[0], e]));
-    assert.deepEqual(byFile["pageScript_lly.min.js"].matches, ["*://*.youtube.com/*"]);
-    assert.equal(byFile["pageScript_lly.min.js"].all_frames, true);
-    assert.deepEqual(byFile["pageScript_lln.min.js"].matches, ["https://*.netflix.com/*"]);
-    assert.equal(byFile["pageScript_lln.min.js"].all_frames, undefined);
+    assert.deepEqual(byFile[TWINS + "/pageScript_lly.min.js"].matches, ["*://*.youtube.com/*"]);
+    assert.equal(byFile[TWINS + "/pageScript_lly.min.js"].all_frames, true);
+    assert.deepEqual(byFile[TWINS + "/pageScript_lln.min.js"].matches, ["https://*.netflix.com/*"]);
+    assert.equal(byFile[TWINS + "/pageScript_lln.min.js"].all_frames, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a script the web can't load, one an extension page uses, gets no twin", () => {
+  const dir = stage({
+    "popup.js": 's.src = chrome.runtime.getURL("vendor/chart.js");',
+    "vendor/chart.js": "1;",
+  });
+  const manifest = { manifest_version: 3, web_accessible_resources: [{ resources: ["img/*"], matches: ["<all_urls>"] }] };
+  try {
+    assert.deepEqual(wirePageWorldMainInjection(dir, manifest), []);
+    assert.equal(manifest.content_scripts, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MV2's flat web_accessible_resources list counts, and an ES module can't have a twin", () => {
+  const dir = stage({
+    "cs.js": 'a.src=chrome.runtime.getURL("in/a.js");b.src=chrome.runtime.getURL("in/b.js");',
+    "in/a.js": "1;",
+    "in/b.js": 'import "./a.js";',
+  });
+  const manifest = { manifest_version: 2, web_accessible_resources: ["in/*"], content_scripts: [{ matches: ["https://*/*"], js: ["cs.js"] }] };
+  try {
+    assert.deepEqual(targets(wirePageWorldMainInjection(dir, manifest)), ["in/a.js"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

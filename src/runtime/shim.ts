@@ -1,4 +1,5 @@
-import { writeFileSync, readFileSync, readdirSync, copyFileSync, existsSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { writeFileSync, readFileSync, readdirSync, copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { join, dirname, relative, basename, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import type { Manifest } from "../types.js";
@@ -6,8 +7,9 @@ import type { StaticHeaderRuleset } from "../manifest/dnr-header-rules.js";
 import { TEMPLATE_DIR, RUNTIME_DIR } from "../paths.js";
 import { resolveI18nString } from "../manifest/manifest.js";
 import { walkScripts } from "../input/stage.js";
-import { importScriptsCalls } from "./background-files.js";
-import { isWordChar, matchBalancedParen, walkCode } from "./js-source.js";
+import { importScriptsCalls, resolveScriptRef } from "./background-files.js";
+import { readActionClick } from "./action-click.js";
+import { matchBalancedParen, matchesInCode, memberChainStart, walkCode } from "./js-source.js";
 import { warn } from "../util.js";
 
 export const SHIM_FILENAME = "safari-compat-shim.js";
@@ -34,6 +36,22 @@ export const DEBUG_RPC_FILENAME = "debug-rpc.js";
 export const ICLOUD_SYNC_FILENAME = "icloud-sync.js";
 /** Where convert() leaves a --debug build's RPC token: next to CONVERSION_REPORT.md. */
 export const DEBUG_RPC_TOKEN_FILENAME = "debug-rpc.token";
+
+/** Isolated-world half of the page-world fallback, and the directory of the MAIN-world halves. */
+const PAGE_WORLD_FILENAME = "__viaduct-page-world.js";
+const PAGE_WORLD_DIR = "__viaduct-page-world";
+
+/** Scripts viaduct stages itself; a scan of the extension's own code passes over them. */
+const OWN_FILES = [
+  SHIM_FILENAME,
+  POLYFILL_FILENAME,
+  POLYFILL_ALT_FILENAME,
+  SW_LIFECYCLE_FILENAME,
+  ACTION_HOTKEY_FILENAME,
+  USERSCRIPTS_CS_FILENAME,
+  PAGE_SCRIPT_FILENAME,
+  PAGE_WORLD_FILENAME,
+];
 
 /**
  * Resolve a path the extension supplied (a manifest field, an importScripts literal)
@@ -336,16 +354,29 @@ function headInsertIndex(html: string): number {
   return -1;
 }
 
+// A page is read and written as latin1, one character per byte: it can be in any
+// encoding (windows-1251, Shift_JIS), the markup looked for and inserted is ASCII, and
+// decoding it as UTF-8 would replace every other character for good.
+const readPage = (file: string) => readFileSync(file, "latin1");
+const writePage = (file: string, page: string) => writeFileSync(file, page, "latin1");
+const UTF8_BOM = "\u00EF\u00BB\u00BF";
+
 /**
  * Insert markup at the top of the page's head. A page with no `<head>` tag gets it
  * after its doctype: anything but whitespace or comments ahead of `<!DOCTYPE html>`
  * drops the page into quirks mode, which reflows layout built for standards mode
  * (Violentmonkey's install page ships `<!DOCTYPE html>` with no head).
  */
-function insertAtHeadStart(html: string, markup: string): string {
+function insertAtHeadStart(page: string, markup: string): string {
+  // A byte order mark counts only as the file's first bytes.
+  const bom = page.startsWith(UTF8_BOM) ? UTF8_BOM : "";
+  return bom + insertAtTop(page.slice(bom.length), markup);
+}
+
+function insertAtTop(html: string, markup: string): string {
   const at = headInsertIndex(html);
   if (at >= 0) return html.slice(0, at) + "\n    " + markup + html.slice(at);
-  const doctype = /^(?:\uFEFF)?(?:\s|<!--[\s\S]*?-->)*<!doctype\b[^>]*>/i.exec(html);
+  const doctype = /^(?:\s|<!--[\s\S]*?-->)*<!doctype\b[^>]*>/i.exec(html);
   if (doctype) return html.slice(0, doctype[0].length) + "\n" + markup + html.slice(doctype[0].length);
   return markup + "\n" + html;
 }
@@ -362,7 +393,7 @@ function walkHtmlFiles(dir: string, acc: string[] = []): string[] {
     if (name === "node_modules" || name === ".git" || name.startsWith("__MACOSX")) continue;
     const full = join(dir, name);
     if (entry.isDirectory()) walkHtmlFiles(full, acc);
-    else if (entry.isFile() && name.toLowerCase().endsWith(".html")) acc.push(full);
+    else if (entry.isFile() && /\.html?$/i.test(name)) acc.push(full);
   }
   return acc;
 }
@@ -416,7 +447,7 @@ function pageHandlesDarkMode(dir: string, htmlFile: string, html: string): boole
 }
 
 /**
- * Is this .html file a page, rather than a markup partial the extension fetches and
+ * Is this HTML file a page, rather than a markup partial the extension fetches and
  * inserts into a live document? A partial (LastPass ships `<div id='alertText'></div>`
  * dialogs that jQuery `.load()`s into its vault) must be left alone: tags injected into
  * it are inserted along with it, and jQuery runs each `<script src>` it inserts through
@@ -434,7 +465,7 @@ export function injectShimIntoHtmlPages(dir: string, polyfillFile?: string): num
   const polyTag = polyfillFile ? `<script src="/${polyfillFile}"></script>` : "";
   let count = 0;
   for (const file of walkHtmlFiles(dir)) {
-    let html = readFileSync(file, "utf-8");
+    let html = readPage(file);
     if (!isHtmlDocument(html)) continue;
     // A light page needs Chrome's light rendering. `color-scheme:light` alone is not
     // enough: Safari sets the scheme but leaves the canvas transparent and the
@@ -465,7 +496,7 @@ export function injectShimIntoHtmlPages(dir: string, polyfillFile?: string): num
     const missing = [polyTag, shimTag, csTag].filter((t) => t && !html.includes(t));
     if (missing.length === 0) continue;
     html = insertAtHeadStart(html, missing.join("\n    "));
-    writeFileSync(file, html, "utf-8");
+    writePage(file, html);
     count++;
   }
   return count;
@@ -481,11 +512,11 @@ export function injectPageScript(dir: string, source: string): number {
   const shimTag = `<script src="/${SHIM_FILENAME}"></script>`;
   let count = 0;
   for (const file of walkHtmlFiles(dir)) {
-    let html = readFileSync(file, "utf-8");
+    let html = readPage(file);
     if (html.includes(tag) || !isHtmlDocument(html)) continue;
     const at = html.indexOf(shimTag);
     html = at >= 0 ? html.slice(0, at + shimTag.length) + "\n    " + tag + html.slice(at + shimTag.length) : insertAtHeadStart(html, tag);
-    writeFileSync(file, html, "utf-8");
+    writePage(file, html);
     count++;
   }
   return count;
@@ -522,7 +553,7 @@ export function injectPopupSizing(dir: string, popupFile: string, fullHeight = f
   }
   let html: string;
   try {
-    html = readFileSync(file, "utf-8");
+    html = readPage(file);
   } catch {
     return;
   }
@@ -574,25 +605,19 @@ export function injectPopupSizing(dir: string, popupFile: string, fullHeight = f
   // the specificity tiebreak, which is why a plain `:root` override didn't take.
   const flexAnchor = `:root:root:root{justify-content:flex-start!important;align-items:flex-start!important;}`;
   const style = `<style id="${marker}">:root{color-scheme:light dark;}${sizeFloor}${flexAnchor}</style>`;
-  html = insertAtHeadStart(html, style);
-  writeFileSync(file, html, "utf-8");
+  writePage(file, insertAtHeadStart(html, style));
 }
 
+const MODULE_SYNTAX_RE =
+  /(?<![\w$.])(?:import\s*(?:\.\s*meta\b|["'`{*])|import\s+[\w$]+\s*(?:,\s*[{*]|from\b)|export\s*(?:default\b|[{*]|(?:const|let|var|function|class|async)\b))/g;
+
 /**
- * True when a converted service-worker bundle genuinely needs ES-module loading: it
- * uses top-level `import`/`export` statements or `import.meta`. Dynamic `import()` is
- * legal in a classic script and does NOT count. Source is usually minified, so match
- * only at source start or right after `;`/`}`/newline — keeps identifiers and string
- * contents ("important", "reportExport") from false-positiving. The end of a block
- * comment counts as a start too: bundlers emit a license banner and the first import
- * on one line (`/*! @license MIT *\/import{a}from"./a.js"`).
+ * True when a script can only run as an ES module: it uses `import`/`export` statements
+ * or `import.meta`. Dynamic `import()` is legal in a classic script and does NOT count,
+ * nor does an example in a comment or a string.
  */
-function swNeedsModule(src: string): boolean {
-  if (/\bimport\s*\.\s*meta\b/.test(src)) return true;
-  if (/(^|[;}\n]|\*\/)\s*import\s*["'`{*]/.test(src)) return true;
-  if (/(^|[;}\n]|\*\/)\s*import\s+[\w$]+\s*(?:,\s*[{*]|from\b)/.test(src)) return true;
-  if (/(^|[;}\n]|\*\/)\s*export\s*(?:default\b|[{*]|(?:const|let|var|function|class|async)\b)/.test(src)) return true;
-  return false;
+function hasModuleSyntax(src: string): boolean {
+  return matchesInCode(src, MODULE_SYNTAX_RE).length > 0;
 }
 
 /**
@@ -603,9 +628,15 @@ function swNeedsModule(src: string): boolean {
  * first (so missing chrome.* events are backfilled before the bundle module-evals
  * and aborts) then the SW loader as a module. Mutates `manifest`. No-op when there
  * is no service_worker. Must run AFTER the OAuth bridge so the loader already
- * imports its polyfill.
+ * imports its polyfill. `declaredModule` is the source manifest's
+ * `background.type: "module"`, which the manifest transform has removed by now.
  */
-export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Manifest, polyfillFile?: string): boolean {
+export function convertServiceWorkerToBackgroundPage(
+  dir: string,
+  manifest: Manifest,
+  polyfillFile?: string,
+  declaredModule = false,
+): boolean {
   const sw = manifest.background?.service_worker;
   if (!sw) return false;
   const swPath = stagePath(dir, sw);
@@ -617,6 +648,9 @@ export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Mani
   const polyTag = polyfillFile && existsSync(join(dir, polyfillFile)) ? `<script src="${polyfillFile}"></script>\n` : "";
   // --no-shim conversions have no shim file; don't reference a missing script.
   const shimTag = existsSync(join(dir, SHIM_FILENAME)) ? `<script src="${SHIM_FILENAME}"></script>\n` : "";
+
+  // Staged by wireActionClickBridge when there is no shim to record the click listeners.
+  const clickTag = existsSync(join(dir, ACTION_BACKGROUND_JS)) ? `<script src="${ACTION_BACKGROUND_JS}"></script>\n` : "";
 
   // importScripts() is undefined in a module background page, so the first call
   // throws and aborts SW evaluation BEFORE its onConnect/onMessage listeners
@@ -638,9 +672,11 @@ export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Mani
   // through the runtime's wrapped webpackChunk.push and marks itself loaded before
   // DOMContentLoaded — by the time the SW's install handler asks for a chunk, the
   // runtime sees it registered and the neutralized importScripts is never reached.
-  const chunkFiles = hoist.dynamic ? collectWebpackChunks(dir, sw, hoist.hoisted) : [];
+  // The runtime can sit in a file the worker imports rather than in the worker.
+  const swRel = resolveScriptRef(sw, "");
+  const chunkFiles = hoist.dynamic ? collectWebpackChunks(dir, [swRel, ...hoist.hoisted]) : [];
   const chunkTags = chunkFiles.length
-    ? chunkFiles.map((rel) => `<script defer src="${rel}"></script>`).join("\n") + "\n"
+    ? chunkFiles.map((rel) => `<script defer src="${srcAttr(rel)}"></script>`).join("\n") + "\n"
     : "";
 
   // SW-lifecycle emulation (self.serviceWorker state machine + synthetic
@@ -678,19 +714,26 @@ export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Mani
   // background, so the click bridge finds no listeners and the toolbar button stays
   // dead. (Also avoids the module-background "silent popup failure" the README notes.)
   // Keep module only for bundles that truly need it (own import/export, import.meta)
-  // or that depend on deferred webpack chunk <script> ordering. A background.type
+  // or that hold the webpack runtime whose chunks are deferred <script>s. A worker that
+  // only imports that runtime stays classic: it is a loader, and module scope would
+  // cut its globals off from the files it loads. A background.type
   // "module" that survived the manifest transform (--keep-module) is the user saying
   // so explicitly, and wins over the guess.
-  let swSrc = existsSync(swPath) ? readFileSync(swPath, "utf-8") : "";
+  const swSrc = existsSync(swPath) ? readFileSync(swPath, "utf-8") : "";
   // The OAuth bridge injected `import "./identity-polyfill.js";`. In an otherwise
   // classic IIFE bundle that lone import is the only module syntax, and it's redundant
   // — identity-polyfill.js already loads as a classic <script> above. Strip it so the
   // bundle can load classic; keep it (and module) when the SW has other ESM syntax.
   const swWithoutInjected = swSrc.replace(/^import\s+["'][^"']*identity-polyfill\.js["'];\s*\n?/, "");
-  const useModule = manifest.background?.type === "module" || chunkFiles.length > 0 || swNeedsModule(swWithoutInjected);
-  if (!useModule && swSrc !== swWithoutInjected) {
-    swSrc = swWithoutInjected;
-    writeFileSync(swPath, swSrc, "utf-8");
+  const useModule = manifest.background?.type === "module" || (chunkFiles.length > 0 && webpackChunkGlobals(swSrc).length > 0) || hasModuleSyntax(swWithoutInjected);
+  if (!useModule) {
+    // Written as a module, run as a classic script on a page: its top level would be
+    // the window's. `const top` is a syntax error there, `var status = false` becomes
+    // the string "false" and `var history = []` is ignored. Give it back a strict scope
+    // of its own; with no import or export in it, a function body can hold it.
+    const bom = swWithoutInjected.startsWith("\uFEFF") ? 1 : 0;
+    const classic = declaredModule && swSrc ? `(function(){"use strict";${swWithoutInjected.slice(bom)}\n})();\n` : swWithoutInjected;
+    if (classic !== swSrc) writeFileSync(swPath, classic, "utf-8");
   }
   const swScriptTag = useModule
     ? `<script type="module" src="${sw}"></script>`
@@ -699,7 +742,7 @@ export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Mani
   const html = `<!DOCTYPE html>
 <meta charset="utf-8">
 <title>${title} background</title>
-${lifecycleTag}${polyTag}${shimTag}${idPolyTag}${importTags}${swScriptTag}
+${lifecycleTag}${polyTag}${shimTag}${clickTag}${idPolyTag}${importTags}${swScriptTag}
 ${chunkTags}`;
   writeFileSync(join(dir, BACKGROUND_PAGE_FILENAME), html, "utf-8");
   // MV3 (Safari) rejects persistent background: "A manifest_version >= 3 must be non-persistent."
@@ -710,74 +753,14 @@ ${chunkTags}`;
 /** Synthetic-popup filenames for the action-click bridge (see wireActionClickBridge). */
 const ACTION_BRIDGE_HTML = "__viaduct-action.html";
 const ACTION_BRIDGE_JS = "__viaduct-action.js";
+/** Records the click listeners in a background that loads no shim to do it. */
+const ACTION_BACKGROUND_JS = "__viaduct-action-background.js";
 
 function actionSlot(manifest: Manifest): "action" | "browser_action" | "page_action" {
   if (manifest.action) return "action";
   if (manifest.browser_action) return "browser_action";
   if (manifest.page_action) return "page_action";
   return (manifest.manifest_version ?? 2) === 3 ? "action" : "browser_action";
-}
-
-// True when a background source calls (browser|page)Action.setPopup with a non-empty
-// popup string — i.e. the toolbar button opens a popup wired at runtime. An empty popup
-// (`setPopup({popup:""})`) disables the popup and doesn't count. Loose regex to survive
-// minification: `setPopup(` … `popup:` "<non-empty>" within the same call.
-function setsNonEmptyPopup(src: string): boolean {
-  return /setPopup\s*\(\s*\{[^}]*\bpopup\s*:\s*(["'`])(?!\1)[^"'`]/.test(src);
-}
-
-/**
- * Where the source registers a toolbar-button click: the index of the `(` opening each
- * `<receiver>.onClicked.addListener(` whose receiver is the action. Other events share
- * the name (contextMenus.onClicked, notifications.onClicked), and a bundle that uses one
- * of those while mentioning `msg.action` somewhere is not registering a toolbar click.
- * A receiver that is neither kind is an alias (Momentum:
- * `(t=self.isServiceWorker?chrome.action:chrome.browserAction)||t.onClicked.addListener`),
- * which counts when the file reads the action namespace off chrome/browser. Minifiers
- * keep property names and the chrome/browser globals, so this holds on bundles.
- */
-function actionOnClickedRegistrations(src: string): number[] {
-  const re = /([\w$]+)\s*\??\.\s*onClicked\s*\??\.\s*addListener\s*\(/g;
-  const readsAction = /\b(?:chrome|browser)\s*\??\.\s*(?:action|browserAction|pageAction)\b/.test(src);
-  const at: number[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(src)) !== null) {
-    const receiver = m[1];
-    if (receiver === "contextMenus" || receiver === "menus" || receiver === "notifications") continue;
-    if (receiver === "action" || receiver === "browserAction" || receiver === "pageAction" || readsAction) {
-      at.push(m.index + m[0].length - 1);
-    }
-  }
-  return at;
-}
-
-/** The background files, read from the stage. A path that climbs out of it is skipped. */
-function readBackgroundSources(dir: string, manifest: Manifest): string[] {
-  const files: string[] = [];
-  const sw = manifest.background?.service_worker;
-  if (typeof sw === "string") files.push(sw);
-  for (const s of manifest.background?.scripts ?? []) if (typeof s === "string") files.push(s);
-  const sources: string[] = [];
-  for (const rel of files) {
-    const p = stagePath(dir, rel.replace(/^\.\//, ""));
-    if (!p) continue;
-    try { sources.push(readFileSync(p, "utf-8")); } catch { /* missing → nothing to scan */ }
-  }
-  return sources;
-}
-
-/** Heuristic: do the manifest's background scripts register an action click handler? */
-function backgroundRegistersActionOnClicked(dir: string, manifest: Manifest): boolean {
-  // Scan ALL background files before deciding, not a per-file short-circuit. A non-empty
-  // setPopup ANYWHERE means the button is popup-driven (Safari honors setPopup), so the
-  // bridge must not hijack it — that wins over an onClicked registration in another file.
-  // Empty setPopup({popup:""}) clears the popup and does not count. (TWP sets popup/popup.html.)
-  let sawOnClicked = false;
-  for (const src of readBackgroundSources(dir, manifest)) {
-    if (setsNonEmptyPopup(src)) return false;
-    if (actionOnClickedRegistrations(src).length > 0) sawOnClicked = true;
-  }
-  return sawOnClicked;
 }
 
 /**
@@ -797,7 +780,7 @@ export function wireActionClickBridge(dir: string, manifest: Manifest): boolean 
   const current = manifest[slot];
   // A real popup already handles the click (and suppresses onClicked anyway).
   if (current?.default_popup) return false;
-  if (!backgroundRegistersActionOnClicked(dir, manifest)) return false;
+  if (!readActionClick(dir, manifest, OWN_FILES).codeDriven) return false;
 
   // Transparent so the popover shows no white/colored fill. (Safari enforces a minimum
   // popover size and draws its own gray chrome, so the popover can't be hidden or shrunk
@@ -845,137 +828,16 @@ export function wireActionClickBridge(dir: string, manifest: Manifest): boolean 
 `;
   writeFileSync(join(dir, ACTION_BRIDGE_HTML), html, "utf-8");
   writeFileSync(join(dir, ACTION_BRIDGE_JS), js, "utf-8");
+  // The popup calls __viaductFireClick on the background, which the shim defines. A
+  // background.scripts list never gets the shim, and with --no-shim nothing does.
+  const background = manifest.background;
+  const scripts = !background?.service_worker && Array.isArray(background?.scripts) ? background.scripts : null;
+  if (scripts || !existsSync(join(dir, SHIM_FILENAME))) {
+    copyFileSync(join(TEMPLATE_DIR, ACTION_BACKGROUND_JS), join(dir, ACTION_BACKGROUND_JS));
+    scripts?.unshift(ACTION_BACKGROUND_JS);
+  }
   manifest[slot] = { ...(current ?? {}), default_popup: ACTION_BRIDGE_HTML };
   return true;
-}
-
-/**
- * Read a JS value at `src[at]` that is a literal all the way down: strings, numbers,
- * booleans, null, and objects/arrays of the same (terser's `!0`/`!1` included).
- * Returns the value and the index just past it, or null on anything else: an
- * identifier, a member access, a call, a template with substitutions, a spread, a
- * shorthand or computed key. Each of those reads a variable of the code it came from.
- */
-function readLiteral(src: string, at: number): { value: unknown; end: number } | null {
-  let i = at;
-  const ws = () => { while (i < src.length && /\s/.test(src[i])) i++; };
-  const str = (): string | null => {
-    const q = src[i];
-    let out = "";
-    for (i++; i < src.length; i++) {
-      const c = src[i];
-      if (c === q) { i++; return out; }
-      if (q === "`" && c === "$" && src[i + 1] === "{") return null;
-      if (c !== "\\") { out += c; continue; }
-      const e = src[++i];
-      if (e === "\n") continue;
-      if (e === "x" || e === "u") {
-        const hex = e === "x" ? src.slice(i + 1, i + 3) : src[i + 1] === "{" ? src.slice(i + 2, src.indexOf("}", i)) : src.slice(i + 1, i + 5);
-        if (!/^[0-9a-f]+$/i.test(hex)) return null;
-        out += String.fromCodePoint(parseInt(hex, 16));
-        i += e === "u" && src[i + 1] === "{" ? hex.length + 2 : hex.length;
-        continue;
-      }
-      out += ({ n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", 0: "\0" } as Record<string, string>)[e] ?? e;
-    }
-    return null;
-  };
-  const value = (): { v: unknown } | null => {
-    ws();
-    const c = src[i];
-    if (c === '"' || c === "'" || c === "`") { const s = str(); return s === null ? null : { v: s }; }
-    if (c === "{") {
-      const obj: Record<string, unknown> = Object.create(null);
-      i++;
-      for (;;) {
-        ws();
-        if (src[i] === "}") { i++; return { v: obj }; }
-        let key: string | null;
-        if (src[i] === '"' || src[i] === "'") key = str();
-        else {
-          const m = /^(?:[A-Za-z_$][\w$]*|\d+)/.exec(src.slice(i, i + 256));
-          key = m ? m[0] : null;
-          if (m) i += m[0].length;
-        }
-        if (key === null) return null;
-        ws();
-        if (src[i] !== ":") return null;
-        i++;
-        const v = value();
-        if (!v) return null;
-        obj[key] = v.v;
-        ws();
-        if (src[i] === ",") i++;
-        else if (src[i] !== "}") return null;
-      }
-    }
-    if (c === "[") {
-      const arr: unknown[] = [];
-      i++;
-      for (;;) {
-        ws();
-        if (src[i] === "]") { i++; return { v: arr }; }
-        const v = value();
-        if (!v) return null;
-        arr.push(v.v);
-        ws();
-        if (src[i] === ",") i++;
-        else if (src[i] !== "]") return null;
-      }
-    }
-    const m = /^(?:!0|!1|true\b|false\b|null\b|-?(?:0[xX][0-9a-fA-F]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?![\w$.]))/.exec(src.slice(i, i + 64));
-    if (!m) return null;
-    i += m[0].length;
-    const t = m[0];
-    if (t === "!0" || t === "true") return { v: true };
-    if (t === "!1" || t === "false") return { v: false };
-    if (t === "null") return { v: null };
-    return { v: t.startsWith("-") ? -Number(t.slice(1)) : Number(t) };
-  };
-  const v = value();
-  return v ? { value: v.v, end: i } : null;
-}
-
-/**
- * Extract the message the background's action.onClicked handler sends to the tab via
- * tabs.sendMessage. That message (e.g. {type:"TOGGLE_SHELL"}) is what actually toggles
- * the in-page UI, so an in-page hotkey can replay it to the content-script listeners the
- * shim captured — no toolbar, no popover. Returns the message as JSON source, or null
- * when it can't be determined statically: no sendMessage inside the handler, or a
- * message that reads anything of the handler's own scope (`{type:o.TOGGLE}`,
- * `{tabId:e.id}`, the norm in minified code). Pasted into the hotkey script, such a
- * message throws a ReferenceError the listener loop swallows, and the hotkey is dead;
- * null lets the click bridge replay the real listener instead.
- */
-function extractActionMessage(dir: string, manifest: Manifest): string | null {
-  for (const src of readBackgroundSources(dir, manifest)) {
-    // The handler is the argument list of the first action.onClicked.addListener call.
-    const open = actionOnClickedRegistrations(src)[0];
-    if (open === undefined) continue;
-    const close = matchBalancedParen(src, open);
-    if (close < 0) continue;
-    const handler = src.slice(open, close);
-    // tabs.sendMessage(tabId, message): runtime.sendMessage goes to the extension's own
-    // pages, never the tab's content scripts.
-    const call = /(?<!runtime\s*\.\s*)\bsendMessage\s*\(/.exec(handler);
-    if (!call) continue;
-    const callOpen = call.index + call[0].length - 1;
-    // Skip the first argument (the tab id) to its top-level comma.
-    let depth = 0;
-    const comma = walkCode(handler, callOpen, (c) => {
-      if (c === "(" || c === "[" || c === "{") depth++;
-      else if (c === ")" || c === "]" || c === "}") return --depth === 0;
-      return c === "," && depth === 1;
-    });
-    if (comma < 0 || handler[comma] !== ",") continue;
-    const lit = readLiteral(handler, comma + 1);
-    if (!lit || typeof lit.value !== "object" || lit.value === null || Array.isArray(lit.value)) continue;
-    // The literal must be the whole argument, not the start of `{…}.x` or `{…}||y`.
-    const after = /^\s*([,)])/.exec(handler.slice(lit.end));
-    if (!after) continue;
-    return JSON.stringify(lit.value);
-  }
-  return null;
 }
 
 interface HotkeyCombo { meta: boolean; ctrl: boolean; shift: boolean; alt: boolean; key: string; label: string; }
@@ -1024,7 +886,7 @@ function parseCombo(key: unknown): HotkeyCombo | null {
 /**
  * Safari's only popover-free way to trigger an in-page toggle: a page-level keydown. The
  * shim captures the content script's runtime.onMessage listeners; this wires a generated
- * content script that, on a shortcut, replays the action message (from extractActionMessage)
+ * content script that, on a shortcut, replays the action's message (see readActionClick)
  * to them — reproducing the onClicked toggle with NO toolbar popover. Reuses a declared
  * command's shortcut when present (Safari never fires commands.onCommand, so that key is
  * otherwise dead) and removes that now-inert command. Returns the human shortcut label, or
@@ -1037,9 +899,8 @@ function parseCombo(key: unknown): HotkeyCombo | null {
  */
 export function wireActionHotkey(dir: string, manifest: Manifest): string | null {
   if (manifest[actionSlot(manifest)]?.default_popup) return null;
-  if (!backgroundRegistersActionOnClicked(dir, manifest)) return null;
   if (!Array.isArray(manifest.content_scripts) || manifest.content_scripts.length === 0) return null;
-  const msg = extractActionMessage(dir, manifest);
+  const msg = readActionClick(dir, manifest, OWN_FILES).message;
   if (!msg) return null;
 
   // Pick the shortcut. Prefer the extension's own action command so the binding matches
@@ -1073,9 +934,16 @@ export function wireActionHotkey(dir: string, manifest: Manifest): string | null
   // draws a popover for any toolbar popup. This page-level keydown is the
   // popover-free path: replay the action's own message to the runtime.onMessage listeners
   // the compat shim captured (self.__viaductMsgListeners), reproducing the onClicked toggle.
+  //
+  // Option, and Shift on anything but a letter, change the character a key types (⌥S is
+  // "ß", ⇧1 is "!"), so e.key never names the shortcut's key: go by the key itself.
+  var CODE = /^[a-z]$/.test(COMBO.key) ? "Key" + COMBO.key.toUpperCase()
+    : /^[0-9]$/.test(COMBO.key) ? "Digit" + COMBO.key
+    : { ",": "Comma", ".": "Period", " ": "Space" }[COMBO.key];
+  var byCode = CODE && (COMBO.alt || (COMBO.shift && !/^Key/.test(CODE)));
   window.addEventListener("keydown", function (e) {
     if (!!COMBO.meta !== !!e.metaKey || !!COMBO.ctrl !== !!e.ctrlKey || !!COMBO.shift !== !!e.shiftKey || !!COMBO.alt !== !!e.altKey) return;
-    if (String(e.key || "").toLowerCase() !== COMBO.key) return;
+    if (byCode ? e.code !== CODE : String(e.key || "").toLowerCase() !== COMBO.key) return;
     try { e.preventDefault(); } catch (e0) {}
     var api = (typeof browser !== "undefined" && browser && browser.runtime) ? browser : chrome;
     var sender = { id: api && api.runtime && api.runtime.id, url: location.href, tab: { id: 0, url: location.href } };
@@ -1105,26 +973,6 @@ const PAGE_WORLD_INJECT_RES = [
   /\.setAttribute\(\s*["']src["']\s*,\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.runtime\.getURL\(\s*(["'])([^"'`]+\.m?js)\1\s*\)/g,
 ];
 
-/**
- * Re-declare every page-world script a content script injects via
- * `<script src=runtime.getURL(X)>` as a `world:"MAIN"` content script. Safari runs
- * MAIN-world content scripts with extension privilege — CSP-exempt — reproducing the
- * Chrome behavior where web-accessible-resource scripts bypass the page CSP. This is the
- * generic fix for "extension works in Chrome, its page-world script is CSP-blocked in
- * Safari"; the injected targets are read straight from the bundled source, nothing is
- * extension-specific.
- *
- * Scans ALL bundled scripts, not just declared content_scripts, because the injecting
- * script is often registered dynamically from background code (chrome.scripting.
- * registerContentScripts) rather than declared in the manifest.
- *
- * world:"MAIN" needs Safari 18.4+. On older Safari the entry is ignored (or run in the
- * isolated world, where proxying the isolated globals is a harmless no-op) — the page-world
- * code stays dead exactly as it is today, so there is no regression. The extension's own
- * (now redundant) `<script>` injection is left in place: it still fails the page CSP
- * harmlessly while the MAIN-world content script does the real work. Returns the wired
- * resource paths.
- */
 /**
  * Give chrome.userScripts a way to actually reach the page.
  *
@@ -1260,29 +1108,79 @@ export function wireUserScriptsContentScript(
   return USERSCRIPTS_CS_FILENAME;
 }
 
-export function wirePageWorldMainInjection(dir: string, manifest: Manifest): string[] {
-  if (!Array.isArray(manifest.content_scripts)) manifest.content_scripts = [];
-  // Never scan or re-wire viaduct's own injected files.
-  const ownFiles: Record<string, true> = {
-    [SHIM_FILENAME]: true,
-    [POLYFILL_FILENAME]: true,
-    [POLYFILL_ALT_FILENAME]: true,
-    [SW_LIFECYCLE_FILENAME]: true,
-    [ACTION_HOTKEY_FILENAME]: true,
-    [USERSCRIPTS_CS_FILENAME]: true,
-  };
+/**
+ * Where a page may load `path` as a web-accessible resource: match patterns, or null
+ * when the manifest doesn't list it. MV2 lists plain names, open to every page.
+ */
+function webAccessibleFrom(manifest: Manifest, path: string): string[] | null {
+  const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  const names = (resources: string[]) => resources.some((glob) =>
+    new RegExp(`^/*${glob.replace(/^\/+/, "").replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*+/g, ".*")}$`).test(path));
+  const war = manifest.web_accessible_resources;
+  if (names(strings(war))) return ["<all_urls>"];
+  const from = new Set<string>();
+  for (const entry of Array.isArray(war) ? war : []) {
+    if (entry && typeof entry === "object" && names(strings(entry.resources))) strings(entry.matches).forEach((m) => from.add(m));
+  }
+  return from.size > 0 ? [...from] : null;
+}
+
+/**
+ * Code that puts the names a script declares at its top level on the window. In a
+ * <script> every later script on the page sees them; from a function body they have to
+ * be handed out.
+ */
+function handOutTopLevelNames(src: string): string {
+  const out = new Map<string, string>();
+  const declaration = /(?<![\w$.])(?:(let|const|class)|var|(?:async\s+)?function\s*\*?)\s+([A-Za-z_$][\w$]*)/y;
+  let depth = 0;
+  walkCode(src, 0, (c, i) => {
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (depth === 0 && (c === "v" || c === "l" || c === "c" || c === "f" || c === "a")) {
+      declaration.lastIndex = i;
+      const m = declaration.exec(src);
+      // `const name` leaves window.name alone; `var name` is window.name.
+      if (m) out.set(m[2], `${m[1] ? `if(!(${JSON.stringify(m[2])} in window))` : ""}window[${JSON.stringify(m[2])}]=${m[2]};`);
+    }
+    return false;
+  });
+  return [...out.values()].join("");
+}
+
+/**
+ * Keep page-world scripts working where the page's CSP refuses them. A content script
+ * puts one in the page with `<script src=runtime.getURL(X)>`; Chrome exempts
+ * web-accessible resources from the page CSP and Safari versions have not, so under a
+ * strict policy (YouTube) the element fires `error` and X never runs. A world:"MAIN"
+ * content script is exempt (Safari 18.4+), so each X gets a twin declared as one.
+ *
+ * The twin holds X's code without running it. An isolated-world script watches the
+ * elements the extension's own code points at X, and only when one fails does it have
+ * the twin run, in that element's place: `document.currentScript` is the element, and
+ * the element then fires `load`. So X runs once per injection, when Chrome would run
+ * it, whether the page allows the element or not. (Declaring X itself as a MAIN-world
+ * script ran it at document_start on every matched page, and a second time wherever the
+ * element was allowed.) Where the entry is ignored the failed element fails as before.
+ *
+ * Scans ALL bundled scripts, not just declared content_scripts, because the injecting
+ * script is often registered dynamically from background code (chrome.scripting.
+ * registerContentScripts). Only web-accessible targets count: a page can load nothing
+ * else, so any other is a script an extension page loads for itself.
+ *
+ * Returns each wired resource with the content script that stands in for it.
+ */
+export function wirePageWorldMainInjection(dir: string, manifest: Manifest): Array<{ target: string; twin: string }> {
   // target → the files (staged-relative) that inject it
   const targets = new Map<string, Set<string>>();
   for (const file of walkScripts(dir)) {
-    if (ownFiles[basename(file)]) continue;
+    const rel = relative(dir, file).replace(/\\/g, "/");
+    if (OWN_FILES.includes(basename(file)) || rel.startsWith(`${PAGE_WORLD_DIR}/`)) continue;
     let src: string;
     try { src = readFileSync(file, "utf-8"); } catch { continue; }
     if (src.indexOf(".getURL") === -1) continue;
-    const rel = relative(dir, file).replace(/\\/g, "/");
     for (const re of PAGE_WORLD_INJECT_RES) {
-      re.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(src)) !== null) {
+      for (const m of src.matchAll(re)) {
         const t = m[2].replace(/^\.?\/+/, "");
         if (!targets.has(t)) targets.set(t, new Set());
         targets.get(t)!.add(rel);
@@ -1292,60 +1190,123 @@ export function wirePageWorldMainInjection(dir: string, manifest: Manifest): str
   if (targets.size === 0) return [];
 
   // Mirror the content-script reach (match patterns + frame options) of the entries whose
-  // files inject the target, so the MAIN-world twin runs exactly where its injector would.
+  // files inject the target, so the MAIN-world twin is there exactly where its injector is.
   // One extension can stage a different page script per site (Language Reactor: YouTube,
   // Netflix, Amazon); each twin keeps to its own site. An injector no declared entry lists
-  // (registered at runtime) falls back to the reach of every declared entry.
-  const reachOf = (entries: NonNullable<Manifest["content_scripts"]>) => {
-    const matches = new Set<string>();
-    let allFrames = false;
-    let matchAboutBlank = false;
-    for (const cs of entries) {
-      for (const mt of cs.matches ?? []) matches.add(mt);
-      if (cs.all_frames) allFrames = true;
-      if (cs.match_about_blank) matchAboutBlank = true;
-    }
-    return { matches: matches.size > 0 ? [...matches] : ["<all_urls>"], allFrames, matchAboutBlank };
+  // (registered at runtime) falls back to the reach of every declared entry, or with none
+  // to the pages the resource is open to.
+  type ContentScripts = NonNullable<Manifest["content_scripts"]>;
+  const reachOf = (entries: ContentScripts, orElse: string[]) => {
+    const matches = new Set(entries.flatMap((cs) => cs.matches ?? []));
+    return {
+      matches: matches.size > 0 ? [...matches] : orElse,
+      all_frames: entries.some((cs) => cs.all_frames) || undefined,
+      match_about_blank: entries.some((cs) => cs.match_about_blank) || undefined,
+    };
   };
-  const isolated = manifest.content_scripts.filter((cs) => cs.world !== "MAIN");
+  const files = (cs: ContentScripts[number]) =>
+    (Array.isArray(cs.js) ? cs.js : []).map((p) => (typeof p === "string" ? p.replace(/^\.?\/+/, "").replace(/\\/g, "/") : ""));
+  const scripts: ContentScripts = Array.isArray(manifest.content_scripts) ? manifest.content_scripts : [];
+  const isolated = scripts.filter((cs) => cs.world !== "MAIN");
+  // The page can see and send this event, which gets it nothing it can't have by loading
+  // the web-accessible file itself. The hash keeps two converted extensions apart.
+  const event = `__viaduct-page-world-${createHash("sha256").update(JSON.stringify([manifest.name, [...targets.keys()]])).digest("hex").slice(0, 16)}`;
 
-  const wired: string[] = [];
+  const wired: Array<{ target: string; twin: string }> = [];
+  const twins: ContentScripts = [];
   for (const [target, injectors] of targets) {
-    if (ownFiles[basename(target)]) continue;
+    if (OWN_FILES.includes(basename(target))) continue;
     // Must be a real file we can run as a content script.
-    if (!existsSync(join(dir, target))) continue;
-    // Idempotent: skip if already a MAIN-world entry (re-convert, or the OAuth
-    // page-bridge which registers its own MAIN-world script).
-    const already = manifest.content_scripts.some(
-      (cs) => cs.world === "MAIN" && Array.isArray(cs.js) && cs.js.includes(target),
-    );
-    if (already) continue;
-    const owners = isolated.filter(
-      (cs) => Array.isArray(cs.js) && cs.js.some((j) => typeof j === "string" && injectors.has(j.replace(/^\.?\/+/, "").replace(/\\/g, "/"))),
-    );
-    const { matches, allFrames, matchAboutBlank } = reachOf(owners.length > 0 ? owners : isolated);
-    manifest.content_scripts.push({
-      matches,
-      js: [target],
-      run_at: "document_start",
-      all_frames: allFrames || undefined,
-      match_about_blank: matchAboutBlank || undefined,
-      world: "MAIN",
-    });
-    wired.push(target);
+    const file = stagePath(dir, target);
+    if (!file || !isFile(file)) continue;
+    const openTo = webAccessibleFrom(manifest, target);
+    if (!openTo) continue;
+    // Skip one already declared for the MAIN world: by the author, by the OAuth
+    // page bridge, or by an earlier run of this step.
+    const twin = `${PAGE_WORLD_DIR}/${target}`;
+    if (scripts.some((cs) => cs.world === "MAIN" && files(cs).some((f) => f === target || f === twin))) continue;
+    const src = readFileSync(file, "utf-8").replace(/^\uFEFF/, "");
+    // A content script is a classic script and its body can't sit in a function.
+    if (hasModuleSyntax(src)) continue;
+    const owners = isolated.filter((cs) => files(cs).some((f) => injectors.has(f)));
+    mkdirSync(dirname(join(dir, twin)), { recursive: true });
+    writeFileSync(join(dir, twin), `(function(){var run=function(){${src}
+;${handOutTopLevelNames(src)}};
+document.addEventListener(${JSON.stringify(event)}, function (e) {
+  if (e.detail !== ${JSON.stringify(target)} || e.defaultPrevented) return;
+  e.preventDefault();
+  var el = e.target;
+  var isScript = !!el && el.nodeName === "SCRIPT";
+  if (isScript) try { Object.defineProperty(document, "currentScript", { configurable: true, get: function () { return el; } }); } catch (x) {}
+  try { run.call(window); } finally { if (isScript) delete document.currentScript; }
+}, true);
+})();
+`, "utf-8");
+    twins.push({ ...reachOf(owners.length > 0 ? owners : isolated, openTo), js: [twin], run_at: "document_start", world: "MAIN" });
+    wired.push({ target, twin });
   }
+  if (wired.length === 0) return [];
+
+  writeFileSync(join(dir, PAGE_WORLD_FILENAME), `(function () {
+  // Extension code runs in this world, and setting a script's src here is how it puts a
+  // file of its own into the page. When the page's CSP refuses one, have the world:"MAIN"
+  // script that holds the same code run it instead. The page has its own prototypes and
+  // sees none of this.
+  var TARGETS = ${JSON.stringify(wired.map((w) => w.target))};
+  var EVENT = ${JSON.stringify(event)};
+  var api = typeof browser !== "undefined" && browser && browser.runtime ? browser : chrome;
+  var proto = HTMLScriptElement.prototype;
+  var src = Object.getOwnPropertyDescriptor(proto, "src");
+  if (!src || !src.set) return;
+  var root = new URL(api.runtime.getURL(""));
+  function targetOf(url) {
+    try {
+      var u = new URL(String(url), location.href);
+      // Safari spells the extension's host in upper case in some places, lower in others.
+      if (u.protocol !== root.protocol || u.host.toLowerCase() !== root.host.toLowerCase()) return "";
+      var path = decodeURIComponent(u.pathname).replace(/^\\/+/, "");
+      return TARGETS.indexOf(path) >= 0 ? path : "";
+    } catch (e) { return ""; }
+  }
+  var watched = new WeakMap();
+  function watch(el, url) {
+    var target = targetOf(url);
+    var known = watched.has(el);
+    if (known || target) watched.set(el, target);
+    if (known || !target) return;
+    el.addEventListener("error", function (e) {
+      var target = watched.get(el);
+      if (!target) return;
+      var ask = new CustomEvent(EVENT, { detail: target, bubbles: true, composed: true, cancelable: true });
+      (el.isConnected ? el : document).dispatchEvent(ask);
+      // Nobody took it (Safari before 18.4 ignores world:"MAIN"): the failure stands.
+      if (!ask.defaultPrevented) return;
+      e.stopImmediatePropagation();
+      el.dispatchEvent(new Event("load"));
+    }, true);
+  }
+  var setAttribute = proto.setAttribute;
+  try {
+    Object.defineProperty(proto, "src", {
+      configurable: true, enumerable: src.enumerable, get: src.get,
+      set: function (url) { watch(this, url); src.set.call(this, url); },
+    });
+    proto.setAttribute = function (name, value) {
+      if (String(name).toLowerCase() === "src") watch(this, value);
+      return setAttribute.apply(this, arguments);
+    };
+  } catch (e) {}
+})();
+`, "utf-8");
+  // First, so it is in place before the extension's own document_start scripts.
+  manifest.content_scripts = [
+    { ...reachOf(twins, []), js: [PAGE_WORLD_FILENAME], run_at: "document_start" },
+    ...scripts,
+    ...twins,
+  ];
   return wired;
 }
 
-/**
- * Find importScripts("a.js", "b.js") calls in the SW bundle, resolve each path
- * relative to the SW file, and return <script src="..."> tags for the ones that
- * exist on disk (root-relative so they resolve from background.html). The calls
- * themselves are replaced in the SW source with a void 0 no-op so the undefined
- * worker global is never invoked. Paths are resolved against the SW's directory;
- * the emitted src is relative to the extension root (where background.html lives).
- * Returns "" when there are no resolvable importScripts calls.
- */
 interface HoistResult {
   /** <script> tags for the resolved string-literal targets, "" when none. */
   tags: string;
@@ -1356,6 +1317,14 @@ interface HoistResult {
   dynamic: boolean;
 }
 
+/**
+ * Find importScripts("a.js", "b.js") calls in the SW bundle, resolve each path
+ * relative to the SW file, and return <script src="..."> tags for the ones that
+ * exist on disk (root-relative so they resolve from background.html). The calls
+ * themselves are replaced in the SW source with a void 0 no-op so the undefined
+ * worker global is never invoked. Paths are resolved against the SW's directory;
+ * the emitted src is relative to the extension root (where background.html lives).
+ */
 function hoistImportScripts(dir: string, swPath: string): HoistResult {
   const none: HoistResult = { tags: "", hoisted: new Set(), dynamic: false };
   const swFile = stagePath(dir, swPath);
@@ -1384,7 +1353,7 @@ function hoistImportScripts(dir: string, swPath: string): HoistResult {
       if (seen.has(target)) continue;
       seen.add(target);
       hoistFile(target);
-      tags.push(`<script src="${target}"></script>`);
+      tags.push(`<script src="${srcAttr(target)}"></script>`);
     }
   };
   hoistFile(swPath);
@@ -1436,27 +1405,6 @@ function webpackChunkWait(src: string, callAt: number): string | null {
 }
 
 /**
- * Start of the member chain (`a.b?.c[0].`) whose last name starts at `at`: `at` itself
- * for a bare name, or null when what precedes the dot isn't a plain chain.
- */
-function memberChainStart(src: string, at: number): number | null {
-  const skipSpace = (i: number) => { while (i > 0 && /\s/.test(src[i - 1])) i--; return i; };
-  let start = at;
-  for (;;) {
-    let i = skipSpace(start);
-    if (src[i - 1] !== ".") return start;
-    i--;
-    if (src[i - 1] === "?") i--;
-    i = skipSpace(i);
-    while (src[i - 1] === "]") i = skipSpace(Math.max(0, src.lastIndexOf("[", i - 1)));
-    const end = i;
-    while (isWordChar(src[i - 1])) i--;
-    if (i === end) return null;
-    start = i;
-  }
-}
-
-/**
  * Replace every importScripts(...) call in ONE file with a void-0 no-op and
  * return the resolvable string-literal targets (root-relative, existing on disk)
  * plus whether any call had a runtime-computed argument.
@@ -1479,26 +1427,19 @@ function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: strin
     if (call.dynamic) dynamic = true;
     for (const literal of call.literals) {
       // importScripts resolves each URL against the worker's location, so a leading
-      // "/" is root-absolute — the extension root — while everything else is relative
-      // to the worker's own dir. join() collapses the two: join("src",
-      // "/src/lib/actions.js") is "src/src/lib/actions.js", which exists nowhere, so
-      // the target was dropped while the call was still neutralized. The background
-      // then came up with none of the libraries it imports and every message handler
-      // threw on the first missing global — live on Replace AI Translator API, whose
-      // popup could never read its settings (the background answered GET_STATE with
-      // {ok:false,error:"exception"}), so picking a provider did nothing. Only bites a
-      // worker in a subdirectory: join(".", "/a.js") normalizes to "a.js" by luck.
-      const fromRoot = (literal.startsWith("/") ? literal.slice(1) : join(resolveDir, literal))
-        .split("\\").join("/");
+      // "/" is root-absolute (the extension root) while everything else is relative to
+      // the worker's own dir. Joining both onto the worker's dir once dropped every
+      // library of a worker in a subdirectory while still neutralizing the call; live
+      // on Replace AI Translator API, whose background came up without a single one of
+      // its globals and answered every message with an exception.
+      const rel = resolveScriptRef(literal, resolveDir);
       // A target outside the extension is never read, rewritten or tagged: the hoist
       // would otherwise neutralize the importScripts calls inside it, in place.
-      const target = stagePath(dir, fromRoot);
-      if (!target) {
-        warn(`importScripts("${literal}") in ${rootRel} points outside the extension; not hoisted.`);
-        continue;
-      }
-      // Unresolved, or not a file → skip the tag; the no-op replacement still applies.
-      if (isFile(target)) targets.push(fromRoot);
+      const target = /^[a-z][a-z0-9+.-]*:/i.test(literal) ? undefined : stagePath(dir, rel);
+      if (target === null) warn(`importScripts("${literal}") in ${rootRel} points outside the extension; not hoisted.`);
+      // The call is neutralized either way, so say when its code is lost with it.
+      else if (target === undefined || !isFile(target)) warn(`importScripts("${literal}") in ${rootRel} names no file in the extension; its code won't run.`);
+      else targets.push(rel);
     }
     // The receiver goes with the call: `self.importScripts(...)` is the idiomatic
     // Workbox / TS-WebWorker form, bundlers alias it (`var g=self; g.importScripts(…)`),
@@ -1517,6 +1458,11 @@ function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: strin
   return { targets, dynamic };
 }
 
+/** A staged path as a <script src>: the characters that would end the path or the attribute are escaped. */
+function srcAttr(rel: string): string {
+  return rel.replace(/[%?#"]/g, encodeURIComponent);
+}
+
 function isFile(path: string): boolean {
   try {
     return statSync(path).isFile();
@@ -1525,43 +1471,72 @@ function isFile(path: string): boolean {
   }
 }
 
-// A pure webpack async chunk is a single statement:
-//   (globalThis.webpackChunkNAME = globalThis.webpackChunkNAME || []).push([[ids], {modules}]);
-// optionally preceded by a license banner / "use strict" and followed only by a
-// sourcemap pragma. Anything else before/after is real top-level code — that's an
-// entry script, not a registration, and must not be loaded into the background page.
-const CHUNK_PREFIX_RE = /^(?:\uFEFF|\s|;|["']use strict["'];?|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*$/;
-const CHUNK_SUFFIX_RE = /^(?:\s|;|\/\/[#@][^\n]*(?:\n|$)|\/\*[#@][\s\S]*?\*\/)*$/;
+const SKIPPED_RE = /[\s;\uFEFF]+|["']use strict["']|\/\/[^\n]*/y;
 
 /**
- * Find every webpack async chunk belonging to the SW's bundle: the SW declares a
- * `webpackChunk*` loading global, and each chunk file starts with a push into that
- * SAME global (different bundles in the extension use different globals or none).
+ * Is src[from, to) free of statements: whitespace, `;`, comments and "use strict"?
+ * A pure webpack async chunk is a single statement:
+ *   (globalThis.webpackChunkNAME = globalThis.webpackChunkNAME || []).push([[ids], {modules}]);
+ * optionally behind a license banner or "use strict" and ahead of a sourcemap pragma.
+ * Real top-level code around it means an entry script, not a registration, which must
+ * not be loaded into the background page. A scan rather than one regex over the lot:
+ * a lazy block-comment pattern runs on to any later comment end, code between them
+ * included, and tries every grouping of a file with many banners.
+ */
+function hasNoStatements(src: string, from: number, to: number): boolean {
+  let i = from;
+  while (i < to) {
+    if (src.startsWith("/*", i)) {
+      const close = src.indexOf("*/", i + 2);
+      if (close < 0) return false;
+      i = close + 2;
+      continue;
+    }
+    SKIPPED_RE.lastIndex = i;
+    if (!SKIPPED_RE.test(src)) return false;
+    i = SKIPPED_RE.lastIndex;
+  }
+  // Past the end: the range stopped inside a comment, so what follows isn't code.
+  return i === to;
+}
+
+// The chunk-loading global, dot or bracket form: globalThis.webpackChunkfoo = ...
+const WEBPACK_CHUNK_GLOBAL_RE = /(?:globalThis|self|window)\s*(?:\.\s*(webpackChunk[$\w]*)|\[\s*["'](webpackChunk[^"'\\]*)["']\s*\])\s*=(?!=)/g;
+
+function webpackChunkGlobals(src: string): string[] {
+  return [...src.matchAll(WEBPACK_CHUNK_GLOBAL_RE)].map((m) => m[1] ?? m[2]);
+}
+
+/**
+ * Find every webpack async chunk belonging to the worker's bundle: the worker, or a
+ * file it imports, declares a `webpackChunk*` loading global, and each chunk file
+ * starts with a push into that SAME global (different bundles in the extension use
+ * different globals or none).
  * Only 2-element pushes ([chunkIds, modules]) qualify — a 3rd element is webpack's
  * runtime/startup callback, which the wrapped push EXECUTES, so loading such a
  * file would boot a foreign entry point inside the background page. Registration
  * pushes only define modules; nothing runs until the SW require()s them.
- * Returns root-relative paths, sorted for a deterministic background.html.
+ * `loaded` lists the root-relative files background.html already runs. Returns
+ * root-relative paths, sorted for a deterministic background.html.
  */
-function collectWebpackChunks(dir: string, swPath: string, hoisted: Set<string>): string[] {
-  let swSrc: string;
-  try {
-    swSrc = readFileSync(join(dir, swPath), "utf-8");
-  } catch {
-    return [];
+function collectWebpackChunks(dir: string, loaded: string[]): string[] {
+  const names = new Set<string>();
+  for (const rel of loaded) {
+    try {
+      for (const name of webpackChunkGlobals(readFileSync(join(dir, rel), "utf-8"))) names.add(name);
+    } catch {
+      // Not there: background.html names it, and the load error says so.
+    }
   }
-  // The chunk-loading global, dot or bracket form: globalThis.webpackChunkfoo = ...
-  const gm = /(?:globalThis|self|window)\s*(?:\.\s*(webpackChunk[$\w]*)|\[\s*["'](webpackChunk[^"'\\]*)["']\s*\])\s*=(?!=)/.exec(swSrc);
-  const name = gm && (gm[1] || gm[2]);
-  if (!name) return [];
-  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const ref = `(?:globalThis|self|window)\\s*(?:\\.\\s*${esc}|\\[\\s*["']${esc}["']\\s*\\])`;
+  if (names.size === 0) return [];
+  const anyName = [...names].map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const ref = `(?:globalThis|self|window)\\s*(?:\\.\\s*(?:${anyName})(?![$\\w])|\\[\\s*["'](?:${anyName})["']\\s*\\])`;
   const pushRe = new RegExp(`\\(\\s*${ref}\\s*=\\s*${ref}\\s*\\|\\|\\s*\\[\\s*\\]\\s*\\)\\s*\\.push\\s*\\(`);
 
   const chunks: string[] = [];
   for (const abs of walkScripts(dir)) {
     const rel = relative(dir, abs).split("\\").join("/");
-    if (rel === swPath || hoisted.has(rel)) continue;
+    if (loaded.includes(rel)) continue;
     let src: string;
     try {
       src = readFileSync(abs, "utf-8");
@@ -1572,15 +1547,15 @@ function collectWebpackChunks(dir: string, swPath: string, hoisted: Set<string>)
     // top-level statement, but a third-party-license banner can run to many KB and
     // shove it well past any fixed offset (LicenseWebpackPlugin headers routinely
     // exceed 4KB), so a windowed search silently drops the chunk. The push must
-    // still be the FIRST real statement — CHUNK_PREFIX_RE below rejects a match
+    // still be the FIRST real statement — hasNoStatements rejects a match
     // with any real code before it, so a mid-file coincidental push never qualifies.
     const m = pushRe.exec(src);
-    if (!m || !CHUNK_PREFIX_RE.test(src.slice(0, m.index))) continue;
+    if (!m || !hasNoStatements(src, 0, m.index)) continue;
     const open = m.index + m[0].length - 1; // the push's "("
     const end = matchBalancedParen(src, open);
     if (end < 0) continue;
     if (pushArrayElementCount(src.slice(open + 1, end - 1)) !== 2) continue;
-    if (!CHUNK_SUFFIX_RE.test(src.slice(end))) continue;
+    if (!hasNoStatements(src, end, src.length)) continue;
     chunks.push(rel);
   }
   return chunks.sort();
