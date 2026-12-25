@@ -264,6 +264,26 @@ export interface ManifestAnalysis {
   needsCdpShim: boolean;
 }
 
+// Safari refuses a match pattern with a port ("the host "localhost:3000" is invalid"),
+// which leaves a content script with no matches and a permission with no host. A pattern
+// without one covers every port, so `:*` says nothing extra and a specific port can only
+// be widened.
+const PATTERN_PORT_RE = /^([a-z*]+:\/\/[^/]+):(\*|\d+)(?=\/)/i;
+
+const patternPort = (pattern: string): string | undefined => PATTERN_PORT_RE.exec(pattern)?.[2];
+const namesOnePort = (pattern: string): boolean => (patternPort(pattern) ?? "*") !== "*";
+
+/** The pattern without its port, the closest form Safari accepts. */
+function withoutPort(pattern: string): string {
+  return pattern.replace(PATTERN_PORT_RE, "$1");
+}
+
+/** `patterns` with ports removed and the duplicates that leaves dropped. */
+function withoutPorts<T>(patterns: T[]): T[] {
+  const mapped = patterns.map((p) => (typeof p === "string" ? (withoutPort(p) as T & string) : p));
+  return mapped.some((p, i) => p !== patterns[i]) ? [...new Set(mapped)] : patterns;
+}
+
 const MATCH_SCHEMES = new Set(["http", "https", "*", "file", "ftp"]);
 
 /**
@@ -290,7 +310,7 @@ export function matchPatternError(pattern: string): string | null {
 
   const slash = rest.indexOf("/");
   if (slash === -1) return "missing path (a match pattern must end with a path, e.g. '/*')";
-  const host = rest.slice(0, slash);
+  const host = withoutPort(pattern).slice(scheme.length + 3).split("/")[0];
   if (host === "") return "empty host";
   // '*' alone, or '*.' prefix, are the only legal wildcard host forms.
   if (host !== "*") {
@@ -428,6 +448,39 @@ export function analyzeManifest(m: Manifest): ManifestAnalysis {
         fix: "Provide an ISOLATED-world fallback, or feature-detect and degrade on older Safari.",
       });
     }
+  });
+
+  // Patterns with a port, wherever the manifest takes patterns. In an exclusion a specific
+  // port is left alone: widening it would switch the script off on ports it runs on.
+  const listed = (v: unknown): string[] => (Array.isArray(v) ? v.filter((p) => typeof p === "string") : []);
+  const ported = [
+    ...contentScripts.flatMap((cs) => listed(cs?.matches)),
+    ...listed(m.host_permissions),
+    ...listed(m.optional_host_permissions),
+    ...allPerms,
+    ...listed(m.externally_connectable?.matches),
+    ...(Array.isArray(m.web_accessible_resources) ? m.web_accessible_resources : []).flatMap((e) => listed(e?.matches)),
+  ].filter((p) => typeof p === "string" && namesOnePort(p));
+  if (ported.length > 0) {
+    issues.push({
+      severity: "info",
+      category: "manifest",
+      message: `Safari accepts no port in a match pattern; removing it, so these cover every port of the host: ${[...new Set(ported)].join(", ")}.`,
+      file: "manifest.json",
+      fix: "If the script must stay on one port, check location.port at its top.",
+      autoFixed: true,
+    });
+  }
+  contentScripts.forEach((cs, i) => {
+    const excluded = listed((cs as { exclude_matches?: unknown } | null)?.exclude_matches).filter(namesOnePort);
+    if (excluded.length === 0) return;
+    issues.push({
+      severity: "warning",
+      category: "content_scripts",
+      message: `content_scripts[${i}].exclude_matches names a port (${excluded.join(", ")}); Safari ignores such a pattern, so the script runs there too.`,
+      file: "manifest.json",
+      fix: "Check location.port at the top of the script and return early.",
+    });
   });
 
   // Same "Safari silently drops a malformed pattern" failure mode as content-script
@@ -1008,6 +1061,23 @@ export function transformManifest(
       if (numeric.length === 3) break;
     }
     out.version = numeric.length ? numeric.join(".") : "1.0.0";
+  }
+
+  // Safari takes no port in a match pattern; see PATTERN_PORT_RE.
+  for (const key of ["permissions", "optional_permissions", "host_permissions", "optional_host_permissions"] as const) {
+    if (Array.isArray(out[key])) out[key] = withoutPorts(out[key] as string[]);
+  }
+  for (const cs of (Array.isArray(out.content_scripts) ? out.content_scripts : []) as Array<{ matches?: unknown; exclude_matches?: unknown } | null>) {
+    if (Array.isArray(cs?.matches)) cs.matches = withoutPorts(cs.matches);
+    if (Array.isArray(cs?.exclude_matches)) {
+      cs.exclude_matches = cs.exclude_matches.map((p) => (typeof p === "string" && !namesOnePort(p) ? withoutPort(p) : p));
+    }
+  }
+  for (const entry of (Array.isArray(out.web_accessible_resources) ? out.web_accessible_resources : []) as Array<{ matches?: unknown } | null>) {
+    if (Array.isArray(entry?.matches)) entry.matches = withoutPorts(entry.matches);
+  }
+  if (Array.isArray(out.externally_connectable?.matches)) {
+    out.externally_connectable.matches = withoutPorts(out.externally_connectable.matches);
   }
 
   const removeSet = new Set(permissionsToRemove);
