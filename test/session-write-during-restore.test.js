@@ -79,3 +79,15 @@ test("a write made at startup completes, promise and callback form", async () =>
   assert.equal(await viaCallback, "called");
   assert.deepEqual(plain(await session.get(null)), { a: 1, b: 2 });
 });
+
+test("what is restored is what was set, not later edits to the same object", async () => {
+  const disk = {};
+  const first = backgroundPage(disk);
+  await first.get(null);
+  const o = { n: 1 };
+  await first.set({ o });
+  o.n = 99;
+  await first.set({ z: 1 });
+  await settle();
+  assert.deepEqual(plain(await backgroundPage(disk).get(null)), { o: { n: 1 }, z: 1 });
+});

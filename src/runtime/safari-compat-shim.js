@@ -8674,7 +8674,7 @@ var __C2S_DEBUG__ = false;
         afterRestore("get");
         afterRestore("getKeys");
         afterRestore("getBytesInUse");
-        afterRestore("set", function (items) { for (var k in items) mirror[k] = items[k]; });
+        afterRestore("set", function (items) { for (var k in items) mirror[k] = cloneValue(items[k]); });
         afterRestore("remove", function (keys) {
           var list = Array.isArray(keys) ? keys : [keys];
           for (var i = 0; i < list.length; i++) delete mirror[list[i]];
