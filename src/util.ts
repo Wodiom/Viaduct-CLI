@@ -28,7 +28,7 @@ export interface RunResult {
 }
 
 let verbose = false;
-/** Enable live echo of every subprocess invocation and its output. */
+/** Enable live echo of every subprocess invocation and its output, on stderr: stdout is the run's own result. */
 export function setVerbose(v: boolean): void {
   verbose = v;
 }
@@ -53,7 +53,7 @@ export function run(cmd: string, args: string[], opts: SpawnSyncOptions = {}): R
   const stdout = (res.stdout as string) ?? "";
   const stderr = (res.stderr as string) ?? "";
   if (verbose) {
-    if (stdout.trim()) process.stdout.write(stdout);
+    if (stdout.trim()) process.stderr.write(stdout);
     if (stderr.trim()) process.stderr.write(stderr);
   }
   return { code: res.status ?? 1, stdout, stderr };
@@ -183,7 +183,7 @@ export function runKillable(cmd: string, args: string[]): Promise<RunResult> {
       const stdout = Buffer.concat(out).toString("utf-8");
       const stderr = Buffer.concat(err).toString("utf-8");
       if (verbose) {
-        if (stdout.trim()) process.stdout.write(stdout);
+        if (stdout.trim()) process.stderr.write(stdout);
         if (stderr.trim()) process.stderr.write(stderr);
       }
       resolve({ code: code ?? 1, stdout, stderr });

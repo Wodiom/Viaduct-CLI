@@ -558,7 +558,9 @@ async function main(): Promise<void> {
     });
   } catch (e) {
     fail((e as Error).message);
-    console.log(HELP);
+    // Whoever asked for JSON parses stdout, so the help goes next to the error.
+    if (process.argv.includes("--json")) console.error(HELP);
+    else console.log(HELP);
     process.exit(2);
   }
 
@@ -645,7 +647,8 @@ async function main(): Promise<void> {
   const inputs = positionals;
   if (inputs.length === 0) {
     fail("Missing <input> (a .zip, .crx, extension directory, or URL).");
-    console.log(HELP);
+    if (values.json) console.error(HELP);
+    else console.log(HELP);
     process.exit(2);
   }
   // Existence is checked per-input inside the loop below so one bad input doesn't
