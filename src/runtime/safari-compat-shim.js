@@ -8216,8 +8216,26 @@ var __C2S_DEBUG__ = false;
         CHROME_ID = String(__org).replace(/^chrome-extension:\/\//i, "").replace(/\/+$/, "");
       } catch (e) {}
       var processed = {};
+      // The tab this page is open in, which Chrome reports as sender.tab. Reading it is
+      // asynchronous and a send can't wait (a page may message and close itself in one
+      // go), so it is read ahead: at boot, and again after each send from such a page.
+      var ownTab = null;
+      function readOwnTab() {
+        if (isBg || c2sFramedInWebPage) return;
+        var got = function (t) { ownTab = (t && typeof t.id === "number") ? t : null; };
+        try {
+          var r = probe.tabs.getCurrent(got);
+          if (r && typeof r.then === "function") r.then(got, function () {});
+        } catch (e) {}
+      }
+      readOwnTab();
       function selfSender() {
         var s = {}; try { s.id = probe.runtime.id; } catch (e) {}
+        if (ownTab) {
+          s.tab = ownTab;
+          try { if (window.top === window) s.frameId = 0; } catch (e) {}
+          readOwnTab();
+        }
         try { if (typeof location !== "undefined") { s.url = location.href; s.origin = location.origin; } } catch (e) {}
         // An extension page's href can carry a query getURL(path) never has — a side panel
         // gets ?tabId=<n> (the panel-doc block below writes it in, since Safari doesn't),
