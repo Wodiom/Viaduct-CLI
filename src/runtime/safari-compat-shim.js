@@ -3114,10 +3114,13 @@ var __C2S_DEBUG__ = false;
 
     // --- Unified page-context CDP executor. Serialized + injected via
     // chrome.scripting into the MAIN world so (a) Runtime.evaluate sees the page's
-    // real globals and (b) DOM node handles and Runtime object handles share ONE
-    // per-frame registry (window.__c2sCdp) — enabling objectId round-trips
-    // (evaluate -> objectId -> callFunctionOn/getProperties) that a split
-    // isolated/MAIN world could never support. Must be fully self-contained. ---
+    // real globals and (b) an objectId round-trips (evaluate -> objectId ->
+    // callFunctionOn/getProperties) through a per-frame registry (window.__c2sCdp).
+    // DOM and AX reads run in the isolated world instead (see pageExec), and each world
+    // has its own registry, so an objectId says which one holds it: "obj-N" is MAIN's,
+    // "iso-N" the isolated world's, and "node-…" an element both hold. An element crosses
+    // by a one-off attribute: "mark" puts it on in one world, "adopt" (or any op given
+    // `mark`) finds the element by it in the other. Must be fully self-contained. ---
     var inject = function (tabId, fn, args, world) {
       if (!chrome.scripting || !chrome.scripting.executeScript || tabId == null) return Promise.resolve(undefined);
       var opts = { target: { tabId: tabId }, func: fn, args: args };
@@ -3204,11 +3207,17 @@ var __C2S_DEBUG__ = false;
       return btoa(bin);
     };
 
-    var cdpExec = function (op, p) {
+    var cdpExec = function (op, p, world) {
       p = p || {};
-      if (!window.__c2sCdp) window.__c2sCdp = { nodes: [], objects: [] };
+      // objects: Runtime handles of this world; shared: handles both worlds know, by id.
+      // nodes: DOM ids, the same for nodeId and backendNodeId and kept for the element's
+      // life, so an id from the AX tree still names its element after a getDocument.
+      if (!window.__c2sCdp) window.__c2sCdp = { nodes: [], ids: new WeakMap(), objects: [], shared: Object.create(null) };
       var reg = window.__c2sCdp;
-      var objIdx = function (oid) { var s = String(oid || ""); return s.indexOf("obj-") === 0 ? (parseInt(s.slice(4), 10) - 1) : -1; };
+      var prefix = world === "MAIN" ? "obj-" : "iso-";
+      var objIdx = function (oid) { var s = String(oid || ""); return s.indexOf(prefix) === 0 ? (parseInt(s.slice(4), 10) - 1) : -1; };
+      // The value behind an objectId, or undefined when this world doesn't hold it.
+      var objOf = function (oid) { var v = reg.shared[oid]; if (v == null) v = reg.objects[objIdx(oid)]; return v == null ? undefined : v; };
       var remote = function (v) {
         var t = typeof v;
         if (v === null) return { type: "object", subtype: "null", value: null };
@@ -3217,7 +3226,7 @@ var __C2S_DEBUG__ = false;
         if (t === "symbol") return { type: "symbol", description: String(v) };
         if (t === "bigint") return { type: "bigint", unserializableValue: String(v) + "n", description: String(v) };
         var id = reg.objects.push(v); // index + 1
-        var ro = { type: t, objectId: "obj-" + id };
+        var ro = { type: t, objectId: prefix + id };
         if (t === "function") { ro.className = "Function"; ro.description = "function"; return ro; }
         if (v && v.nodeType) { ro.subtype = "node"; ro.className = (v.constructor && v.constructor.name) || "Node"; ro.description = v.nodeName || "node"; return ro; }
         if (Array.isArray(v)) { ro.subtype = "array"; ro.className = "Array"; ro.description = "Array(" + v.length + ")"; return ro; }
@@ -3238,7 +3247,23 @@ var __C2S_DEBUG__ = false;
         if (p.awaitPromise && v && typeof v.then === "function") { return v.then(function (rv) { return pack(rv); }, function (er) { return packErr(er); }); }
         return pack(v);
       };
-      var getEl = function (nodeId) { return reg.nodes[(nodeId || 0) - 1]; };
+      var idOf = function (node) {
+        var id = reg.ids.get(node);
+        if (!id) { id = reg.nodes.push(typeof WeakRef === "function" ? new WeakRef(node) : { deref: function () { return node; } }); reg.ids.set(node, id); }
+        return id;
+      };
+      var byMark = function (mark) {
+        var el = document.querySelector("[data-c2s-" + mark + "]");
+        if (el) el.removeAttribute("data-c2s-" + mark);
+        return el;
+      };
+      // The element a DOM command names, by nodeId, backendNodeId or objectId.
+      var getEl = function (q) {
+        if (q.mark) return byMark(q.mark);
+        if (q.objectId) { var o = objOf(q.objectId); return o && o.nodeType ? o : undefined; }
+        var ref = reg.nodes[(q.nodeId || q.backendNodeId || 0) - 1];
+        return ref ? ref.deref() : undefined;
+      };
       var attrsOf = function (el) { var a = []; if (el && el.attributes) { for (var i = 0; i < el.attributes.length; i++) { a.push(el.attributes[i].name); a.push(el.attributes[i].value); } } return a; };
       switch (op) {
         case "dpr":
@@ -3262,10 +3287,12 @@ var __C2S_DEBUG__ = false;
         }
         case "callFunctionOn": {
           try {
-            var thisObj = p.objectId ? reg.objects[objIdx(p.objectId)] : undefined;
+            var held = [p.objectId].concat((p.arguments || []).map(function (a) { return a && a.objectId; }));
+            for (var hi = 0; hi < held.length; hi++) if (held[hi] != null && objOf(held[hi]) === undefined) return { noObject: true };
+            var thisObj = p.objectId ? objOf(p.objectId) : undefined;
             var f = (0, eval)("(" + (p.functionDeclaration || "function(){}") + ")");
             var args = (p.arguments || []).map(function (a) {
-              if (a && a.objectId != null) return reg.objects[objIdx(a.objectId)];
+              if (a && a.objectId != null) return objOf(a.objectId);
               if (a && Object.prototype.hasOwnProperty.call(a, "value")) return a.value;
               return undefined;
             });
@@ -3273,7 +3300,8 @@ var __C2S_DEBUG__ = false;
           } catch (e) { return packErr(e); }
         }
         case "getProperties": {
-          var obj = reg.objects[objIdx(p.objectId)], props = [];
+          var obj = objOf(p.objectId), props = [];
+          if (obj === undefined) return { noObject: true };
           if (obj != null) {
             try {
               var keys = p.ownProperties ? Object.getOwnPropertyNames(obj) : (function () { var ks = []; for (var k in obj) ks.push(k); return ks; })();
@@ -3289,13 +3317,28 @@ var __C2S_DEBUG__ = false;
           }
           return { result: props };
         }
-        case "releaseObject": { var ix = objIdx(p.objectId); if (ix >= 0) reg.objects[ix] = null; return {}; }
-        case "resolveNode": { var rel = getEl(p.nodeId); return rel ? { object: remote(rel) } : {}; }
+        case "releaseObject": { var ix = objIdx(p.objectId); if (ix >= 0) reg.objects[ix] = null; delete reg.shared[p.objectId]; return {}; }
+        case "mark": {
+          var me = getEl(p);
+          if (!me || !me.setAttribute) return false;
+          me.setAttribute("data-c2s-" + p.as, "");
+          return true;
+        }
+        // Give an element a handle under an id both worlds use. An element out of the
+        // document has no attribute to find; the world that marked it still holds it.
+        case "adopt": {
+          var rel = byMark(p.as) || getEl(p);
+          if (!rel) return {};
+          var ro2 = remote(rel);
+          reg.objects.pop();
+          reg.shared[p.handle] = rel;
+          ro2.objectId = p.handle;
+          return { object: ro2 };
+        }
         case "getDocument": {
-          reg.nodes = []; // fresh snapshot; nodeIds from a prior getDocument are invalidated (CDP does the same)
           var maxDepth = p.depth === -1 ? 5 : (p.depth || 1);
           var build = function (node, d) {
-            var id = reg.nodes.push(node);
+            var id = idOf(node);
             var out = { nodeId: id, backendNodeId: id, nodeType: node.nodeType, nodeName: node.nodeName || "", localName: node.localName || "", nodeValue: node.nodeValue || "", attributes: attrsOf(node), childNodeCount: node.children ? node.children.length : 0, children: [] };
             if (d < maxDepth && node.children) { for (var i = 0; i < node.children.length; i++) out.children.push(build(node.children[i], d + 1)); }
             return out;
@@ -3304,26 +3347,26 @@ var __C2S_DEBUG__ = false;
           return { root: root ? build(root, 0) : null };
         }
         case "describeNode": {
-          var dn = getEl(p.nodeId); if (!dn) return { node: null };
-          return { node: { nodeId: p.nodeId, backendNodeId: p.nodeId, nodeType: dn.nodeType, nodeName: dn.nodeName || "", localName: dn.localName || "", attributes: attrsOf(dn) } };
+          var dn = getEl(p); if (!dn) return { node: null };
+          return { node: { nodeId: idOf(dn), backendNodeId: idOf(dn), nodeType: dn.nodeType, nodeName: dn.nodeName || "", localName: dn.localName || "", attributes: attrsOf(dn) } };
         }
         case "getBoxModel": {
-          var be = getEl(p.nodeId); if (!be || !be.getBoundingClientRect) return null;
+          var be = getEl(p); if (!be || !be.getBoundingClientRect) return null;
           var r = be.getBoundingClientRect(), q = [r.left, r.top, r.left + r.width, r.top, r.left + r.width, r.top + r.height, r.left, r.top + r.height];
           return { model: { content: q, padding: q, border: q, margin: q, width: r.width, height: r.height } };
         }
         case "getContentQuads": {
-          var ce = getEl(p.nodeId); if (!ce || !ce.getBoundingClientRect) return { quads: [] };
+          var ce = getEl(p); if (!ce || !ce.getBoundingClientRect) return { quads: [] };
           var cr = ce.getBoundingClientRect();
           return { quads: [[cr.left, cr.top, cr.left + cr.width, cr.top, cr.left + cr.width, cr.top + cr.height, cr.left, cr.top + cr.height]] };
         }
         case "querySelector": {
-          var qroot = getEl(p.nodeId) || document, qel;
+          var qroot = getEl(p) || document, qel;
           try { qel = qroot.querySelector(p.selector || ""); } catch (e) { qel = null; }
-          return qel ? { nodeId: reg.nodes.push(qel) } : { nodeId: 0 };
+          return qel ? { nodeId: idOf(qel) } : { nodeId: 0 };
         }
-        case "scrollIntoView": { var se = getEl(p.nodeId); if (se && se.scrollIntoView) { try { se.scrollIntoView({ block: "center", inline: "center" }); } catch (e) {} } return {}; }
-        case "focus": { var fe = getEl(p.nodeId); if (fe && fe.focus) { try { fe.focus(); } catch (e) {} } return {}; }
+        case "scrollIntoView": { var se = getEl(p); if (se && se.scrollIntoView) { try { se.scrollIntoView({ block: "center", inline: "center" }); } catch (e) {} } return {}; }
+        case "focus": { var fe = getEl(p); if (fe && fe.focus) { try { fe.focus(); } catch (e) {} } return {}; }
         case "axTree": {
           var MAX = 4000, list = [], idx = new Map();
           var collect = function (el) { if (list.length >= MAX) return; idx.set(el, list.length); list.push(el); for (var i = 0; i < el.children.length && list.length < MAX; i++) collect(el.children[i]); };
@@ -3331,7 +3374,7 @@ var __C2S_DEBUG__ = false;
           var roleOf = function (el) { var rl = el.getAttribute && el.getAttribute("role"); if (rl) return rl; var tg = (el.tagName || "").toLowerCase(); if (tg === "button") return "button"; if (tg === "a" && el.getAttribute("href") != null) return "link"; if (tg === "h1" || tg === "h2" || tg === "h3" || tg === "h4" || tg === "h5" || tg === "h6") return "heading"; if (tg === "input" || tg === "textarea") return "textbox"; if (tg === "img") return "img"; if (tg === "ul" || tg === "ol") return "list"; if (tg === "li") return "listitem"; return "generic"; };
           var nameOf = function (el) { var n = el.getAttribute && (el.getAttribute("aria-label") || el.getAttribute("alt")); if (!n && el.labels && el.labels.length) n = el.labels[0].textContent; if (!n) { var t = ""; for (var i = 0; i < el.childNodes.length; i++) { if (el.childNodes[i].nodeType === 3) t += el.childNodes[i].nodeValue; } n = t; } n = (n || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, ""); if (n.length > 200) n = n.slice(0, 200); return n; };
           var axnodes = [];
-          for (var i2 = 0; i2 < list.length; i2++) { var e2 = list[i2], cids = []; for (var c = 0; c < e2.children.length; c++) { var ci = idx.has(e2.children[c]) ? idx.get(e2.children[c]) : -1; if (ci >= 0) cids.push(String(ci + 1)); } axnodes.push({ nodeId: String(i2 + 1), ignored: false, role: { type: "role", value: roleOf(e2) }, name: { type: "computedString", value: nameOf(e2) }, childIds: cids, backendDOMNodeId: i2 + 1 }); }
+          for (var i2 = 0; i2 < list.length; i2++) { var e2 = list[i2], cids = []; for (var c = 0; c < e2.children.length; c++) { var ci = idx.has(e2.children[c]) ? idx.get(e2.children[c]) : -1; if (ci >= 0) cids.push(String(ci + 1)); } axnodes.push({ nodeId: String(i2 + 1), ignored: false, role: { type: "role", value: roleOf(e2) }, name: { type: "computedString", value: nameOf(e2) }, childIds: cids, backendDOMNodeId: idOf(e2) }); }
           return { nodes: axnodes };
         }
         default:
@@ -3345,7 +3388,7 @@ var __C2S_DEBUG__ = false;
     var pageExec = function (tabId, op, p, wantMain) {
       if (!chrome.scripting || !chrome.scripting.executeScript || tabId == null) return Promise.resolve(undefined);
       var run = function (world) {
-        var opts = { target: { tabId: tabId }, func: cdpExec, args: [op, p || {}] };
+        var opts = { target: { tabId: tabId }, func: cdpExec, args: [op, p || {}, world || "ISOLATED"] };
         if (world) opts.world = world;
         return chrome.scripting.executeScript(opts).then(function (r) { return (r && r[0]) ? r[0].result : undefined; });
       };
@@ -3368,10 +3411,39 @@ var __C2S_DEBUG__ = false;
         if (ex.exception && ex.exception.className === "EvalError") return true;
         return /unsafe-eval|trusted-types-eval/.test(String(ex.text || ""));
       };
+      // A handle made in the isolated world (that fallback's own results) is held there.
+      // One that neither world holds must not run against `undefined`.
       return run("MAIN").then(
-        function (v) { return isCspEvalFail(v) ? run().then(function (w) { return w; }, function () { return v; }) : v; },
+        function (v) {
+          if (!isCspEvalFail(v) && !(v && v.noObject)) return v;
+          return run().then(function (w) { return (w && !w.noObject) ? w : (v && v.noObject ? undefined : v); }, function () { return v && v.noObject ? undefined : v; });
+        },
         function () { return run().then(function (v) { return v; }, function () { return undefined; }); }
       );
+    };
+
+    // A DOM command. An objectId is held in MAIN unless it is an "iso-" one, so carry the
+    // element over to the isolated world first; with nothing to carry, run it as it is.
+    var crossSeq = 0;
+    var newMark = function () { return Date.now().toString(36) + "-" + (++crossSeq); };
+    var domExec = function (tabId, op, params) {
+      var oid = params.objectId;
+      if (!oid || String(oid).indexOf("obj-") !== 0) return pageExec(tabId, op, params);
+      var mark = newMark();
+      return pageExec(tabId, "mark", { objectId: oid, as: mark }, true).then(function (ok) {
+        return pageExec(tabId, op, ok ? Object.assign({}, params, { mark: mark }) : params);
+      });
+    };
+    // DOM ids live in the isolated world and Runtime handles in MAIN, so the element gets
+    // one handle registered in both.
+    var resolveNode = function (tabId, params) {
+      var mark = newMark(), q = Object.assign({}, params, { as: mark, handle: "node-" + mark });
+      return pageExec(tabId, "mark", q).then(function (ok) {
+        if (!ok) return {};
+        return pageExec(tabId, "adopt", { as: mark, handle: q.handle }, true).then(function (main) {
+          return pageExec(tabId, "adopt", q).then(function (iso) { return (main && main.object) ? main : (iso || {}); });
+        });
+      });
     };
 
     var screenshot = function (tabId, params) {
@@ -3543,7 +3615,7 @@ var __C2S_DEBUG__ = false;
         case "Runtime.getProperties":
           return pageExec(tabId, "getProperties", params, true).then(function (r) { return r || { result: [] }; });
         case "Runtime.releaseObject":
-          return pageExec(tabId, "releaseObject", params).then(function () { return {}; });
+          return Promise.all([pageExec(tabId, "releaseObject", params), pageExec(tabId, "releaseObject", params, true)]).then(function () { return {}; });
         case "Runtime.releaseObjectGroup":
           return Promise.resolve({});
         case "Target.getTargets":
@@ -3628,19 +3700,19 @@ var __C2S_DEBUG__ = false;
         case "DOM.getDocument":
           return pageExec(tabId, "getDocument", params).then(function (r) { return r || { root: null }; });
         case "DOM.describeNode":
-          return pageExec(tabId, "describeNode", params).then(function (r) { return r || { node: null }; });
+          return domExec(tabId, "describeNode", params).then(function (r) { return r || { node: null }; });
         case "DOM.getBoxModel":
-          return pageExec(tabId, "getBoxModel", params).then(function (r) { return r || {}; });
+          return domExec(tabId, "getBoxModel", params).then(function (r) { return r || {}; });
         case "DOM.getContentQuads":
-          return pageExec(tabId, "getContentQuads", params).then(function (r) { return r || { quads: [] }; });
+          return domExec(tabId, "getContentQuads", params).then(function (r) { return r || { quads: [] }; });
         case "DOM.querySelector":
-          return pageExec(tabId, "querySelector", params).then(function (r) { return r || { nodeId: 0 }; });
+          return domExec(tabId, "querySelector", params).then(function (r) { return r || { nodeId: 0 }; });
         case "DOM.scrollIntoViewIfNeeded":
-          return pageExec(tabId, "scrollIntoView", params).then(function () { return {}; });
+          return domExec(tabId, "scrollIntoView", params).then(function () { return {}; });
         case "DOM.focus":
-          return pageExec(tabId, "focus", params).then(function () { return {}; });
+          return domExec(tabId, "focus", params).then(function () { return {}; });
         case "DOM.resolveNode":
-          return pageExec(tabId, "resolveNode", params).then(function (r) { return r || {}; });
+          return resolveNode(tabId, params);
         case "Accessibility.enable":
           return Promise.resolve({});
         case "Accessibility.getFullAXTree":
