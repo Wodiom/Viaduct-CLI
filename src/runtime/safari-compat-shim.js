@@ -3669,7 +3669,10 @@ var __C2S_DEBUG__ = false;
         };
         // Chrome rejects a second concurrent offscreen document.
         if (__offscreenFrame) return done("Only a single offscreen document may be created.");
-        if (typeof document === "undefined" || !document.body) return done(); // no DOM → no-op (SW context)
+        // The converted worker runs as a script of the background page, so its top-level
+        // code gets here before the parser has made a <body>; the root element is there.
+        var mount = typeof document !== "undefined" ? (document.body || document.documentElement) : null;
+        if (!mount) return done(); // no DOM → no-op (SW context)
         // A real offscreen document is TOP-LEVEL; the emulation is an iframe, so
         // frame-aware hardening libs take their "I'm a child frame" path and
         // delegate to window.top. LavaMoat Snow is the live case (MetaMask):
@@ -3704,7 +3707,7 @@ var __C2S_DEBUG__ = false;
             var fin = function () { if (!settled) { settled = true; res(done()); } };
             try { f.addEventListener("load", fin); f.addEventListener("error", fin); } catch (e) {}
             setTimeout(fin, 2000);
-            document.body.appendChild(f);
+            mount.appendChild(f);
           });
         } catch (e) { return done("Failed to create offscreen document."); }
         return done();
