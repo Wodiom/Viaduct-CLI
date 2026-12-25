@@ -5153,6 +5153,16 @@ var __C2S_DEBUG__ = false;
       }
     }
 
+    // chrome.action.getUserSettings (Chrome 91) says whether the user pinned the button;
+    // Sider awaits it at startup and Safari has none. Safari's toolbar has no overflow
+    // menu, so an extension's button is always on it. MV2's browserAction never had it.
+    if (chrome.action && !chrome.action.getUserSettings) {
+      fill(chrome.action, {
+        getUserSettings: function (cb) { return dual({ isOnToolbar: true }, cb); },
+        onUserSettingsChanged: event(),
+      });
+    }
+
     // Safari does not dispatch action.onClicked to a converted background context — the
     // toolbar button is inert. viaduct wires a synthetic default_popup whose only job is,
     // on click, to grab this background page via getBackgroundPage() (which is ALSO what
