@@ -6676,7 +6676,7 @@ var __C2S_DEBUG__ = false;
         unregister: function (filter, cb) {
           if (typeof filter === "function") { cb = filter; filter = null; }
           var ids = filter && filter.ids;
-          if (ids && ids.length) { for (var i = 0; i < ids.length; i++) delete scripts[ids[i]]; }
+          if (ids) { for (var i = 0; i < ids.length; i++) delete scripts[ids[i]]; }
           else scripts = {};
           publish();
           return dual(undefined, cb);
@@ -6805,7 +6805,7 @@ var __C2S_DEBUG__ = false;
           unregisterContentScripts: function (filter, cb) {
             if (typeof filter === "function") { cb = filter; filter = null; }
             var ids = filter && filter.ids;
-            if (ids && ids.length) { for (var i = 0; i < ids.length; i++) delete reg[ids[i]]; }
+            if (ids) { for (var i = 0; i < ids.length; i++) delete reg[ids[i]]; }
             else reg = {};
             return dual(undefined, cb);
           },
