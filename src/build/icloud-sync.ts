@@ -53,6 +53,18 @@ export function grantNativeMessaging(manifest: Manifest): boolean {
  */
 const STORAGE_SYNC_RE = /(\??\.)storage(\??\.)sync(?![\w$])/g;
 
+/** Does any of `files` (manifest-relative) reach for storage.sync? */
+export function usesStorageSync(extPath: string, files: Iterable<string>): boolean {
+  for (const rel of files) {
+    try {
+      if (readFileSync(join(extPath, rel), "utf-8").search(STORAGE_SYNC_RE) >= 0) return true;
+    } catch {
+      // A missing file is reported with the other missing manifest references.
+    }
+  }
+  return false;
+}
+
 export function rewriteStorageSyncAccess(stageDir: string): number {
   let modified = 0;
   for (const file of walkScripts(stageDir)) {

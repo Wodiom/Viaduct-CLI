@@ -155,6 +155,18 @@ export function resolveScriptRef(ref: string, baseDir: string): string {
   return posix.normalize(path.startsWith("/") ? path.replace(/^\/+/, "") : posix.join(baseDir, path));
 }
 
+/**
+ * The background scripts that run without the compat shim, as manifest-relative paths. A
+ * worker is rebuilt as background.html and a background page is an HTML page, so both load
+ * it, but a background.scripts list doesn't get it (see transformManifest), and nothing the
+ * shim defines may be called there.
+ */
+export function backgroundFilesWithoutShim(extPath: string, manifest: Manifest): Set<string> {
+  const bg = manifest.background;
+  if (!bg || typeof bg !== "object" || typeof bg.service_worker === "string" || typeof bg.page === "string") return new Set();
+  return backgroundScriptPaths(extPath, manifest);
+}
+
 // A static ES import or re-export of a path (bare package names can't be files).
 const STATIC_IMPORT_RE = /(?:^|[;}\s]|\*\/)(?:import|export)\s*(?:[\w$*{}\s,]+?\s*from\s*)?["']((?:\.{1,2})?\/[^"'\n]+)["']/g;
 

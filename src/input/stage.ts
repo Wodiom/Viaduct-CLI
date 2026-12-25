@@ -464,12 +464,17 @@ export function rewriteChromeSchemeLiterals(stageDir: string): number {
 // (`const r = chrome.runtime; r.connectNative()`) is missed and reaches the native
 // slot, which only costs the bridge; renaming every receiver breaks wrappers outright.
 // An optional call (`runtime.connectNative?.(…)`) is rewritten too.
+//
+// `skip` names the scripts that run without the shim (backgroundFilesWithoutShim): the
+// bridge doesn't exist there, so a rewritten call throws and takes the rest of the
+// background with it, while Safari's own slot at worst fails the one call.
 const NATIVE_MESSAGING_CALL_RE =
   /((?<![\w$])runtime\s*(?:\?\.|\.)\s*|\[\s*(["'])runtime\2\s*\]\s*(?:\?\.|\.)\s*)(connectNative|sendNativeMessage)(\s*(?:\?\.\s*)?\()/g;
 
-export function rewriteNativeMessagingCalls(stageDir: string): number {
+export function rewriteNativeMessagingCalls(stageDir: string, skip: ReadonlySet<string> = new Set()): number {
   let modified = 0;
   for (const file of walkScripts(stageDir)) {
+    if (skip.has(relative(stageDir, file).split(sep).join("/"))) continue;
     let content: string;
     try {
       content = readFileSync(file, "utf-8");
