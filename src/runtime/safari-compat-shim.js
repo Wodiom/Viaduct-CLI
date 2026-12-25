@@ -5083,11 +5083,15 @@ var __C2S_DEBUG__ = false;
     if (sess && typeof sess.setAccessLevel !== "function") {
       setIfMissing(sess, "setAccessLevel", c2sSetAccessLevel);
     }
-    // storage.managed — no MDM-policy surface; reads come back empty. Grammarly
+    // storage.managed — no MDM-policy surface; reads come back empty, or with the
+    // caller's own defaults when it passed an object of them. Grammarly
     // blocks popup init waiting on managed.get; if it's undefined Grammarly times out.
     if (stg && !stg.managed) {
       setIfMissing(stg, "managed", {
-        get: function (keys, cb) { if (typeof keys === "function") { cb = keys; } return dual({}, cb); },
+        get: function (keys, cb) {
+          if (typeof keys === "function") { cb = keys; keys = null; }
+          return dual(keys && typeof keys === "object" && !Array.isArray(keys) ? cloneValue(keys) : {}, cb);
+        },
         getBytesInUse: function (k, cb) { if (typeof k === "function") { cb = k; } return dual(0, cb); },
         onChanged: event(),
       });
