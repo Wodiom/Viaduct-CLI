@@ -1107,6 +1107,7 @@ export function transformManifest(
   // the wrong toolbar key below.
   const nonEmpty = (v: unknown): boolean =>
     typeof v === "object" && v !== null && Object.keys(v as object).length > 0;
+  // An action the source did declare is written back at the end, empty or not.
   if (out.action && !nonEmpty(out.action)) delete out.action;
   if (out.browser_action && !nonEmpty(out.browser_action)) delete out.browser_action;
 
@@ -1199,6 +1200,9 @@ export function transformManifest(
     delete out[wrongKey];
   }
   const action = (out[actionKey] as Manifest["action"]) ?? {};
+  const declaredAction = (["action", "browser_action", "page_action"] as const).some(
+    (k) => typeof m[k] === "object" && m[k] !== null,
+  );
   if (!action.default_popup) {
     // An extension whose UI is a Chrome side panel (chrome.sidePanel) has no Safari
     // equivalent; the shim emulates sidePanel.open() by toggling the panel page as
@@ -1212,9 +1216,6 @@ export function transformManifest(
     // declared no action/browser_action/page_action never asked for one, and its
     // index.html is usually the new-tab or options page; wiring it would add a
     // Safari toolbar button that opens that whole page in a popover.
-    const declaredAction = (["action", "browser_action", "page_action"] as const).some(
-      (k) => typeof m[k] === "object" && m[k] !== null,
-    );
     if (panelPath && existsSync(join(extPath, panelPath))) {
       action.default_popup = panelPath;
     } else if (declaredAction && !backgroundRegistersActionOnClicked(out, extPath)) {
@@ -1233,8 +1234,10 @@ export function transformManifest(
       }
     }
   }
-  // Don't inject an empty action onto extensions that never had a toolbar button.
-  if (Object.keys(action).length > 0) out[actionKey] = action;
+  // Don't inject an empty action onto extensions that never had a toolbar button. One
+  // that declared `"action": {}` does have it, and needs the key: without it the
+  // chrome.action namespace doesn't exist and a background calling it dies at load.
+  if (Object.keys(action).length > 0 || declaredAction) out[actionKey] = action;
 
   // Prepend the compat shim to every content script so sync/identity/sidePanel are
   // patched. Then prepend the polyfill so `browser` exists before the shim runs —
