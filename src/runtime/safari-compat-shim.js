@@ -5312,6 +5312,8 @@ var __C2S_DEBUG__ = false;
       var seq = 1;
       var dlCreated = eventList(), dlChanged = eventList(), dlErased = eventList();
       var nowIso = function () { try { return new Date().toISOString(); } catch (e) { return ""; } };
+      var DL_EXACT = ["url", "finalUrl", "filename", "state", "mime", "danger", "error", "paused", "exists",
+        "startTime", "endTime", "bytesReceived", "totalBytes", "fileSize"];
       var matchItem = function (it, q) {
         if (!q) return true;
         // id can be a scalar or an array of ids; check the array form first, else the
@@ -5321,9 +5323,27 @@ var __C2S_DEBUG__ = false;
           if (Array.isArray(q.id)) { if (q.id.indexOf(it.id) < 0) return false; }
           else if (it.id !== q.id) return false;
         }
-        if (q.url != null && it.url !== q.url) return false;
-        if (q.state != null && it.state !== q.state) return false;
-        if (q.filename != null && it.filename !== q.filename) return false;
+        for (var i = 0; i < DL_EXACT.length; i++) if (q[DL_EXACT[i]] != null && it[DL_EXACT[i]] !== q[DL_EXACT[i]]) return false;
+        // Every term has to appear in the filename or url, and none that starts with "-".
+        var text = (it.filename + "\n" + it.url + "\n" + it.finalUrl).toLowerCase();
+        var terms = q.query == null ? [] : [].concat(q.query);
+        for (var t = 0; t < terms.length; t++) {
+          var term = String(terms[t]).toLowerCase(), not = term.length > 1 && term.charAt(0) === "-";
+          if ((text.indexOf(not ? term.slice(1) : term) >= 0) === not) return false;
+        }
+        try {
+          if (q.filenameRegex != null && !new RegExp(q.filenameRegex).test(it.filename)) return false;
+          if (q.urlRegex != null && !new RegExp(q.urlRegex).test(it.url)) return false;
+          if (q.finalUrlRegex != null && !new RegExp(q.finalUrlRegex).test(it.finalUrl)) return false;
+        } catch (e) { return false; } // not a pattern: nothing matches it
+        // Times are ISO strings or milliseconds. One that isn't set yet is in no range.
+        var ms = function (v) { return isNaN(+v) ? Date.parse(v) : +v; };
+        if (q.startedBefore != null && !(ms(it.startTime) < ms(q.startedBefore))) return false;
+        if (q.startedAfter != null && !(ms(it.startTime) > ms(q.startedAfter))) return false;
+        if (q.endedBefore != null && !(ms(it.endTime) < ms(q.endedBefore))) return false;
+        if (q.endedAfter != null && !(ms(it.endTime) > ms(q.endedAfter))) return false;
+        if (q.totalBytesGreater != null && !(it.totalBytes > q.totalBytesGreater)) return false;
+        if (q.totalBytesLess != null && !(it.totalBytes < q.totalBytesLess)) return false;
         return true;
       };
       // Real file, real name: the containing app's handler writes the bytes into
