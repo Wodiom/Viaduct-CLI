@@ -903,9 +903,16 @@ export function wireActionHotkey(dir: string, manifest: Manifest): string | null
   // draws a popover for any toolbar popup. This page-level keydown is the
   // popover-free path: replay the action's own message to the runtime.onMessage listeners
   // the compat shim captured (self.__viaductMsgListeners), reproducing the onClicked toggle.
+  //
+  // Option, and Shift on anything but a letter, change the character a key types (⌥S is
+  // "ß", ⇧1 is "!"), so e.key never names the shortcut's key: go by the key itself.
+  var CODE = /^[a-z]$/.test(COMBO.key) ? "Key" + COMBO.key.toUpperCase()
+    : /^[0-9]$/.test(COMBO.key) ? "Digit" + COMBO.key
+    : { ",": "Comma", ".": "Period", " ": "Space" }[COMBO.key];
+  var byCode = CODE && (COMBO.alt || (COMBO.shift && !/^Key/.test(CODE)));
   window.addEventListener("keydown", function (e) {
     if (!!COMBO.meta !== !!e.metaKey || !!COMBO.ctrl !== !!e.ctrlKey || !!COMBO.shift !== !!e.shiftKey || !!COMBO.alt !== !!e.altKey) return;
-    if (String(e.key || "").toLowerCase() !== COMBO.key) return;
+    if (byCode ? e.code !== CODE : String(e.key || "").toLowerCase() !== COMBO.key) return;
     try { e.preventDefault(); } catch (e0) {}
     var api = (typeof browser !== "undefined" && browser && browser.runtime) ? browser : chrome;
     var sender = { id: api && api.runtime && api.runtime.id, url: location.href, tab: { id: 0, url: location.href } };
