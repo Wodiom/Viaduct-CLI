@@ -1963,6 +1963,20 @@ var __C2S_DEBUG__ = false;
     }
   } catch (__storageAreaOnChangedErr) {}
 
+  // Settle an emulated call the way Chrome does. A trailing callback gets the result, or
+  // nothing with runtime.lastError set when the call failed, and the caller gets no
+  // promise; without a callback the promise itself is the answer. An emulation that only
+  // returns the promise leaves every callback-form caller waiting forever.
+  function settleCall(p, cb) {
+    if (typeof cb !== "function") return p;
+    p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (err) {
+      setLastErr({ message: String((err && err.message) || err) });
+      try { cb(); } catch (e) {}
+      setLastErr(null);
+    });
+    return undefined;
+  }
+
   // sidePanel is absent; fall back to opening the panel HTML in a tab. Honor the
   // path the extension actually configured (via setOptions/open) instead of a
   // hardcoded "sidepanel.html" — extensions name the panel page differently
@@ -1986,7 +2000,18 @@ var __C2S_DEBUG__ = false;
     var c2sPanelOpened = eventList();
     var c2sPanelClosed = eventList();
     chrome.sidePanel = {
-      open: function (opts) {
+      open: function (opts, cb) { return settleCall(openPanel(opts), cb); },
+      setOptions: function (opts, cb) { rememberPath(opts); return settleCall(Promise.resolve(), cb); },
+      getOptions: function (opts, cb) {
+        if (typeof opts === "function") cb = opts;
+        return settleCall(Promise.resolve({ path: panelPath, enabled: true }), cb);
+      },
+      setPanelBehavior: function (behavior, cb) { return settleCall(Promise.resolve(), cb); },
+      getPanelBehavior: function (cb) { return settleCall(Promise.resolve({}), cb); },
+      onOpened: c2sPanelOpened,
+      onClosed: c2sPanelClosed,
+    };
+    function openPanel(opts) {
         rememberPath(opts);
         // The panel HTML is wired as Safari's action popover (default_popup). A
         // command/shortcut handler that calls sidePanel.open() means "toggle the
@@ -1998,7 +2023,7 @@ var __C2S_DEBUG__ = false;
         // Fall back to a tab only when openPopup is wholly absent (older Safari).
         var canPopover = chrome.action && typeof chrome.action.openPopup === "function";
         if (!canPopover) {
-          return chrome.tabs.create({ url: chrome.runtime.getURL(panelPath) });
+          return Promise.resolve(chrome.tabs.create({ url: chrome.runtime.getURL(panelPath) }));
         }
         return c2sGetPanelOpen().then(function (isOpen) {
           if (isOpen) {
@@ -2022,14 +2047,7 @@ var __C2S_DEBUG__ = false;
             return Promise.resolve(p);
           } catch (e) { c2sSetPanelOpen(false); return Promise.resolve(); }
         });
-      },
-      setOptions: function (opts) { rememberPath(opts); return Promise.resolve(); },
-      getOptions: function () { return Promise.resolve({ path: panelPath, enabled: true }); },
-      setPanelBehavior: function () { return Promise.resolve(); },
-      getPanelBehavior: function () { return Promise.resolve({}); },
-      onOpened: c2sPanelOpened,
-      onClosed: c2sPanelClosed,
-    };
+    }
     // Bridge popover open/close to sidePanel.onOpened/onClosed. Extensions gate on
     // onOpened (ChatGPT: "open the side panel to start the local app server") and Safari
     // never fires it. Event channels (sendMessage/connect) from the popover proved
@@ -2101,7 +2119,7 @@ var __C2S_DEBUG__ = false;
   try {
   if (typeof chrome !== "undefined" && !chrome.identity) {
     var unsupported = function () {
-      return Promise.reject(new Error("chrome.identity is unsupported in Safari. Use a hosted OAuth2 flow."));
+      return settleCall(Promise.reject(new Error("chrome.identity is unsupported in Safari. Use a hosted OAuth2 flow.")), arguments[arguments.length - 1]);
     };
     chrome.identity = {
       launchWebAuthFlow: unsupported,
@@ -2298,9 +2316,9 @@ var __C2S_DEBUG__ = false;
       chrome.tabGroups = {
         TAB_GROUP_ID_NONE: NONE,
         Color: { GREY: "grey", BLUE: "blue", RED: "red", YELLOW: "yellow", GREEN: "green", PINK: "pink", PURPLE: "purple", CYAN: "cyan", ORANGE: "orange" },
-        query: function (qi) {
+        query: function (qi, cb) {
           qi = qi || {};
-          return c2sGroupsReady.then(function () {
+          return settleCall(c2sGroupsReady.then(function () {
             var out = [];
             for (var id in c2sGroups) {
               var g = c2sGroups[id];
@@ -2311,18 +2329,18 @@ var __C2S_DEBUG__ = false;
               out.push(Object.assign({}, g));
             }
             return out;
-          });
+          }), cb);
         },
-        get: function (gid) {
-          return c2sGroupsReady.then(function () {
+        get: function (gid, cb) {
+          return settleCall(c2sGroupsReady.then(function () {
             var g = c2sGroups[gid];
             dbg("[c2s] tabGroups.get", gid, "->", g ? "found" : "missing");
             if (!g) throw new Error("No group with id: " + gid);
             return Object.assign({}, g);
-          });
+          }), cb);
         },
-        update: function (gid, props) {
-          return c2sGroupsReady.then(function () {
+        update: function (gid, props, cb) {
+          return settleCall(c2sGroupsReady.then(function () {
             var g = c2sGroups[gid];
             dbg("[c2s] tabGroups.update", gid, JSON.stringify(props), "->", g ? "ok" : "missing");
             if (!g) throw new Error("No group with id: " + gid);
@@ -2330,15 +2348,17 @@ var __C2S_DEBUG__ = false;
             c2sGroupsWrite();
             evUpdated.__emit(Object.assign({}, g));
             return Object.assign({}, g);
-          });
+          }), cb);
         },
         // Reordering groups within the tab bar isn't expressible in Safari; accept
         // and fire onMoved so callers chaining off it proceed.
-        move: function (gid, props) {
-          var g = c2sGroups[gid];
-          if (!g) return Promise.reject(new Error("No group with id: " + gid));
-          evMoved.__emit(Object.assign({}, g));
-          return Promise.resolve(Object.assign({}, g));
+        move: function (gid, props, cb) {
+          return settleCall(c2sGroupsReady.then(function () {
+            var g = c2sGroups[gid];
+            if (!g) throw new Error("No group with id: " + gid);
+            evMoved.__emit(Object.assign({}, g));
+            return Object.assign({}, g);
+          }), cb);
         },
         onCreated: evCreated, onUpdated: evUpdated, onRemoved: evRemoved, onMoved: evMoved,
         // internal handles for tabs.group/ungroup below
