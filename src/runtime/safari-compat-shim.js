@@ -6716,39 +6716,38 @@ var __C2S_DEBUG__ = false;
       var pubGen = 0;
       function publish() {
         var gen = ++pubGen;
-        var out = [];
+        var out = [], pending = [];
+        // File-backed entries are read here, not in the page: they need not be
+        // web-accessible resources, so the page could not fetch them itself. The parts
+        // are joined in the order the script lists them.
+        var assemble = function (entry, js) {
+          var parts = [], waits = [];
+          var readFile = function (i, file) {
+            try {
+              waits.push(fetch(chrome.runtime.getURL(file))
+                .then(function (r) { return r.text(); })
+                .then(function (t) { parts[i] = t; })
+                .catch(function () {}));
+            } catch (e) {}
+          };
+          for (var i = 0; i < js.length; i++) {
+            if (!js[i]) continue;
+            if (js[i].code) parts[i] = js[i].code;
+            else if (js[i].file) readFile(i, js[i].file);
+          }
+          var join = function () { entry.code = parts.filter(Boolean).join("\n;"); };
+          if (waits.length) pending.push(Promise.all(waits).then(join)); else join();
+        };
         for (var id in scripts) {
           var rec = scripts[id];
           if (!rec) continue;
-          var js = Array.isArray(rec.js) ? rec.js : [];
-          var code = "", files = [];
-          for (var i = 0; i < js.length; i++) {
-            if (!js[i]) continue;
-            if (js[i].code) code += (code ? "\n;" : "") + js[i].code;
-            else if (js[i].file) files.push(js[i].file);
-          }
-          out.push({
-            id: id, code: code, files: files, runAt: rec.runAt, allFrames: !!rec.allFrames,
+          var entry = {
+            id: id, runAt: rec.runAt, allFrames: !!rec.allFrames,
             matches: rec.matches || [], excludeMatches: rec.excludeMatches || [],
             includeGlobs: rec.includeGlobs || [], excludeGlobs: rec.excludeGlobs || [],
-          });
-        }
-        // File-backed entries are read here, not in the page: they need not be
-        // web-accessible resources, so the page could not fetch them itself.
-        var pending = [];
-        for (var n = 0; n < out.length; n++) {
-          (function (entry) {
-            for (var f = 0; f < entry.files.length; f++) {
-              (function (file) {
-                try {
-                  pending.push(fetch(chrome.runtime.getURL(file))
-                    .then(function (r) { return r.text(); })
-                    .then(function (t) { entry.code += (entry.code ? "\n;" : "") + t; })
-                    .catch(function () {}));
-                } catch (e) {}
-              })(entry.files[f]);
-            }
-          })(out[n]);
+          };
+          assemble(entry, Array.isArray(rec.js) ? rec.js : []);
+          out.push(entry);
         }
         var write = function () {
           if (gen !== pubGen) return;
