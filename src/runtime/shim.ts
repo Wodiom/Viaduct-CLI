@@ -598,9 +598,15 @@ function swNeedsModule(src: string): boolean {
  * first (so missing chrome.* events are backfilled before the bundle module-evals
  * and aborts) then the SW loader as a module. Mutates `manifest`. No-op when there
  * is no service_worker. Must run AFTER the OAuth bridge so the loader already
- * imports its polyfill.
+ * imports its polyfill. `declaredModule` is the source manifest's
+ * `background.type: "module"`, which the manifest transform has removed by now.
  */
-export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Manifest, polyfillFile?: string): boolean {
+export function convertServiceWorkerToBackgroundPage(
+  dir: string,
+  manifest: Manifest,
+  polyfillFile?: string,
+  declaredModule = false,
+): boolean {
   const sw = manifest.background?.service_worker;
   if (!sw) return false;
   const swPath = stagePath(dir, sw);
@@ -680,16 +686,21 @@ export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Mani
   // cut its globals off from the files it loads. A background.type
   // "module" that survived the manifest transform (--keep-module) is the user saying
   // so explicitly, and wins over the guess.
-  let swSrc = existsSync(swPath) ? readFileSync(swPath, "utf-8") : "";
+  const swSrc = existsSync(swPath) ? readFileSync(swPath, "utf-8") : "";
   // The OAuth bridge injected `import "./identity-polyfill.js";`. In an otherwise
   // classic IIFE bundle that lone import is the only module syntax, and it's redundant
   // — identity-polyfill.js already loads as a classic <script> above. Strip it so the
   // bundle can load classic; keep it (and module) when the SW has other ESM syntax.
   const swWithoutInjected = swSrc.replace(/^import\s+["'][^"']*identity-polyfill\.js["'];\s*\n?/, "");
   const useModule = manifest.background?.type === "module" || (chunkFiles.length > 0 && webpackChunkGlobals(swSrc).length > 0) || swNeedsModule(swWithoutInjected);
-  if (!useModule && swSrc !== swWithoutInjected) {
-    swSrc = swWithoutInjected;
-    writeFileSync(swPath, swSrc, "utf-8");
+  if (!useModule) {
+    // Written as a module, run as a classic script on a page: its top level would be
+    // the window's. `const top` is a syntax error there, `var status = false` becomes
+    // the string "false" and `var history = []` is ignored. Give it back a strict scope
+    // of its own; with no import or export in it, a function body can hold it.
+    const bom = swWithoutInjected.startsWith("\uFEFF") ? 1 : 0;
+    const classic = declaredModule && swSrc ? `(function(){"use strict";${swWithoutInjected.slice(bom)}\n})();\n` : swWithoutInjected;
+    if (classic !== swSrc) writeFileSync(swPath, classic, "utf-8");
   }
   const swScriptTag = useModule
     ? `<script type="module" src="${sw}"></script>`

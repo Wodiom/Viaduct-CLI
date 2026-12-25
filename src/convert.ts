@@ -356,7 +356,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const emptyCommands = dropEmptyReservedCommands(transformed);
     if (emptyCommands.length) ok(`Dropped empty ${emptyCommands.join(", ")} command (Safari flags it; it synthesizes the same command)`);
 
-    if (convertServiceWorkerToBackgroundPage(stageDir, transformed, polyfillFile)) {
+    if (convertServiceWorkerToBackgroundPage(stageDir, transformed, polyfillFile, manifest.background?.type === "module")) {
       ok("Service worker → persistent background page (Safari reachability)");
     }
 
