@@ -2,7 +2,12 @@
 // origins. Injects page-bridge.js into the MAIN world (a separate world:"MAIN" entry,
 // to bypass the page's CSP) and relays page messages to the background as internal
 // messages tagged {__bridge:true}, then posts the response back to the page.
-(function () {
+// The globals are parameters, bound now: a bundle that scuttles its realm (LavaMoat in
+// MetaMask) makes every later lookup of one throw.
+(function (
+  chrome, browser, window, document, location, console, setTimeout, clearTimeout, Promise, Date,
+  Math, String
+) {
   var api = typeof browser !== "undefined" ? browser : (typeof chrome !== "undefined" ? chrome : null);
   if (!api) return;
   // Verbose logging OFF by default. Set window.__C2S_DEBUG = true to re-enable.
@@ -344,4 +349,17 @@
   // Start the handshake at load so the background is up before the user clicks
   // anything, and so a genuinely dead background is reported once, up front.
   transport();
-})();
+})(
+  typeof chrome === "undefined" ? undefined : chrome,
+  typeof browser === "undefined" ? undefined : browser,
+  typeof window === "undefined" ? undefined : window,
+  typeof document === "undefined" ? undefined : document,
+  typeof location === "undefined" ? undefined : location,
+  typeof console === "undefined" ? undefined : console,
+  typeof setTimeout === "undefined" ? undefined : setTimeout,
+  typeof clearTimeout === "undefined" ? undefined : clearTimeout,
+  typeof Promise === "undefined" ? undefined : Promise,
+  typeof Date === "undefined" ? undefined : Date,
+  typeof Math === "undefined" ? undefined : Math,
+  typeof String === "undefined" ? undefined : String
+);

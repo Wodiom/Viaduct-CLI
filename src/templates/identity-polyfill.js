@@ -4,7 +4,12 @@
 // time, not at load: this file runs before the bundle, so a load-time read can only
 // ever be flipped by editing the build, and diagnosing a dead page->SW handshake
 // means turning logging on in a background console that is already running.
-(function () {
+// The globals are parameters, bound now: a bundle that scuttles its realm (LavaMoat in
+// MetaMask) makes every later lookup of one throw.
+(function (
+  chrome, self, console, setTimeout, clearTimeout, setInterval, clearInterval, Promise, Object,
+  Array, String, Number, Date, Error, JSON, RegExp, URL
+) {
   "use strict";
   var DEBUG = function () {
     try {
@@ -760,4 +765,22 @@
       });
     }).catch(function () {});
   })();
-})();
+})(
+  typeof chrome === "undefined" ? undefined : chrome,
+  typeof self === "undefined" ? undefined : self,
+  typeof console === "undefined" ? undefined : console,
+  typeof setTimeout === "undefined" ? undefined : setTimeout,
+  typeof clearTimeout === "undefined" ? undefined : clearTimeout,
+  typeof setInterval === "undefined" ? undefined : setInterval,
+  typeof clearInterval === "undefined" ? undefined : clearInterval,
+  typeof Promise === "undefined" ? undefined : Promise,
+  typeof Object === "undefined" ? undefined : Object,
+  typeof Array === "undefined" ? undefined : Array,
+  typeof String === "undefined" ? undefined : String,
+  typeof Number === "undefined" ? undefined : Number,
+  typeof Date === "undefined" ? undefined : Date,
+  typeof Error === "undefined" ? undefined : Error,
+  typeof JSON === "undefined" ? undefined : JSON,
+  typeof RegExp === "undefined" ? undefined : RegExp,
+  typeof URL === "undefined" ? undefined : URL
+);

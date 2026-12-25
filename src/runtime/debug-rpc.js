@@ -330,7 +330,9 @@
       try {
         window.addEventListener("message", function (ev) {
           var d = ev.data;
-          if (ev.source !== window || !d || typeof d !== "object" || !d.__viaduct_rpc) return;
+          // The token is the gate. ev.source isn't checked: in a realm hardened by LavaMoat
+          // it is not the window object any more (MetaMask), and no request got through.
+          if (!d || typeof d !== "object" || !d.__viaduct_rpc) return;
           var req = d.__viaduct_rpc;
           if (!req || req.token !== TOKEN) return;
           if (req.target === "content") { handle(req).then(function (res) { reply(req.id, res); }); return; }
