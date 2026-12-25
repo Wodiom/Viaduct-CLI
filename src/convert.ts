@@ -14,7 +14,7 @@ import { applyDnr, collectStaticHeaderRules } from "./manifest/dnr.js";
 import { synthesizePlaceholderIcons } from "./input/icons.js";
 import { writeTempLoadInstructions } from "./build/tempload.js";
 import { wireSmokeTest, testBundleId } from "./build/smoke.js";
-import { installToSafari } from "./build/installer.js";
+import { installToSafari, expandHome } from "./build/installer.js";
 import { installOnDevice } from "./build/ios-device.js";
 import {
   runPackager,
@@ -121,7 +121,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const bundleId = opts.bundleId ?? (opts.smokeTest ? testBundleId(appName) : defaultBundleId(appName));
     result.resolvedBundleId = bundleId;
 
-    const outputDir = resolve(opts.output ?? join(process.cwd(), `${appName}_Safari`));
+    const outputDir = resolve(opts.output !== undefined ? expandHome(opts.output) : `${appName}_Safari`);
 
     // Refuse overlapping input/output BEFORE anything destructive. Re-converting a
     // previous run's staged_extension with the same output dir would rmSync the
