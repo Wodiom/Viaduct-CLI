@@ -2,6 +2,7 @@ import { cpSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, write
 import { basename, join, dirname, resolve, relative, sep, posix } from "node:path";
 import { cleanExtendedAttributes } from "./extract.js";
 import type { Manifest } from "../types.js";
+import { backgroundScriptPaths, resolveScriptRef } from "../runtime/background-files.js";
 
 /** Names/globs excluded from the clean staged extension. */
 const EXCLUDE_EXACT = new Set([
@@ -928,41 +929,44 @@ const BACKGROUND_LITERAL =
 /** `if (typeof window === "undefined") return "background_script"` */
 const BG_CHECK_RETURN_RE = new RegExp(
   // `return` may butt straight against the quote — minifiers emit `return"background"`.
-  String.raw`(\bif\s*\(\s*)(?:${WINDOW_IS_UNDEFINED})(\s*\)\s*\{?\s*return\s*${BACKGROUND_LITERAL})`,
+  String.raw`(\bif\s*\(\s*)(${WINDOW_IS_UNDEFINED})(\s*\)\s*\{?\s*return\s*${BACKGROUND_LITERAL})`,
   "g",
 );
 
 /** `typeof window === "undefined" ? "background" : …` */
 const BG_CHECK_TERNARY_RE = new RegExp(
-  String.raw`(?:${WINDOW_IS_UNDEFINED})(\s*\?\s*${BACKGROUND_LITERAL})`,
+  String.raw`(${WINDOW_IS_UNDEFINED})(\s*\?\s*${BACKGROUND_LITERAL})`,
   "g",
 );
 
-/** Absolute paths of the staged scripts the background context loads. */
-function backgroundScriptPaths(stageDir: string, manifest: Manifest): string[] {
-  const rel: string[] = [];
-  const sw = manifest.background?.service_worker;
-  if (typeof sw === "string") rel.push(sw);
-  for (const s of manifest.background?.scripts ?? []) if (typeof s === "string") rel.push(s);
-  return rel
-    .map((r) => join(stageDir, r.replace(/^\.?\//, "")))
-    .filter((p) => existsSync(p));
-}
-
+/**
+ * The worker's or background.scripts' own files are the background, page or worker, so
+ * their check's answer is unconditionally yes. A file they import may be shared with the
+ * popup, which has to keep answering no, so there the check is widened instead: the
+ * generated background.html is the one page with a ServiceWorkerGlobalScope
+ * (viaduct-sw-lifecycle.js defines it before anything else runs).
+ */
 export function rewriteBackgroundContextChecks(stageDir: string, manifest: Manifest): number {
+  const bg = manifest.background;
+  const entries = new Set(
+    [bg?.service_worker, ...(Array.isArray(bg?.scripts) ? bg.scripts : [])]
+      .filter((f): f is string => typeof f === "string")
+      .map((f) => resolveScriptRef(f, "")),
+  );
   let modified = 0;
-  for (const file of backgroundScriptPaths(stageDir, manifest)) {
+  for (const rel of backgroundScriptPaths(stageDir, manifest)) {
+    const file = join(stageDir, rel);
     let content: string;
     try {
       content = readFileSync(file, "utf-8");
     } catch {
       continue;
     }
-    // The file IS the background, page or worker, so the check's answer is
-    // unconditionally yes.
+    const answer = (check: string) =>
+      entries.has(rel) ? "true" : `(${check}||"undefined"!=typeof ServiceWorkerGlobalScope)`;
     const next = content
-      .replace(BG_CHECK_RETURN_RE, "$1true$2")
-      .replace(BG_CHECK_TERNARY_RE, "true$1");
+      .replace(BG_CHECK_RETURN_RE, (_m, open: string, check: string, rest: string) => open + answer(check) + rest)
+      .replace(BG_CHECK_TERNARY_RE, (_m, check: string, rest: string) => answer(check) + rest);
     if (next !== content) {
       writeFileSync(file, next, "utf-8");
       modified++;

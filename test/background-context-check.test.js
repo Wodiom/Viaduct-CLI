@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import vm from "node:vm";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
@@ -108,4 +109,22 @@ test("MV2 background.scripts entries are rewritten as well", () => {
 test("a manifest with no background section is a no-op", () => {
   const { n } = run({ "static/js/background.js": 'if(void 0===globalThis.window)return"background_script";' }, {});
   assert.equal(n, 0);
+});
+
+test("a check in a file the worker imports answers yes in the background and no in the popup", () => {
+  // CRXJS and Vite emit a one-line worker, `import "./assets/background.js"`, and share
+  // chunks like this one between the background and the popup.
+  const src = 'function ctx(){if(typeof window==="undefined")return"background";return"popup"}out=[ctx(),typeof window>"u"?"background":"popup"]';
+  for (const entry of ['import "./shared.js";', "importScripts('shared.js');"]) {
+    const { n, out } = run({ "static/js/background.js": entry, "static/js/shared.js": src }, SW);
+    assert.equal(n, 1);
+    const evaluate = (globals) => {
+      const c = vm.createContext(globals);
+      vm.runInContext(out["static/js/shared.js"], c);
+      return [...c.out];
+    };
+    assert.deepEqual(evaluate({ window: {}, ServiceWorkerGlobalScope: function () {} }), ["background", "background"]);
+    assert.deepEqual(evaluate({ window: {} }), ["popup", "popup"]);
+    assert.deepEqual(evaluate({}), ["background", "background"]);
+  }
 });
