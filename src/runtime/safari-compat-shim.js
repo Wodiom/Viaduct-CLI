@@ -1675,6 +1675,14 @@ var __C2S_DEBUG__ = false;
       return typeof bp === "string" && bp.replace(/^\//, "").toLowerCase() === path;
     } catch (e) { return false; }
   }
+  // A `background.scripts` list runs without this shim (transformManifest leaves it as
+  // declared), so nothing there reads the storage relay or answers the shim's messages.
+  function c2sBackgroundLacksShim() {
+    try {
+      var b = chrome.runtime.getManifest().background;
+      return !!b && !b.page && !b.service_worker && Array.isArray(b.scripts) && b.scripts.length > 0;
+    } catch (e) { return false; }
+  }
   if (c2sIsBackgroundDoc()) {
     emulateTabActivation(hasChrome ? chrome : null);
     if (typeof browser !== "undefined" && (!hasChrome || browser !== chrome)) emulateTabActivation(browser);
@@ -8153,6 +8161,12 @@ var __C2S_DEBUG__ = false;
         var __relayProto = (typeof location !== "undefined" && location.protocol) || "";
         __relayExtPage = /^(safari-web-extension|chrome-extension|moz-extension):$/.test(__relayProto);
       } catch (e) { __relayExtPage = false; }
+      // A background without the shim is reached over the native transport instead.
+      // Measured in WebKit: a popup's native send reaches it, wakes it when suspended,
+      // and carries an answer that takes seconds. The shim's own messages still go
+      // through the mailbox, since that background could not hide them from the bundle.
+      var nativeSend = probe.runtime.sendMessage.bind(probe.runtime);
+      var bgLacksShim = c2sBackgroundLacksShim();
       var SELF = uid("ctx-");
       var REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:", BELL = "__c2sMbxBell";
       var listeners = [];
@@ -8310,6 +8324,7 @@ var __C2S_DEBUG__ = false;
         var msg = a.length >= 3 ? a[1]
           : (a.length === 2 && (typeof a[0] === "string" || a[0] == null)) ? a[1]
           : a[0];
+        if (bgLacksShim && !isInternalMessage(msg)) return cb ? nativeSend(msg, cb) : nativeSend(msg);
         var id = uid("m-"), reqKey = REQ + id, rspKey = RSP + id;
         var p = new Promise(function (resolve) {
           var done = false, pollT = null, deadline = Date.now() + 30000;
@@ -8525,6 +8540,7 @@ var __C2S_DEBUG__ = false;
       var s = null;
       try { s = chrome.storage && chrome.storage.session; } catch (e) {}
       if (!s) return;
+      if (c2sBackgroundLacksShim()) return; // no owner to ask
       // Only when session is its own object. A host that hands out one object for every
       // area would have this proxy patching storage.local as well, and since the
       // forwarding message travels over the relay's storage.local mailbox, the first read
