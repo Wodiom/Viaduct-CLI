@@ -424,8 +424,8 @@ function stamp(): string {
   return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
-/** Files under `root` as posix relative paths. The .xcodeproj bundle and Finder litter are left out. */
-function listFiles(root: string): string[] {
+/** Files under `root` as posix relative paths. Finder litter and `bundle`, the generated .xcodeproj, are left out. */
+function listFiles(root: string, bundle?: string): string[] {
   const out: string[] = [];
   const walk = (dir: string, rel: string) => {
     let entries;
@@ -437,7 +437,7 @@ function listFiles(root: string): string[] {
     for (const e of entries) {
       if (e.name === ".DS_Store") continue;
       const r = rel ? `${rel}/${e.name}` : e.name;
-      if (!rel && (e.name === RECORD_FILE || e.name.endsWith(".xcodeproj"))) continue;
+      if (!rel && (e.name === RECORD_FILE || (bundle !== undefined && nfc(e.name) === nfc(bundle)))) continue;
       if (e.isDirectory()) walk(join(dir, e.name), r);
       else out.push(r);
     }
@@ -647,7 +647,7 @@ export interface CarryOver {
 export function finishProject(prev: PreviousProject | null, xcodeproj: string, sources: string[] = prev?.sources ?? []): CarryOver {
   const projectDir = dirname(xcodeproj);
   const result: CarryOver = { kept: [], backedUp: [] };
-  const newFiles = listFiles(projectDir);
+  const newFiles = listFiles(projectDir, basename(xcodeproj));
   if (!prev) {
     writeRecord(projectDir, xcodeproj, newFiles, sources);
     announceHooks(projectDir, false);
@@ -657,7 +657,8 @@ export function finishProject(prev: PreviousProject | null, xcodeproj: string, s
   const newSet = new Set(newFiles);
   const newDirs = new Set<string>();
   for (const rel of newFiles) for (let d = dirname(rel); d !== "."; d = dirname(d)) newDirs.add(d);
-  const oldFiles = listFiles(old);
+  const bundle = `${prev.appName}.xcodeproj`;
+  const oldFiles = listFiles(old, bundle);
   const record = prev.record?.files;
   const appName = nfc(basename(projectDir));
   const renameTop = renamer(prev.appName, appName, new Set(newFiles.map((rel) => rel.split("/", 1)[0])));
@@ -670,7 +671,6 @@ export function finishProject(prev: PreviousProject | null, xcodeproj: string, s
   const developer = oldFiles.filter((rel) => !generated(rel));
   const developerSet = new Set(developer);
   // Read before any backup moves the old project file away.
-  const bundle = `${prev.appName}.xcodeproj`;
   const oldProj = join(old, bundle);
   const oldModel = existsSync(oldProj) ? readProjectModel(oldProj) : null;
 
