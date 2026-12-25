@@ -40,10 +40,10 @@ test("getURL-wrapped importScripts targets are hoisted from the extension root",
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const manifest = { manifest_version: 3, name: "T", background: { service_worker: "js/background.js" } };
   assert.equal(convertServiceWorkerToBackgroundPage(dir, manifest), true);
-  const html = readFileSync(join(dir, "background.html"), "utf-8");
+  const html = readFileSync(join(dir, manifest.background.page), "utf-8");
   for (const f of ["js/wappalyzer.js", "js/utils.js", "js/index.js"]) {
-    assert.match(html, new RegExp(`<script src="${f.replace(/[./]/g, "\\$&")}"></script>`));
-    assert.ok(html.indexOf(`src="${f}"`) < html.indexOf('src="js/background.js"'), `${f} loads before the worker body`);
+    assert.match(html, new RegExp(`<script src="/${f.replace(/[./]/g, "\\$&")}"></script>`));
+    assert.ok(html.indexOf(`${f}"`) < html.indexOf('js/background.js"'), `${f} loads before the worker body`);
   }
   assert.ok(!html.includes("js/js/"));
   assert.ok(!/type="module"/.test(html), "nothing dynamic remains, so the page stays classic");

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { writeFileSync, readFileSync, readdirSync, copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
-import { join, dirname, relative, basename, resolve, sep } from "node:path";
+import { join, dirname, relative, basename, resolve, sep, posix } from "node:path";
 import { homedir } from "node:os";
 import type { Manifest } from "../types.js";
 import type { StaticHeaderRuleset } from "../manifest/dnr-header-rules.js";
@@ -744,9 +744,16 @@ export function convertServiceWorkerToBackgroundPage(
 <title>${title} background</title>
 ${lifecycleTag}${polyTag}${shimTag}${clickTag}${idPolyTag}${importTags}${swScriptTag}
 ${chunkTags}`;
-  writeFileSync(join(dir, BACKGROUND_PAGE_FILENAME), html, "utf-8");
+  // A worker's location is its own file, and relative URLs and "is this the background?"
+  // checks (`location.href.startsWith(getURL("/src/background/"))`) go by it, so the page
+  // goes in the same directory, unless the extension has a page of that name there.
+  const beside = posix.join(posix.dirname(swRel), BACKGROUND_PAGE_FILENAME);
+  const page = existsSync(join(dir, beside)) ? BACKGROUND_PAGE_FILENAME : beside;
+  // The tags above name their files from the root.
+  const placed = page === BACKGROUND_PAGE_FILENAME ? html : html.replace(/(<script\b[^>]*\bsrc=")(?:\.?\/)?/g, "$1/");
+  writeFileSync(join(dir, page), placed, "utf-8");
   // MV3 (Safari) rejects persistent background: "A manifest_version >= 3 must be non-persistent."
-  manifest.background = { page: BACKGROUND_PAGE_FILENAME, persistent: false };
+  manifest.background = { page, persistent: false };
   return true;
 }
 

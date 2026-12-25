@@ -38,12 +38,12 @@ test("a root-absolute importScripts target is hoisted, not silently dropped", ()
   const manifest = { manifest_version: 3, name: "T", background: { service_worker: "src/service_worker.js" } };
   assert.equal(convertServiceWorkerToBackgroundPage(dir, manifest), true);
 
-  const html = readFileSync(join(dir, "background.html"), "utf-8");
-  assert.match(html, /<script src="src\/lib\/actions\.js"><\/script>/);
-  assert.match(html, /<script src="src\/lib\/providers\.js"><\/script>/);
+  const html = readFileSync(join(dir, manifest.background.page), "utf-8");
+  assert.match(html, /<script src="\/src\/lib\/actions\.js"><\/script>/);
+  assert.match(html, /<script src="\/src\/lib\/providers\.js"><\/script>/);
   assert.ok(!html.includes("src/src/"), "the leading / is the extension root, not the worker's dir");
   // Libraries must be in scope before the worker body runs.
-  assert.ok(html.indexOf('src="src/lib/actions.js"') < html.indexOf('src="src/service_worker.js"'));
+  assert.ok(html.indexOf('src="/src/lib/actions.js"') < html.indexOf('src="/src/service_worker.js"'));
 
   const sw = readFileSync(join(dir, "src/service_worker.js"), "utf-8");
   assert.ok(!/\bimportScripts\s*\(/.test(sw), "the call is still neutralized for the background page");
@@ -59,8 +59,8 @@ test("a worker-relative target still resolves against the worker's dir", () => {
   const manifest = { manifest_version: 3, name: "T", background: { service_worker: "src/service_worker.js" } };
   assert.equal(convertServiceWorkerToBackgroundPage(dir, manifest), true);
 
-  const html = readFileSync(join(dir, "background.html"), "utf-8");
-  assert.match(html, /<script src="src\/lib\/actions\.js"><\/script>/);
-  assert.match(html, /<script src="src\/lib\/providers\.js"><\/script>/);
+  const html = readFileSync(join(dir, manifest.background.page), "utf-8");
+  assert.match(html, /<script src="\/src\/lib\/actions\.js"><\/script>/);
+  assert.match(html, /<script src="\/src\/lib\/providers\.js"><\/script>/);
   rmSync(dir, { recursive: true, force: true });
 });
