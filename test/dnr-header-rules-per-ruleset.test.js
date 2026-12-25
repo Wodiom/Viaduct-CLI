@@ -38,9 +38,10 @@ function boot(ext = extension(), page = "background.html") {
     for (const r of opts.addRules ?? []) native[store].set(r.id, r);
     return Promise.resolve();
   };
+  // Safari takes the filter argument and lists every rule anyway.
   const list = (store) => (filter, cb) => {
-    if (typeof filter === "function") { cb = filter; filter = undefined; }
-    const out = [...native[store].values()].filter((r) => !filter?.ruleIds || filter.ruleIds.includes(r.id));
+    if (typeof filter === "function") { cb = filter; }
+    const out = [...native[store].values()];
     if (cb) { cb(out); return undefined; }
     return Promise.resolve(out);
   };

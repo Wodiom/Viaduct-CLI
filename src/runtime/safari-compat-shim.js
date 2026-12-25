@@ -7309,10 +7309,10 @@ var __C2S_DEBUG__ = false;
     if (dnrUpdateHeaderMap(dnrHeaderRules[store], opts) && !early) dnrSaveHeaderRules(store);
   }
   // The header rules of one ruleset, in the shape getDynamicRules/getSessionRules return.
-  function dnrKeptHeaderRules(store, filter) {
+  function dnrKeptHeaderRules(store) {
     return dnrHdrLoaded[store].then(function () {
-      var ids = filter && Array.isArray(filter.ruleIds) ? filter.ruleIds : null, map = dnrHeaderRules[store], out = [];
-      for (var id in map) if (!ids || ids.indexOf(map[id].id) >= 0) out.push(JSON.parse(JSON.stringify(map[id])));
+      var map = dnrHeaderRules[store], out = [];
+      for (var id in map) out.push(JSON.parse(JSON.stringify(map[id])));
       return out;
     });
   }
@@ -7651,7 +7651,12 @@ var __C2S_DEBUG__ = false;
           var p = filter == null ? orig.call(dnrNs, done) : orig.call(dnrNs, filter, done);
           if (p && typeof p.then === "function") p.then(resolve, reject);
         }).then(function (list) {
-          return dnrKeptHeaderRules(store, filter).then(function (kept) { return (Array.isArray(list) ? list : []).concat(kept); });
+          return dnrKeptHeaderRules(store).then(function (kept) {
+            var all = (Array.isArray(list) ? list : []).concat(kept);
+            // Safari ignores ruleIds and lists every rule.
+            var ids = filter && Array.isArray(filter.ruleIds) ? filter.ruleIds : null;
+            return ids ? all.filter(function (r) { return ids.indexOf(r.id) >= 0; }) : all;
+          });
         });
         return dnrDual(listed, cb);
       };
