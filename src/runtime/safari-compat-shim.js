@@ -9267,28 +9267,37 @@ var __C2S_DEBUG__ = false;
           // Only fully-async proxy targets can be rescued: proxyFetch is Promise-based
           // and can't drive a synchronous xhr.send(). arguments[2] === false → sync.
           this.__c2sProxyTarget = (arguments.length < 3 || arguments[2] !== false) && shouldProxy(String(u));
-          this.__c2sHeaders = {};
+          this.__c2sHeaders = Object.create(null); // lower-cased name -> value, joined the way XHR joins repeats
+          this.__c2sOpenArgs = arguments;
         } catch (e) {}
         return _open.apply(this, arguments);
       };
       XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
-        try { if (this.__c2sProxyTarget) this.__c2sHeaders[name] = value; } catch (e) {}
-        return _setRequestHeader.apply(this, arguments);
+        var r = _setRequestHeader.apply(this, arguments);
+        try {
+          var h = this.__c2sHeaders, k = String(name).toLowerCase();
+          h[k] = k in h ? h[k] + ", " + value : String(value);
+        } catch (e) {}
+        return r;
       };
       XMLHttpRequest.prototype.send = function (body) {
-        try { if (this.__c2sAnthropic) this.setRequestHeader(HDR, "true"); } catch (e) {}
+        try { if (this.__c2sAnthropic && !(HDR in this.__c2sHeaders)) this.setRequestHeader(HDR, "true"); } catch (e) {}
         var xhr = this;
         var proxyTarget = false;
         try { proxyTarget = !!xhr.__c2sProxyTarget && !!g && typeof g.fetch === "function"; } catch (e) {}
         if (!proxyTarget) {
-          // Own DNR header rules on a direct XHR: settable headers only (XHR has no
-          // remove, and forbidden ones need the proxy, which this request skips).
+          // Own DNR header rules on a direct XHR: settable headers only (forbidden
+          // ones need the proxy, which this request skips). XHR can add to a header but
+          // not replace or remove one the caller set, so then open it again, which
+          // starts with no headers, keeps every other setting and fires nothing.
           try {
             var xops = dnrHeaderOpsFor(xhr.__c2sUrl, xhr.__c2sMethod);
             if (xops) {
-              var xh = {};
+              var had = xhr.__c2sHeaders, xh = Object.assign({}, had), reopen = false;
               dnrApplyHeaderOps(xops, xh);
-              for (var xk in xh) { try { _setRequestHeader.call(xhr, xk, xh[xk]); } catch (e) {} }
+              for (var hk in had) if (xh[hk] !== had[hk]) reopen = true;
+              if (reopen) _open.apply(xhr, xhr.__c2sOpenArgs);
+              for (var xk in xh) { if (reopen || !(xk in had)) { try { _setRequestHeader.call(xhr, xk, xh[xk]); } catch (e) {} } }
             }
           } catch (e) {}
           return _send.apply(this, arguments);
