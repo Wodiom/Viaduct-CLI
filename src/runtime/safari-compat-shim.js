@@ -4632,7 +4632,7 @@ var __C2S_DEBUG__ = false;
     fill(chrome.privacy, { network: {}, services: {}, websites: {} });
     fill(chrome.privacy.network, { networkPredictionEnabled: chromeSetting(), webRTCIPHandlingPolicy: chromeSetting() });
     fill(chrome.privacy.services, { autofillAddressEnabled: chromeSetting(), autofillCreditCardEnabled: chromeSetting(), passwordSavingEnabled: chromeSetting(), safeBrowsingEnabled: chromeSetting() });
-    fill(chrome.privacy.websites, { thirdPartyCookiesAllowed: chromeSetting(), referrersEnabled: chromeSetting(), hyperlinkAuditingEnabled: chromeSetting(), doNotTrackEnabled: chromeSetting() });
+    fill(chrome.privacy.websites, { thirdPartyCookiesAllowed: chromeSetting(), referrersEnabled: chromeSetting(), hyperlinkAuditingEnabled: chromeSetting(), doNotTrackEnabled: chromeSetting(), protectedContentEnabled: chromeSetting(), topicsEnabled: chromeSetting(), fledgeEnabled: chromeSetting(), adMeasurementEnabled: chromeSetting() });
     chrome.contentSettings = chrome.contentSettings || {};
     fill(chrome.contentSettings, {
       cookies: chromeSetting(), images: chromeSetting(), javascript: chromeSetting(), location: chromeSetting(),
@@ -4640,6 +4640,10 @@ var __C2S_DEBUG__ = false;
     });
     chrome.browsingData = chrome.browsingData || {};
     fill(chrome.browsingData, { remove: resolveEmpty(undefined), settings: resolveEmpty({ options: {}, dataToRemove: {}, dataRemovalPermitted: {} }) });
+    ["Appcache", "Cache", "CacheStorage", "Cookies", "Downloads", "FileSystems", "FormData", "History", "IndexedDB", "LocalStorage", "Passwords", "PluginData", "ServiceWorkers", "WebSQL"].forEach(function (kind) {
+      var one = {}; one["remove" + kind] = resolveEmpty(undefined);
+      fill(chrome.browsingData, one);
+    });
 
     // Capture APIs are unsupported in Safari (no tab/display capture surface).
     chrome.tabCapture = chrome.tabCapture || {};
