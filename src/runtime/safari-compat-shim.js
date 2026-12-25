@@ -9105,7 +9105,8 @@ var __C2S_DEBUG__ = false;
       g.fetch = function (input, init) {
         var url = "";
         try {
-          url = typeof input === "string" ? input : (input && input.url) || "";
+          // A string, a Request, or anything else fetch() stringifies (a URL object).
+          url = typeof input === "string" ? input : (input && input.url) || String(input);
           if (ANTH.test(url)) {
             var base = init || {};
             var srcH = base.headers || (typeof input !== "string" && input && input.headers) || {};
