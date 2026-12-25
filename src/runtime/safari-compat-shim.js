@@ -4552,17 +4552,15 @@ var __C2S_DEBUG__ = false;
 
     // chrome.action badge/title/icon setters REJECT on Safari with "Tab not found"
     // when called from the background with a tabId that no longer maps to a live tab
-    // (or, for some Safari builds, any tabId at all). On Chrome these are no-ops/global
-    // updates and never reject. The danger: a bundle that does
+    // (or, for some Safari builds, any tabId at all). The danger: a bundle that does
     // `await chrome.action.setBadgeText({text, tabId})` in its init chain (Honey,
     // h0.js) has that promise reject → an UNHANDLED REJECTION aborts the init chain →
     // later message handlers (Honey's stores:action) never register → the popup's
     // request finds no listener → blank popup (live-proven). A badge update failing is
-    // cosmetic and must NEVER break init. Wrap the setters so a "tab not found" reject
-    // is swallowed (resolve undefined); retry tabId-less first so the global badge
-    // still updates when only the per-tab call was rejected.
+    // cosmetic and must NEVER break init. Wrap the setters so a reject is swallowed
+    // (resolve undefined). Don't retry without the tabId: that makes a closed tab's
+    // count or "off" icon the global one, shown on every tab without its own.
     if (chrome.action) {
-      var TAB_GONE_RE = /tab not found|no tab|invalid tab/i;
       // Chrome takes setIcon({path, imageData}) and uses the imageData; Safari throws
       // "cannot specify both 'path' and 'imageData'". Violentmonkey passes both on
       // every icon change (imageData from a cache that may still be empty), so its
@@ -4586,23 +4584,9 @@ var __C2S_DEBUG__ = false;
         chrome.action[name] = function (details, cb) {
           var self = this;
           if (name === "setIcon") details = oneIconSource(details);
-          var call = function (d) {
-            try {
-              var r = orig.call(self, d);
-              return (r && typeof r.then === "function") ? r : Promise.resolve(r);
-            } catch (e) { return Promise.reject(e); }
-          };
-          var p = call(details).catch(function (err) {
-            // Per-tab call rejected because the tab is gone: retry without tabId so the
-            // global badge/title still updates; if THAT also rejects, give up quietly.
-            if (details && "tabId" in details && err && TAB_GONE_RE.test(String(err && err.message || err))) {
-              var d2 = Object.assign({}, details); delete d2.tabId;
-              return call(d2).catch(function () {});
-            }
-            // Any other reject (incl. tabId-less "tab not found"): swallow — a badge
-            // failure must not surface as an unhandled rejection that kills init.
-            return undefined;
-          });
+          var p;
+          try { p = Promise.resolve(orig.call(self, details)); } catch (e) { p = Promise.reject(e); }
+          p = p.catch(function () {});
           if (typeof cb === "function") { p.then(function (v) { try { cb(v); } catch (e) {} }); return; }
           return p;
         };
