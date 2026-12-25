@@ -3731,11 +3731,6 @@ var __C2S_DEBUG__ = false;
       }
     };
 
-    var withCb = function (promise, cb) {
-      if (typeof cb === "function") { promise.then(function (r) { try { cb(r); } catch (e) {} }, function () { try { cb(); } catch (e) {} }); return; }
-      return promise;
-    };
-
     chrome.debugger = {
       attach: function (target, version, cb) {
         var id = tabIdOf(target);
@@ -3744,7 +3739,7 @@ var __C2S_DEBUG__ = false;
         hookLifecycle();
         if (id != null) { startKeepAlive(id); hookDialogs(id); }
         startNativeKA();
-        return withCb(Promise.resolve(), cb);
+        return settleCall(Promise.resolve(), cb);
       },
       detach: function (target, cb) {
         var id = tabIdOf(target);
@@ -3752,7 +3747,7 @@ var __C2S_DEBUG__ = false;
         if (id != null) { delete dbgAttached[id]; delete dbgMetrics[id]; delete dbgNetwork[id]; delete dbgDialogs[id]; }
         if (id != null) try { stopKeepAlive(id); } catch (e) {}
         stopNativeKA();
-        return withCb(Promise.resolve(), cb);
+        return settleCall(Promise.resolve(), cb);
       },
       sendCommand: function (target, method, params, cb) {
         if (typeof params === "function") { cb = params; params = {}; }
@@ -3766,7 +3761,7 @@ var __C2S_DEBUG__ = false;
           if (msg && String(msg).indexOf("unsupported in Safari") >= 0) throw e;
           return {};
         });
-        return withCb(p, cb);
+        return settleCall(p, cb);
       },
       getTargets: function (cb) {
         // Chrome returns ALL targets with id/url/title, not just attached tabs. Query
@@ -3777,7 +3772,7 @@ var __C2S_DEBUG__ = false;
           if (chrome.tabs && chrome.tabs.query) { try { chrome.tabs.query({}, function (tabs) { resolve((tabs || []).map(mk)); }); return; } catch (e) {} }
           resolve(Object.keys(dbgAttached).map(function (id) { return { id: "tab-" + id, targetId: "tab-" + id, tabId: Number(id), type: "page", title: "", url: "", attached: true }; }));
         });
-        return withCb(p, cb);
+        return settleCall(p, cb);
       },
       onEvent: {
         addListener: function (fn) { if (typeof fn === "function") dbgEvtList.push(fn); },
