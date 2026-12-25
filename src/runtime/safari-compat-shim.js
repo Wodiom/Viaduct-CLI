@@ -2161,6 +2161,18 @@ var __C2S_DEBUG__ = false;
     }
   } catch (__storageAreaOnChangedErr) {}
 
+  // Settle an emulated call the way Chrome does. A trailing callback gets the result, or
+  // nothing with runtime.lastError set when the call failed, and the caller gets no
+  // promise; without a callback the promise itself is the answer. An emulation that only
+  // returns the promise leaves every callback-form caller waiting forever.
+  function settleCall(p, cb) {
+    if (typeof cb !== "function") return p;
+    p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (err) {
+      callbackWithError(String((err && err.message) || err), cb);
+    });
+    return undefined;
+  }
+
   // sidePanel is absent; fall back to opening the panel HTML in a tab. Honor the
   // path the extension actually configured (via setOptions/open) instead of a
   // hardcoded "sidepanel.html" — extensions name the panel page differently
@@ -2172,62 +2184,145 @@ var __C2S_DEBUG__ = false;
     // Seed from the manifest's side_panel.default_path so an extension that relies
     // on the manifest default (never calling setOptions) still opens the right page.
     var panelPath = "sidepanel.html";
+    var panelKnown = false; // false while panelPath is only that guess
     try {
       var mf = chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest();
       if (mf && mf.side_panel && typeof mf.side_panel.default_path === "string" && mf.side_panel.default_path) {
         panelPath = mf.side_panel.default_path;
+        panelKnown = true;
       }
     } catch (e) {}
+    // setOptions() usually runs in the background and open() in the popup, or in a
+    // background that has restarted since, so the path is kept for the browser session.
+    var C2S_PANEL_PATH_KEY = "__c2sPanelPath";
+    var pathWrite = null; // a write still under way: this context has the newer value
     var rememberPath = function (opts) {
-      if (opts && typeof opts.path === "string" && opts.path) panelPath = opts.path;
+      if (!opts || typeof opts.path !== "string" || !opts.path) return;
+      panelPath = opts.path;
+      panelKnown = true;
+      var ss = c2sSession();
+      if (!ss || typeof ss.set !== "function") return;
+      var o = {}; o[C2S_PANEL_PATH_KEY] = panelPath;
+      var mine = pathWrite = {};
+      var written = function () { if (pathWrite === mine) pathWrite = null; };
+      try { Promise.resolve(ss.set(o)).then(written, written); } catch (e) { written(); }
+    };
+    var currentPath = function () {
+      return new Promise(function (resolve) {
+        var ss = pathWrite ? null : c2sSession();
+        var done = function (o) {
+          var saved = o && o[C2S_PANEL_PATH_KEY];
+          if (typeof saved === "string" && saved && !pathWrite) { panelPath = saved; panelKnown = true; }
+          resolve(panelPath);
+        };
+        if (!ss || typeof ss.get !== "function") { done(null); return; }
+        try {
+          var r = ss.get(C2S_PANEL_PATH_KEY, done);
+          if (r && typeof r.then === "function") r.then(done, function () { done(null); });
+        } catch (e) { done(null); }
+      });
+    };
+    // Whether two extension page references (a path, or a full URL) name the same page.
+    var pageOf = function (ref) {
+      return String(ref || "").split(/[?#]/)[0].replace(/^[a-z-]+:\/\/[^/]*/i, "").replace(/^\.?\/+/, "").toLowerCase();
+    };
+    var samePage = function (a, b) { return pageOf(a) === pageOf(b); };
+    // The page Safari would show in the popover now; null when it can't be read.
+    var actionPopup = function () {
+      try {
+        if (typeof chrome.action.getPopup !== "function") return Promise.resolve(null);
+        return Promise.resolve(chrome.action.getPopup({})).then(function (p) { return typeof p === "string" ? p : null; }, function () { return null; });
+      } catch (e) { return Promise.resolve(null); }
+    };
+    var popoverWindow = function () {
+      try { return chrome.extension.getViews({ type: "popup" })[0] || null; } catch (e) { return null; }
     };
     var c2sPanelOpened = eventList();
     var c2sPanelClosed = eventList();
     chrome.sidePanel = {
-      open: function (opts) {
-        rememberPath(opts);
-        // The panel HTML is wired as Safari's action popover (default_popup). A
-        // command/shortcut handler that calls sidePanel.open() means "toggle the
-        // panel". Safari has no action.closePopup and no popover-state query, and its
-        // port.onDisconnect doesn't fire on popover close, so we toggle cooperatively
-        // with the popover doc (see the panel-doc side below): a shared storage.session
-        // flag tracks open/closed; closed → action.openPopup() (Safari 17.4+) shows it;
-        // open → broadcast {__c2sClosePanel} so the popover window.close()s itself.
-        // Fall back to a tab only when openPopup is wholly absent (older Safari).
-        var canPopover = chrome.action && typeof chrome.action.openPopup === "function";
-        if (!canPopover) {
-          return chrome.tabs.create({ url: chrome.runtime.getURL(panelPath) });
-        }
-        return c2sGetPanelOpen().then(function (isOpen) {
-          if (isOpen) {
-            // Already open → close it. Tell the popover doc to self-close; clear the
-            // flag optimistically (the doc's pagehide will also clear it).
-            try {
-              var m = chrome.runtime && chrome.runtime.sendMessage;
-              if (m) { var r = chrome.runtime.sendMessage({ __c2sClosePanel: true }); if (r && typeof r.then === "function") r.catch(function () {}); }
-            } catch (e) {}
-            c2sSetPanelOpen(false);
-            return;
-          }
-          // Closed → open it. The popover doc marks the flag open on load; also set it
-          // here so a rapid second press toggles even before the doc's load fires.
-          try {
-            var p = chrome.action.openPopup();
-            c2sSetPanelOpen(true);
-            // A reject here ("no gesture"/already-open race) must NOT spawn a tab —
-            // re-pressing is a no-op. Roll back the flag so state stays truthful.
-            if (p && typeof p.then === "function") return p.catch(function () { c2sSetPanelOpen(false); });
-            return Promise.resolve(p);
-          } catch (e) { c2sSetPanelOpen(false); return Promise.resolve(); }
-        });
+      open: function (opts, cb) { rememberPath(opts); return settleCall(currentPath().then(openPanel), cb); },
+      setOptions: function (opts, cb) { rememberPath(opts); return settleCall(Promise.resolve(), cb); },
+      getOptions: function (opts, cb) {
+        if (typeof opts === "function") cb = opts;
+        return settleCall(currentPath().then(function (path) { return { path: path, enabled: true }; }), cb);
       },
-      setOptions: function (opts) { rememberPath(opts); return Promise.resolve(); },
-      getOptions: function () { return Promise.resolve({ path: panelPath, enabled: true }); },
-      setPanelBehavior: function () { return Promise.resolve(); },
-      getPanelBehavior: function () { return Promise.resolve({}); },
+      setPanelBehavior: function (behavior, cb) { return settleCall(Promise.resolve(), cb); },
+      getPanelBehavior: function (cb) { return settleCall(Promise.resolve({}), cb); },
       onOpened: c2sPanelOpened,
       onClosed: c2sPanelClosed,
     };
+    // A side panel lays out against the height Chrome docks it at; a popover takes its
+    // size from the page, and `height: 100%` of nothing collapses. The conversion sizes
+    // the page it wires as the popover. Any other panel sizes itself here, where it is
+    // known to be in the popover and not in a tab. An adopted sheet, so no CSP applies.
+    if (popoverWindow() === window) currentPath().then(function (path) {
+      if (!panelKnown || !samePage(location.href, path) || document.getElementById("c2s-popup-size")) return;
+      var sheet = new CSSStyleSheet();
+      sheet.replaceSync("html,body{margin:0!important;height:600px!important;width:400px!important;min-width:400px!important;}");
+      document.adoptedStyleSheets = Array.prototype.concat.apply([sheet], document.adoptedStyleSheets);
+    }).catch(function () {});
+    // Safari's only surface for the panel is the action popover. With no openPopup
+    // (Safari before 17.4, or an extension without a toolbar button) use a tab.
+    function openPanel(path) {
+      if (!chrome.action || typeof chrome.action.openPopup !== "function") {
+        return Promise.resolve(chrome.tabs.create({ url: chrome.runtime.getURL(path) }));
+      }
+      return actionPopup().then(function (popup) {
+        if (!panelKnown || popup === null || samePage(popup, path)) return togglePopover();
+        return showInPopover(path, popup);
+      });
+    }
+    // The popover belongs to another page: the extension's own popup (MetaMask, Grammarly
+    // and Bitwarden ship one next to their panel) or the synthetic click bridge.
+    function showInPopover(path, popup) {
+      var shown = popoverWindow();
+      if (shown) {
+        if (samePage(shown.location.href, path)) { shown.close(); return undefined; }
+        // Safari has one popover and refuses openPopup while it is up, so the page in it
+        // makes way. It usually asked for the panel itself and closes right after, which
+        // must not take the panel with it.
+        shown.close = function () {};
+        shown.location.replace(chrome.runtime.getURL(path));
+        return undefined;
+      }
+      // Safari reads the popup path when it presents, so the extension's own can go
+      // straight back for the next click on the toolbar button.
+      var restore = function () { return chrome.action.setPopup({ popup: popup }); };
+      return Promise.resolve(chrome.action.setPopup({ popup: path })).then(function () {
+        return chrome.action.openPopup();
+      }).then(restore, restore).then(function () {}, function () {});
+    }
+    // The panel page is the wired popover (default_popup). A command/shortcut handler
+    // that calls sidePanel.open() means "toggle the panel". Safari has no
+    // action.closePopup, and its port.onDisconnect doesn't fire on popover close, so we
+    // toggle cooperatively with the popover doc (see the panel-doc side below): a shared
+    // storage.session flag tracks open/closed; closed → action.openPopup() (Safari
+    // 17.4+) shows it; open → broadcast {__c2sClosePanel} so the popover
+    // window.close()s itself.
+    function togglePopover() {
+      return c2sGetPanelOpen().then(function (isOpen) {
+        if (isOpen) {
+          // Already open → close it. Tell the popover doc to self-close; clear the
+          // flag optimistically (the doc's pagehide will also clear it).
+          try {
+            var m = chrome.runtime && chrome.runtime.sendMessage;
+            if (m) { var r = chrome.runtime.sendMessage({ __c2sClosePanel: true }); if (r && typeof r.then === "function") r.catch(function () {}); }
+          } catch (e) {}
+          c2sSetPanelOpen(false);
+          return;
+        }
+        // Closed → open it. The popover doc marks the flag open on load; also set it
+        // here so a rapid second press toggles even before the doc's load fires.
+        try {
+          var p = chrome.action.openPopup();
+          c2sSetPanelOpen(true);
+          // A reject here ("no gesture"/already-open race) must NOT spawn a tab —
+          // re-pressing is a no-op. Roll back the flag so state stays truthful.
+          if (p && typeof p.then === "function") return p.catch(function () { c2sSetPanelOpen(false); });
+          return Promise.resolve(p);
+        } catch (e) { c2sSetPanelOpen(false); return Promise.resolve(); }
+      });
+    }
     // Bridge popover open/close to sidePanel.onOpened/onClosed. Extensions gate on
     // onOpened (ChatGPT: "open the side panel to start the local app server") and Safari
     // never fires it. Event channels (sendMessage/connect) from the popover proved
@@ -2299,7 +2394,7 @@ var __C2S_DEBUG__ = false;
   try {
   if (typeof chrome !== "undefined" && !chrome.identity) {
     var unsupported = function () {
-      return Promise.reject(new Error("chrome.identity is unsupported in Safari. Use a hosted OAuth2 flow."));
+      return settleCall(Promise.reject(new Error("chrome.identity is unsupported in Safari. Use a hosted OAuth2 flow.")), arguments[arguments.length - 1]);
     };
     chrome.identity = {
       launchWebAuthFlow: unsupported,
@@ -2395,10 +2490,13 @@ var __C2S_DEBUG__ = false;
     // context reloads on change, and reads wait for the first load. Stale tab ids
     // from an earlier browser session are pruned against the live tab list.
     var GROUPS_KEY = "__c2sTabGroups";
+    var c2sGroupsWriter = uid(Math.random().toString(36).slice(2)); // names this context's writes
+    var c2sGroupsLoaded = false;
+    var c2sGroupsChanged = null; // (before) => raise the events for what another context did
     var c2sGroupsWrite = function () {
       try {
         if (!(chrome.storage && chrome.storage.local)) return;
-        var o = {}; o[GROUPS_KEY] = { groups: c2sGroups, map: c2sTabGroup, next: c2sNextGid };
+        var o = {}; o[GROUPS_KEY] = { groups: c2sGroups, map: c2sTabGroup, next: c2sNextGid, by: c2sGroupsWriter };
         var p = chrome.storage.local.set(o, function () { try { void chrome.runtime.lastError; } catch (e) {} });
         if (p && typeof p.catch === "function") p.catch(function () {});
       } catch (e) {}
@@ -2453,6 +2551,7 @@ var __C2S_DEBUG__ = false;
                 for (var g in c2sGroups) { var any = false; for (var t2 in c2sTabGroup) if (c2sTabGroup[t2] === +g) { any = true; break; } if (!any) { delete c2sGroups[g]; changed = true; } }
                 if (changed) c2sGroupsWrite();
               }
+              c2sGroupsLoaded = true;
               resolve();
             };
             setTimeout(function () { finish(null); }, 2000);
@@ -2469,7 +2568,13 @@ var __C2S_DEBUG__ = false;
         });
         if (chrome.storage.onChanged && chrome.storage.onChanged.addListener) {
           chrome.storage.onChanged.addListener(internalListener(function (changes, area) {
-            if (area === "local" && changes && changes[GROUPS_KEY]) c2sGroupsLoad(changes[GROUPS_KEY].newValue);
+            if (area !== "local" || !changes || !changes[GROUPS_KEY]) return;
+            var v = changes[GROUPS_KEY].newValue;
+            // Our own write coming back: already applied, and maybe changed since.
+            if (v && v.by === c2sGroupsWriter) return;
+            var before = Object.assign({}, c2sGroups);
+            c2sGroupsLoad(v);
+            if (c2sGroupsLoaded && c2sGroupsChanged) c2sGroupsChanged(before);
           }));
         }
       }
@@ -2493,12 +2598,28 @@ var __C2S_DEBUG__ = false;
       var tabsOf = function (gid) {
         var ids = []; for (var t in c2sTabGroup) if (c2sTabGroup[t] === gid) ids.push(+t); return ids;
       };
+      c2sGroupsChanged = function (before) {
+        var id, g, was;
+        for (id in c2sGroups) {
+          g = c2sGroups[id]; was = before[id];
+          if (!was) evCreated.__emit(Object.assign({}, g));
+          else if (was.title !== g.title || was.color !== g.color || was.collapsed !== g.collapsed || was.windowId !== g.windowId) evUpdated.__emit(Object.assign({}, g));
+        }
+        for (id in before) if (!c2sGroups[id]) evRemoved.__emit(Object.assign({}, before[id]));
+      };
+      // A group ends with its last tab.
+      var dropIfEmpty = function (gid) {
+        var gone = c2sGroups[gid];
+        if (!gone || tabsOf(+gid).length) return;
+        delete c2sGroups[gid];
+        evRemoved.__emit(Object.assign({}, gone));
+      };
       chrome.tabGroups = {
         TAB_GROUP_ID_NONE: NONE,
         Color: { GREY: "grey", BLUE: "blue", RED: "red", YELLOW: "yellow", GREEN: "green", PINK: "pink", PURPLE: "purple", CYAN: "cyan", ORANGE: "orange" },
-        query: function (qi) {
+        query: function (qi, cb) {
           qi = qi || {};
-          return c2sGroupsReady.then(function () {
+          return settleCall(c2sGroupsReady.then(function () {
             var out = [];
             for (var id in c2sGroups) {
               var g = c2sGroups[id];
@@ -2509,18 +2630,18 @@ var __C2S_DEBUG__ = false;
               out.push(Object.assign({}, g));
             }
             return out;
-          });
+          }), cb);
         },
-        get: function (gid) {
-          return c2sGroupsReady.then(function () {
+        get: function (gid, cb) {
+          return settleCall(c2sGroupsReady.then(function () {
             var g = c2sGroups[gid];
             dbg("[c2s] tabGroups.get", gid, "->", g ? "found" : "missing");
             if (!g) throw new Error("No group with id: " + gid);
             return Object.assign({}, g);
-          });
+          }), cb);
         },
-        update: function (gid, props) {
-          return c2sGroupsReady.then(function () {
+        update: function (gid, props, cb) {
+          return settleCall(c2sGroupsReady.then(function () {
             var g = c2sGroups[gid];
             dbg("[c2s] tabGroups.update", gid, JSON.stringify(props), "->", g ? "ok" : "missing");
             if (!g) throw new Error("No group with id: " + gid);
@@ -2528,15 +2649,17 @@ var __C2S_DEBUG__ = false;
             c2sGroupsWrite();
             evUpdated.__emit(Object.assign({}, g));
             return Object.assign({}, g);
-          });
+          }), cb);
         },
         // Reordering groups within the tab bar isn't expressible in Safari; accept
         // and fire onMoved so callers chaining off it proceed.
-        move: function (gid, props) {
-          var g = c2sGroups[gid];
-          if (!g) return Promise.reject(new Error("No group with id: " + gid));
-          evMoved.__emit(Object.assign({}, g));
-          return Promise.resolve(Object.assign({}, g));
+        move: function (gid, props, cb) {
+          return settleCall(c2sGroupsReady.then(function () {
+            var g = c2sGroups[gid];
+            if (!g) throw new Error("No group with id: " + gid);
+            evMoved.__emit(Object.assign({}, g));
+            return Object.assign({}, g);
+          }), cb);
         },
         onCreated: evCreated, onUpdated: evUpdated, onRemoved: evRemoved, onMoved: evMoved,
         // internal handles for tabs.group/ungroup below
@@ -2563,7 +2686,12 @@ var __C2S_DEBUG__ = false;
               c2sGroups[gid] = { id: gid, title: "", color: "grey", collapsed: false, windowId: cp && cp.windowId != null ? cp.windowId : (tabWindow == null ? NONE : tabWindow) };
               created = true;
             }
-            for (var i = 0; i < ids.length; i++) c2sTabGroup[ids[i]] = gid;
+            var left = Object.create(null); // the groups these tabs come from
+            for (var i = 0; i < ids.length; i++) {
+              if (c2sTabGroup[ids[i]] != null) left[c2sTabGroup[ids[i]]] = true;
+              c2sTabGroup[ids[i]] = gid;
+            }
+            for (var old in left) dropIfEmpty(old);
             c2sGroupsWrite();
             dbg("[c2s] tabs.group", JSON.stringify(opts), "->", gid, created ? "(new)" : "(join)");
             // Best-effort: pull grouped tabs adjacent. Safari may reject; ignore.
@@ -2582,9 +2710,7 @@ var __C2S_DEBUG__ = false;
               var g = c2sTabGroup[ids[i]];
               if (g != null) { touched[g] = true; delete c2sTabGroup[ids[i]]; }
             }
-            for (var gid in touched) {
-              if (tabsOf(+gid).length === 0) { var gone = c2sGroups[gid]; delete c2sGroups[gid]; if (gone) evRemoved.__emit(Object.assign({}, gone)); }
-            }
+            for (var gid in touched) dropIfEmpty(gid);
             c2sGroupsWrite();
           });
           if (typeof cb === "function") { p.then(function () { try { cb(); } catch (e) {} }); return; }
@@ -2796,7 +2922,7 @@ var __C2S_DEBUG__ = false;
             var gid = c2sTabGroup[tabId];
             if (gid == null) return;
             delete c2sTabGroup[tabId];
-            if (tabsOf(gid).length === 0) { var gone = c2sGroups[gid]; delete c2sGroups[gid]; if (gone) evRemoved.__emit(Object.assign({}, gone)); }
+            dropIfEmpty(gid);
             c2sGroupsWrite();
           });
         }
@@ -3223,10 +3349,13 @@ var __C2S_DEBUG__ = false;
 
     // --- Unified page-context CDP executor. Serialized + injected via
     // chrome.scripting into the MAIN world so (a) Runtime.evaluate sees the page's
-    // real globals and (b) DOM node handles and Runtime object handles share ONE
-    // per-frame registry (window.__c2sCdp) — enabling objectId round-trips
-    // (evaluate -> objectId -> callFunctionOn/getProperties) that a split
-    // isolated/MAIN world could never support. Must be fully self-contained. ---
+    // real globals and (b) an objectId round-trips (evaluate -> objectId ->
+    // callFunctionOn/getProperties) through a per-frame registry (window.__c2sCdp).
+    // DOM and AX reads run in the isolated world instead (see pageExec), and each world
+    // has its own registry, so an objectId says which one holds it: "obj-N" is MAIN's,
+    // "iso-N" the isolated world's, and "node-…" an element both hold. An element crosses
+    // by a one-off attribute: "mark" puts it on in one world, "adopt" (or any op given
+    // `mark`) finds the element by it in the other. Must be fully self-contained. ---
     var inject = function (tabId, fn, args, world) {
       if (!chrome.scripting || !chrome.scripting.executeScript || tabId == null) return Promise.resolve(undefined);
       var opts = { target: { tabId: tabId }, func: fn, args: args };
@@ -3313,11 +3442,17 @@ var __C2S_DEBUG__ = false;
       return btoa(bin);
     };
 
-    var cdpExec = function (op, p) {
+    var cdpExec = function (op, p, world) {
       p = p || {};
-      if (!window.__c2sCdp) window.__c2sCdp = { nodes: [], objects: [] };
+      // objects: Runtime handles of this world; shared: handles both worlds know, by id.
+      // nodes: DOM ids, the same for nodeId and backendNodeId and kept for the element's
+      // life, so an id from the AX tree still names its element after a getDocument.
+      if (!window.__c2sCdp) window.__c2sCdp = { nodes: [], ids: new WeakMap(), objects: [], shared: Object.create(null) };
       var reg = window.__c2sCdp;
-      var objIdx = function (oid) { var s = String(oid || ""); return s.indexOf("obj-") === 0 ? (parseInt(s.slice(4), 10) - 1) : -1; };
+      var prefix = world === "MAIN" ? "obj-" : "iso-";
+      var objIdx = function (oid) { var s = String(oid || ""); return s.indexOf(prefix) === 0 ? (parseInt(s.slice(4), 10) - 1) : -1; };
+      // The value behind an objectId, or undefined when this world doesn't hold it.
+      var objOf = function (oid) { var v = reg.shared[oid]; if (v == null) v = reg.objects[objIdx(oid)]; return v == null ? undefined : v; };
       var remote = function (v) {
         var t = typeof v;
         if (v === null) return { type: "object", subtype: "null", value: null };
@@ -3326,7 +3461,7 @@ var __C2S_DEBUG__ = false;
         if (t === "symbol") return { type: "symbol", description: String(v) };
         if (t === "bigint") return { type: "bigint", unserializableValue: String(v) + "n", description: String(v) };
         var id = reg.objects.push(v); // index + 1
-        var ro = { type: t, objectId: "obj-" + id };
+        var ro = { type: t, objectId: prefix + id };
         if (t === "function") { ro.className = "Function"; ro.description = "function"; return ro; }
         if (v && v.nodeType) { ro.subtype = "node"; ro.className = (v.constructor && v.constructor.name) || "Node"; ro.description = v.nodeName || "node"; return ro; }
         if (Array.isArray(v)) { ro.subtype = "array"; ro.className = "Array"; ro.description = "Array(" + v.length + ")"; return ro; }
@@ -3347,7 +3482,23 @@ var __C2S_DEBUG__ = false;
         if (p.awaitPromise && v && typeof v.then === "function") { return v.then(function (rv) { return pack(rv); }, function (er) { return packErr(er); }); }
         return pack(v);
       };
-      var getEl = function (nodeId) { return reg.nodes[(nodeId || 0) - 1]; };
+      var idOf = function (node) {
+        var id = reg.ids.get(node);
+        if (!id) { id = reg.nodes.push(typeof WeakRef === "function" ? new WeakRef(node) : { deref: function () { return node; } }); reg.ids.set(node, id); }
+        return id;
+      };
+      var byMark = function (mark) {
+        var el = document.querySelector("[data-c2s-" + mark + "]");
+        if (el) el.removeAttribute("data-c2s-" + mark);
+        return el;
+      };
+      // The element a DOM command names, by nodeId, backendNodeId or objectId.
+      var getEl = function (q) {
+        if (q.mark) return byMark(q.mark);
+        if (q.objectId) { var o = objOf(q.objectId); return o && o.nodeType ? o : undefined; }
+        var ref = reg.nodes[(q.nodeId || q.backendNodeId || 0) - 1];
+        return ref ? ref.deref() : undefined;
+      };
       var attrsOf = function (el) { var a = []; if (el && el.attributes) { for (var i = 0; i < el.attributes.length; i++) { a.push(el.attributes[i].name); a.push(el.attributes[i].value); } } return a; };
       switch (op) {
         case "dpr":
@@ -3371,10 +3522,12 @@ var __C2S_DEBUG__ = false;
         }
         case "callFunctionOn": {
           try {
-            var thisObj = p.objectId ? reg.objects[objIdx(p.objectId)] : undefined;
+            var held = [p.objectId].concat((p.arguments || []).map(function (a) { return a && a.objectId; }));
+            for (var hi = 0; hi < held.length; hi++) if (held[hi] != null && objOf(held[hi]) === undefined) return { noObject: true };
+            var thisObj = p.objectId ? objOf(p.objectId) : undefined;
             var f = (0, eval)("(" + (p.functionDeclaration || "function(){}") + ")");
             var args = (p.arguments || []).map(function (a) {
-              if (a && a.objectId != null) return reg.objects[objIdx(a.objectId)];
+              if (a && a.objectId != null) return objOf(a.objectId);
               if (a && Object.prototype.hasOwnProperty.call(a, "value")) return a.value;
               return undefined;
             });
@@ -3382,7 +3535,8 @@ var __C2S_DEBUG__ = false;
           } catch (e) { return packErr(e); }
         }
         case "getProperties": {
-          var obj = reg.objects[objIdx(p.objectId)], props = [];
+          var obj = objOf(p.objectId), props = [];
+          if (obj === undefined) return { noObject: true };
           if (obj != null) {
             try {
               var keys = p.ownProperties ? Object.getOwnPropertyNames(obj) : (function () { var ks = []; for (var k in obj) ks.push(k); return ks; })();
@@ -3398,13 +3552,28 @@ var __C2S_DEBUG__ = false;
           }
           return { result: props };
         }
-        case "releaseObject": { var ix = objIdx(p.objectId); if (ix >= 0) reg.objects[ix] = null; return {}; }
-        case "resolveNode": { var rel = getEl(p.nodeId); return rel ? { object: remote(rel) } : {}; }
+        case "releaseObject": { var ix = objIdx(p.objectId); if (ix >= 0) reg.objects[ix] = null; delete reg.shared[p.objectId]; return {}; }
+        case "mark": {
+          var me = getEl(p);
+          if (!me || !me.setAttribute) return false;
+          me.setAttribute("data-c2s-" + p.as, "");
+          return true;
+        }
+        // Give an element a handle under an id both worlds use. An element out of the
+        // document has no attribute to find; the world that marked it still holds it.
+        case "adopt": {
+          var rel = byMark(p.as) || getEl(p);
+          if (!rel) return {};
+          var ro2 = remote(rel);
+          reg.objects.pop();
+          reg.shared[p.handle] = rel;
+          ro2.objectId = p.handle;
+          return { object: ro2 };
+        }
         case "getDocument": {
-          reg.nodes = []; // fresh snapshot; nodeIds from a prior getDocument are invalidated (CDP does the same)
           var maxDepth = p.depth === -1 ? 5 : (p.depth || 1);
           var build = function (node, d) {
-            var id = reg.nodes.push(node);
+            var id = idOf(node);
             var out = { nodeId: id, backendNodeId: id, nodeType: node.nodeType, nodeName: node.nodeName || "", localName: node.localName || "", nodeValue: node.nodeValue || "", attributes: attrsOf(node), childNodeCount: node.children ? node.children.length : 0, children: [] };
             if (d < maxDepth && node.children) { for (var i = 0; i < node.children.length; i++) out.children.push(build(node.children[i], d + 1)); }
             return out;
@@ -3413,26 +3582,26 @@ var __C2S_DEBUG__ = false;
           return { root: root ? build(root, 0) : null };
         }
         case "describeNode": {
-          var dn = getEl(p.nodeId); if (!dn) return { node: null };
-          return { node: { nodeId: p.nodeId, backendNodeId: p.nodeId, nodeType: dn.nodeType, nodeName: dn.nodeName || "", localName: dn.localName || "", attributes: attrsOf(dn) } };
+          var dn = getEl(p); if (!dn) return { node: null };
+          return { node: { nodeId: idOf(dn), backendNodeId: idOf(dn), nodeType: dn.nodeType, nodeName: dn.nodeName || "", localName: dn.localName || "", attributes: attrsOf(dn) } };
         }
         case "getBoxModel": {
-          var be = getEl(p.nodeId); if (!be || !be.getBoundingClientRect) return null;
+          var be = getEl(p); if (!be || !be.getBoundingClientRect) return null;
           var r = be.getBoundingClientRect(), q = [r.left, r.top, r.left + r.width, r.top, r.left + r.width, r.top + r.height, r.left, r.top + r.height];
           return { model: { content: q, padding: q, border: q, margin: q, width: r.width, height: r.height } };
         }
         case "getContentQuads": {
-          var ce = getEl(p.nodeId); if (!ce || !ce.getBoundingClientRect) return { quads: [] };
+          var ce = getEl(p); if (!ce || !ce.getBoundingClientRect) return { quads: [] };
           var cr = ce.getBoundingClientRect();
           return { quads: [[cr.left, cr.top, cr.left + cr.width, cr.top, cr.left + cr.width, cr.top + cr.height, cr.left, cr.top + cr.height]] };
         }
         case "querySelector": {
-          var qroot = getEl(p.nodeId) || document, qel;
+          var qroot = getEl(p) || document, qel;
           try { qel = qroot.querySelector(p.selector || ""); } catch (e) { qel = null; }
-          return qel ? { nodeId: reg.nodes.push(qel) } : { nodeId: 0 };
+          return qel ? { nodeId: idOf(qel) } : { nodeId: 0 };
         }
-        case "scrollIntoView": { var se = getEl(p.nodeId); if (se && se.scrollIntoView) { try { se.scrollIntoView({ block: "center", inline: "center" }); } catch (e) {} } return {}; }
-        case "focus": { var fe = getEl(p.nodeId); if (fe && fe.focus) { try { fe.focus(); } catch (e) {} } return {}; }
+        case "scrollIntoView": { var se = getEl(p); if (se && se.scrollIntoView) { try { se.scrollIntoView({ block: "center", inline: "center" }); } catch (e) {} } return {}; }
+        case "focus": { var fe = getEl(p); if (fe && fe.focus) { try { fe.focus(); } catch (e) {} } return {}; }
         case "axTree": {
           var MAX = 4000, list = [], idx = new Map();
           var collect = function (el) { if (list.length >= MAX) return; idx.set(el, list.length); list.push(el); for (var i = 0; i < el.children.length && list.length < MAX; i++) collect(el.children[i]); };
@@ -3440,7 +3609,7 @@ var __C2S_DEBUG__ = false;
           var roleOf = function (el) { var rl = el.getAttribute && el.getAttribute("role"); if (rl) return rl; var tg = (el.tagName || "").toLowerCase(); if (tg === "button") return "button"; if (tg === "a" && el.getAttribute("href") != null) return "link"; if (tg === "h1" || tg === "h2" || tg === "h3" || tg === "h4" || tg === "h5" || tg === "h6") return "heading"; if (tg === "input" || tg === "textarea") return "textbox"; if (tg === "img") return "img"; if (tg === "ul" || tg === "ol") return "list"; if (tg === "li") return "listitem"; return "generic"; };
           var nameOf = function (el) { var n = el.getAttribute && (el.getAttribute("aria-label") || el.getAttribute("alt")); if (!n && el.labels && el.labels.length) n = el.labels[0].textContent; if (!n) { var t = ""; for (var i = 0; i < el.childNodes.length; i++) { if (el.childNodes[i].nodeType === 3) t += el.childNodes[i].nodeValue; } n = t; } n = (n || "").replace(/\s+/g, " ").replace(/^\s+|\s+$/g, ""); if (n.length > 200) n = n.slice(0, 200); return n; };
           var axnodes = [];
-          for (var i2 = 0; i2 < list.length; i2++) { var e2 = list[i2], cids = []; for (var c = 0; c < e2.children.length; c++) { var ci = idx.has(e2.children[c]) ? idx.get(e2.children[c]) : -1; if (ci >= 0) cids.push(String(ci + 1)); } axnodes.push({ nodeId: String(i2 + 1), ignored: false, role: { type: "role", value: roleOf(e2) }, name: { type: "computedString", value: nameOf(e2) }, childIds: cids, backendDOMNodeId: i2 + 1 }); }
+          for (var i2 = 0; i2 < list.length; i2++) { var e2 = list[i2], cids = []; for (var c = 0; c < e2.children.length; c++) { var ci = idx.has(e2.children[c]) ? idx.get(e2.children[c]) : -1; if (ci >= 0) cids.push(String(ci + 1)); } axnodes.push({ nodeId: String(i2 + 1), ignored: false, role: { type: "role", value: roleOf(e2) }, name: { type: "computedString", value: nameOf(e2) }, childIds: cids, backendDOMNodeId: idOf(e2) }); }
           return { nodes: axnodes };
         }
         default:
@@ -3454,7 +3623,7 @@ var __C2S_DEBUG__ = false;
     var pageExec = function (tabId, op, p, wantMain) {
       if (!chrome.scripting || !chrome.scripting.executeScript || tabId == null) return Promise.resolve(undefined);
       var run = function (world) {
-        var opts = { target: { tabId: tabId }, func: cdpExec, args: [op, p || {}] };
+        var opts = { target: { tabId: tabId }, func: cdpExec, args: [op, p || {}, world || "ISOLATED"] };
         if (world) opts.world = world;
         return chrome.scripting.executeScript(opts).then(function (r) { return (r && r[0]) ? r[0].result : undefined; });
       };
@@ -3477,10 +3646,39 @@ var __C2S_DEBUG__ = false;
         if (ex.exception && ex.exception.className === "EvalError") return true;
         return /unsafe-eval|trusted-types-eval/.test(String(ex.text || ""));
       };
+      // A handle made in the isolated world (that fallback's own results) is held there.
+      // One that neither world holds must not run against `undefined`.
       return run("MAIN").then(
-        function (v) { return isCspEvalFail(v) ? run().then(function (w) { return w; }, function () { return v; }) : v; },
+        function (v) {
+          if (!isCspEvalFail(v) && !(v && v.noObject)) return v;
+          return run().then(function (w) { return (w && !w.noObject) ? w : (v && v.noObject ? undefined : v); }, function () { return v && v.noObject ? undefined : v; });
+        },
         function () { return run().then(function (v) { return v; }, function () { return undefined; }); }
       );
+    };
+
+    // A DOM command. An objectId is held in MAIN unless it is an "iso-" one, so carry the
+    // element over to the isolated world first; with nothing to carry, run it as it is.
+    var crossSeq = 0;
+    var newMark = function () { return Date.now().toString(36) + "-" + (++crossSeq); };
+    var domExec = function (tabId, op, params) {
+      var oid = params.objectId;
+      if (!oid || String(oid).indexOf("obj-") !== 0) return pageExec(tabId, op, params);
+      var mark = newMark();
+      return pageExec(tabId, "mark", { objectId: oid, as: mark }, true).then(function (ok) {
+        return pageExec(tabId, op, ok ? Object.assign({}, params, { mark: mark }) : params);
+      });
+    };
+    // DOM ids live in the isolated world and Runtime handles in MAIN, so the element gets
+    // one handle registered in both.
+    var resolveNode = function (tabId, params) {
+      var mark = newMark(), q = Object.assign({}, params, { as: mark, handle: "node-" + mark });
+      return pageExec(tabId, "mark", q).then(function (ok) {
+        if (!ok) return {};
+        return pageExec(tabId, "adopt", { as: mark, handle: q.handle }, true).then(function (main) {
+          return pageExec(tabId, "adopt", q).then(function (iso) { return (main && main.object) ? main : (iso || {}); });
+        });
+      });
     };
 
     var screenshot = function (tabId, params) {
@@ -3652,7 +3850,7 @@ var __C2S_DEBUG__ = false;
         case "Runtime.getProperties":
           return pageExec(tabId, "getProperties", params, true).then(function (r) { return r || { result: [] }; });
         case "Runtime.releaseObject":
-          return pageExec(tabId, "releaseObject", params).then(function () { return {}; });
+          return Promise.all([pageExec(tabId, "releaseObject", params), pageExec(tabId, "releaseObject", params, true)]).then(function () { return {}; });
         case "Runtime.releaseObjectGroup":
           return Promise.resolve({});
         case "Target.getTargets":
@@ -3737,19 +3935,19 @@ var __C2S_DEBUG__ = false;
         case "DOM.getDocument":
           return pageExec(tabId, "getDocument", params).then(function (r) { return r || { root: null }; });
         case "DOM.describeNode":
-          return pageExec(tabId, "describeNode", params).then(function (r) { return r || { node: null }; });
+          return domExec(tabId, "describeNode", params).then(function (r) { return r || { node: null }; });
         case "DOM.getBoxModel":
-          return pageExec(tabId, "getBoxModel", params).then(function (r) { return r || {}; });
+          return domExec(tabId, "getBoxModel", params).then(function (r) { return r || {}; });
         case "DOM.getContentQuads":
-          return pageExec(tabId, "getContentQuads", params).then(function (r) { return r || { quads: [] }; });
+          return domExec(tabId, "getContentQuads", params).then(function (r) { return r || { quads: [] }; });
         case "DOM.querySelector":
-          return pageExec(tabId, "querySelector", params).then(function (r) { return r || { nodeId: 0 }; });
+          return domExec(tabId, "querySelector", params).then(function (r) { return r || { nodeId: 0 }; });
         case "DOM.scrollIntoViewIfNeeded":
-          return pageExec(tabId, "scrollIntoView", params).then(function () { return {}; });
+          return domExec(tabId, "scrollIntoView", params).then(function () { return {}; });
         case "DOM.focus":
-          return pageExec(tabId, "focus", params).then(function () { return {}; });
+          return domExec(tabId, "focus", params).then(function () { return {}; });
         case "DOM.resolveNode":
-          return pageExec(tabId, "resolveNode", params).then(function (r) { return r || {}; });
+          return resolveNode(tabId, params);
         case "Accessibility.enable":
           return Promise.resolve({});
         case "Accessibility.getFullAXTree":
@@ -3768,11 +3966,6 @@ var __C2S_DEBUG__ = false;
       }
     };
 
-    var withCb = function (promise, cb) {
-      if (typeof cb === "function") { promise.then(function (r) { try { cb(r); } catch (e) {} }, function () { try { cb(); } catch (e) {} }); return; }
-      return promise;
-    };
-
     chrome.debugger = {
       attach: function (target, version, cb) {
         var id = tabIdOf(target);
@@ -3781,7 +3974,7 @@ var __C2S_DEBUG__ = false;
         hookLifecycle();
         if (id != null) { startKeepAlive(id); hookDialogs(id); }
         startNativeKA();
-        return withCb(Promise.resolve(), cb);
+        return settleCall(Promise.resolve(), cb);
       },
       detach: function (target, cb) {
         var id = tabIdOf(target);
@@ -3789,7 +3982,7 @@ var __C2S_DEBUG__ = false;
         if (id != null) { delete dbgAttached[id]; delete dbgMetrics[id]; delete dbgNetwork[id]; delete dbgDialogs[id]; }
         if (id != null) try { stopKeepAlive(id); } catch (e) {}
         stopNativeKA();
-        return withCb(Promise.resolve(), cb);
+        return settleCall(Promise.resolve(), cb);
       },
       sendCommand: function (target, method, params, cb) {
         if (typeof params === "function") { cb = params; params = {}; }
@@ -3803,7 +3996,7 @@ var __C2S_DEBUG__ = false;
           if (msg && String(msg).indexOf("unsupported in Safari") >= 0) throw e;
           return {};
         });
-        return withCb(p, cb);
+        return settleCall(p, cb);
       },
       getTargets: function (cb) {
         // Chrome returns ALL targets with id/url/title, not just attached tabs. Query
@@ -3814,7 +4007,7 @@ var __C2S_DEBUG__ = false;
           if (chrome.tabs && chrome.tabs.query) { try { chrome.tabs.query({}, function (tabs) { resolve((tabs || []).map(mk)); }); return; } catch (e) {} }
           resolve(Object.keys(dbgAttached).map(function (id) { return { id: "tab-" + id, targetId: "tab-" + id, tabId: Number(id), type: "page", title: "", url: "", attached: true }; }));
         });
-        return withCb(p, cb);
+        return settleCall(p, cb);
       },
       onEvent: {
         addListener: function (fn) { if (typeof fn === "function") dbgEvtList.push(fn); },
@@ -3846,17 +4039,19 @@ var __C2S_DEBUG__ = false;
     var __offscreenFrame = null;
     var __offscreenUrl = "";
     var __offscreenAbsUrl = "";
+    var __offscreenPorts = []; // the offscreen document's end of every port open to it
     chrome.offscreen = {
       Reason: { AUDIO_PLAYBACK: "AUDIO_PLAYBACK", BLOBS: "BLOBS", CLIPBOARD: "CLIPBOARD", DOM_PARSER: "DOM_PARSER", DOM_SCRAPING: "DOM_SCRAPING", IFRAME_SCRIPTING: "IFRAME_SCRIPTING", TESTING: "TESTING", USER_MEDIA: "USER_MEDIA", WORKERS: "WORKERS", DISPLAY_MEDIA: "DISPLAY_MEDIA", GEOLOCATION: "GEOLOCATION", LOCAL_STORAGE: "LOCAL_STORAGE", BATTERY_STATUS: "BATTERY_STATUS", MATCH_MEDIA: "MATCH_MEDIA", WEB_RTC: "WEB_RTC" },
       createDocument: function (opts, cb) {
         var done = function (err) {
-          if (err && typeof cb === "function") { callbackWithError(err, cb); return undefined; }
-          if (typeof cb === "function") { try { cb(); } catch (e) {} return undefined; }
-          return err ? Promise.reject(new Error(err)) : Promise.resolve();
+          return settleCall(err ? Promise.reject(new Error(err)) : Promise.resolve(), cb);
         };
         // Chrome rejects a second concurrent offscreen document.
         if (__offscreenFrame) return done("Only a single offscreen document may be created.");
-        if (typeof document === "undefined" || !document.body) return done(); // no DOM → no-op (SW context)
+        // The converted worker runs as a script of the background page, so its top-level
+        // code gets here before the parser has made a <body>; the root element is there.
+        var mount = typeof document !== "undefined" ? (document.body || document.documentElement) : null;
+        if (!mount) return done(); // no DOM → no-op (SW context)
         // A real offscreen document is TOP-LEVEL; the emulation is an iframe, so
         // frame-aware hardening libs take their "I'm a child frame" path and
         // delegate to window.top. LavaMoat Snow is the live case (MetaMask):
@@ -3891,12 +4086,16 @@ var __C2S_DEBUG__ = false;
             var fin = function () { if (!settled) { settled = true; res(done()); } };
             try { f.addEventListener("load", fin); f.addEventListener("error", fin); } catch (e) {}
             setTimeout(fin, 2000);
-            document.body.appendChild(f);
+            mount.appendChild(f);
           });
         } catch (e) { return done("Failed to create offscreen document."); }
         return done();
       },
       closeDocument: function (cb) {
+        // A port ends when its document does; the frame's end can't say so once it is gone.
+        var ports = __offscreenPorts;
+        __offscreenPorts = [];
+        for (var pi = 0; pi < ports.length; pi++) ports[pi].disconnect();
         try { if (__offscreenFrame && __offscreenFrame.parentNode) __offscreenFrame.parentNode.removeChild(__offscreenFrame); } catch (e) {}
         __offscreenFrame = null; __offscreenUrl = ""; __offscreenAbsUrl = "";
         if (typeof cb === "function") { try { cb(); } catch (e) {} return undefined; }
@@ -4122,6 +4321,10 @@ var __C2S_DEBUG__ = false;
     // JSON, as runtime ports carry them, parsed in the receiving realm, and arrive on
     // a later task. Only the iframe gets the port when it listens; another page this
     // background connects to by then would be missed.
+    //
+    // It goes the other way too: a port the offscreen document opens (Tampermonkey's
+    // offscreen page does) never reached the background it is embedded in. The frame
+    // hands its connect() to the hosting page, which gives it one end of a pair.
     var __localConnFns = [];
     try {
       var __ocEv = chrome.runtime && chrome.runtime.onConnect;
@@ -4165,6 +4368,7 @@ var __C2S_DEBUG__ = false;
         p.disconnect = function () {
           if (!open) return;
           open = false;
+          __offscreenPorts = __offscreenPorts.filter(function (o) { return o !== p && o !== peer; });
           var target = peer;
           setTimeout(function () { if (target) target.__c2sPeerGone(); }, 0);
         };
@@ -4189,26 +4393,52 @@ var __C2S_DEBUG__ = false;
       return [a, b];
     };
     try {
+      // Called by the offscreen frame. The pair is made here so its timers outlive the
+      // frame. Null when `from` isn't that frame or nothing here listens; it then
+      // connects natively.
+      window.__c2sOffscreenConnect = function (name, from) {
+        if (!__offscreenFrame || !from || from !== __offscreenFrame.contentWindow) return null;
+        if (!window.__c2sDeliverLocalConnect) return null;
+        var pair = __localPortPair(name, from.JSON || JSON, JSON, senderWithFixedUrl({
+          id: chrome.runtime.id, url: from.location.href, origin: from.location.origin,
+        }, canonicalOrigin(chrome.runtime)));
+        __offscreenPorts.push(pair[0]);
+        if (window.__c2sDeliverLocalConnect(pair[1])) return pair[0];
+        __offscreenPorts.pop();
+        return null;
+      };
+    } catch (e) {}
+    try {
       var __rtConnectLocal = chrome.runtime && chrome.runtime.connect;
       if (typeof __rtConnectLocal === "function") {
         installOverride(chrome.runtime, "connect", function () {
           var args = Array.prototype.slice.call(arguments);
           var w = __offscreenFrame && __offscreenFrame.contentWindow;
           var deliver = (w && typeof w.__c2sDeliverLocalConnect === "function") ? w.__c2sDeliverLocalConnect : null;
+          // A site embedding this page is cross-origin: reading its window throws.
+          var host = null;
+          try { if (window.parent && window.parent !== window) host = window.parent.__c2sOffscreenConnect; } catch (e) {}
           // connect() | connect(info) | connect(extensionId, info)
           var extId = typeof args[0] === "string" ? args[0] : null;
           var info = extId !== null ? args[1] : args[0];
           var name = (info && typeof info.name === "string") ? info.name : "";
-          if (!deliver || (extId !== null && extId !== chrome.runtime.id) || /^__(c2s|viaduct)/.test(name)) {
+          if ((!deliver && typeof host !== "function") || (extId !== null && extId !== chrome.runtime.id) || /^__(c2s|viaduct)/.test(name)) {
             return __rtConnectLocal.apply(chrome.runtime, args);
+          }
+          if (!deliver) {
+            var port = null;
+            try { port = host(name, window); } catch (e) {}
+            return port || __rtConnectLocal.apply(chrome.runtime, args);
           }
           var pair = __localPortPair(name, JSON, w.JSON || JSON, {
             id: chrome.runtime.id,
             url: (typeof location !== "undefined" ? location.href : ""),
             origin: (typeof location !== "undefined" ? location.origin : ""),
           });
-          if (!deliver(pair[1])) return __rtConnectLocal.apply(chrome.runtime, args);
-          return pair[0];
+          __offscreenPorts.push(pair[1]);
+          if (deliver(pair[1])) return pair[0];
+          __offscreenPorts.pop();
+          return __rtConnectLocal.apply(chrome.runtime, args);
         });
       }
     } catch (e) {}
@@ -4452,28 +4682,79 @@ var __C2S_DEBUG__ = false;
       onInputEntered: event(), onInputCancelled: event(), onDeleteSuggestion: event(),
     });
 
-    // chrome.tts — route callers to Web Speech API when present, else no-op.
+    // chrome.tts — route callers to the Web Speech API when present, else no-op.
     chrome.tts = chrome.tts || {};
-    fill(chrome.tts, {
-      speak: function (text, opts, cb) {
-        if (typeof opts === "function") { cb = opts; opts = {}; }
-        try {
-          if (typeof speechSynthesis !== "undefined" && text) {
-            var u = new SpeechSynthesisUtterance(String(text));
-            if (opts) { if (opts.rate) u.rate = opts.rate; if (opts.pitch) u.pitch = opts.pitch; if (opts.volume != null) u.volume = opts.volume; if (opts.lang) u.lang = opts.lang; }
-            speechSynthesis.speak(u);
-          }
-        } catch (e) {}
-        if (typeof cb === "function") { cb(); return; }
-        return Promise.resolve();
-      },
-      stop: function () { try { if (typeof speechSynthesis !== "undefined") speechSynthesis.cancel(); } catch (e) {} },
-      pause: function () { try { if (typeof speechSynthesis !== "undefined") speechSynthesis.pause(); } catch (e) {} },
-      resume: function () { try { if (typeof speechSynthesis !== "undefined") speechSynthesis.resume(); } catch (e) {} },
-      isSpeaking: function (cb) { var s = (typeof speechSynthesis !== "undefined") && speechSynthesis.speaking; if (typeof cb === "function") { cb(s); return; } return Promise.resolve(s); },
-      getVoices: resolveEmpty([]),
-      onEvent: event(),
-    });
+    (function () {
+      var synth = typeof speechSynthesis !== "undefined" ? speechSynthesis : null;
+      var EVENTS = ["start", "end", "word", "sentence", "marker", "interrupted", "cancelled", "error", "pause", "resume"];
+      var active = []; // utterances not finished yet, in speaking order
+      var voices = function () { try { return Array.prototype.slice.call(synth.getVoices()); } catch (e) { return []; } };
+      // Chrome names what cut an utterance short: "interrupted" while speaking, "cancelled"
+      // while still queued. The browser's own event for it doesn't say, and comes late.
+      var flush = function () {
+        var cut = active;
+        active = [];
+        for (var i = 0; i < cut.length; i++) cut[i].emit(cut[i].started ? "interrupted" : "cancelled", {});
+        try { if (cut.length || synth.speaking || synth.pending) synth.cancel(); } catch (e) {}
+      };
+      var speak = function (text, opts) {
+        var want = Array.isArray(opts.desiredEventTypes) ? opts.desiredEventTypes : [];
+        var item = { started: false, emit: function (type, native) {
+          if (typeof opts.onEvent !== "function" || (want.length && want.indexOf(type) < 0)) return;
+          var ev = { type: type };
+          var at = type === "end" ? text.length : type === "start" ? 0 : native.charIndex;
+          if (typeof at === "number") ev.charIndex = at;
+          if (typeof native.charLength === "number" && type === "word") ev.length = native.charLength;
+          if (type === "error") ev.errorMessage = String(native.error || "Speech synthesis failed.");
+          try { opts.onEvent(ev); } catch (e) {}
+        } };
+        if (!opts.enqueue) flush();
+        if (!synth || typeof SpeechSynthesisUtterance === "undefined") {
+          setTimeout(function () { item.emit("error", { error: "Speech synthesis is unavailable." }); }, 0);
+          return;
+        }
+        var u = item.utterance = new SpeechSynthesisUtterance(text);
+        var voice = voices().filter(function (v) { return opts.voiceName && v.name === opts.voiceName; })[0];
+        if (voice) { u.voice = voice; u.lang = voice.lang; }
+        if (opts.lang) u.lang = opts.lang;
+        if (opts.rate) u.rate = opts.rate;
+        if (opts.pitch) u.pitch = opts.pitch;
+        if (opts.volume != null) u.volume = opts.volume;
+        var relay = function (type, last) {
+          return function (native) {
+            var i = active.indexOf(item);
+            if (i < 0) return; // already reported as cut short
+            if (last) active.splice(i, 1);
+            if (type === "start") item.started = true;
+            item.emit(type === "boundary" ? (native.name === "sentence" ? "sentence" : "word") : type, native || {});
+          };
+        };
+        u.onstart = relay("start"); u.onend = relay("end", true); u.onerror = relay("error", true);
+        u.onpause = relay("pause"); u.onresume = relay("resume");
+        u.onboundary = relay("boundary"); u.onmark = relay("marker");
+        active.push(item);
+        try { synth.speak(u); } catch (e) { u.onerror({ error: e.message }); }
+      };
+      fill(chrome.tts, {
+        speak: function (text, opts, cb) {
+          if (typeof opts === "function") { cb = opts; opts = {}; }
+          speak(String(text == null ? "" : text), opts || {});
+          if (typeof cb === "function") { cb(); return; }
+          return Promise.resolve();
+        },
+        // Chrome's stop also lifts a pause, so the next speak() is heard.
+        stop: function () { flush(); try { if (synth.paused) synth.resume(); } catch (e) {} },
+        pause: function () { try { synth.pause(); } catch (e) {} },
+        resume: function () { try { synth.resume(); } catch (e) {} },
+        isSpeaking: function (cb) { var s = !!synth && synth.speaking; if (typeof cb === "function") { cb(s); return; } return Promise.resolve(s); },
+        getVoices: function (cb) {
+          return settleCall(Promise.resolve(voices().map(function (v) {
+            return { voiceName: v.name, lang: v.lang, remote: !v.localService, eventTypes: EVENTS.slice() };
+          })), cb);
+        },
+        onEvent: event(),
+      });
+    })();
 
     // chrome.proxy — settings object so .set()/.get() and .onProxyError don't throw.
     chrome.proxy = chrome.proxy || {};
@@ -4486,17 +4767,24 @@ var __C2S_DEBUG__ = false;
     // long-lived request survives tab backgrounding. Falls back to a no-op when the
     // API is absent (older Safari / no document).
     chrome.power = chrome.power || {};
-    var __wakeLock = null, __wakeWanted = false;
+    var __wakeLock = null, __wakeWanted = false, __wakePending = false;
     var __acquireWake = function () {
       try {
-        if (!__wakeWanted) return;
+        if (!__wakeWanted || __wakeLock || __wakePending) return;
         if (typeof navigator === "undefined" || !navigator.wakeLock || !navigator.wakeLock.request) return;
-        navigator.wakeLock.request("screen").then(function (s) { __wakeLock = s; }, function () {});
-      } catch (e) {}
+        __wakePending = true;
+        navigator.wakeLock.request("screen").then(function (s) {
+          __wakePending = false;
+          if (__wakeWanted) __wakeLock = s; else __dropWake(s); // released while it was on its way
+        }, function () { __wakePending = false; });
+      } catch (e) { __wakePending = false; }
+    };
+    var __dropWake = function (lock) {
+      try { Promise.resolve(lock.release()).catch(function () {}); } catch (e) {}
     };
     if (typeof document !== "undefined" && document.addEventListener) {
       document.addEventListener("visibilitychange", function () {
-        if (document.visibilityState === "visible" && __wakeWanted && !__wakeLock) __acquireWake();
+        if (document.visibilityState === "visible") __acquireWake();
         if (document.visibilityState === "hidden") __wakeLock = null; // browser already released it
       });
     }
@@ -4504,7 +4792,7 @@ var __C2S_DEBUG__ = false;
       requestKeepAwake: function () { __wakeWanted = true; __acquireWake(); },
       releaseKeepAwake: function () {
         __wakeWanted = false;
-        try { if (__wakeLock && __wakeLock.release) __wakeLock.release(); } catch (e) {}
+        if (__wakeLock) __dropWake(__wakeLock);
         __wakeLock = null;
       },
       reportActivity: function (cb) { if (cb) cb(); },
@@ -4579,7 +4867,7 @@ var __C2S_DEBUG__ = false;
     fill(chrome.privacy, { network: {}, services: {}, websites: {} });
     fill(chrome.privacy.network, { networkPredictionEnabled: chromeSetting(), webRTCIPHandlingPolicy: chromeSetting() });
     fill(chrome.privacy.services, { autofillAddressEnabled: chromeSetting(), autofillCreditCardEnabled: chromeSetting(), passwordSavingEnabled: chromeSetting(), safeBrowsingEnabled: chromeSetting() });
-    fill(chrome.privacy.websites, { thirdPartyCookiesAllowed: chromeSetting(), referrersEnabled: chromeSetting(), hyperlinkAuditingEnabled: chromeSetting(), doNotTrackEnabled: chromeSetting() });
+    fill(chrome.privacy.websites, { thirdPartyCookiesAllowed: chromeSetting(), referrersEnabled: chromeSetting(), hyperlinkAuditingEnabled: chromeSetting(), doNotTrackEnabled: chromeSetting(), protectedContentEnabled: chromeSetting(), topicsEnabled: chromeSetting(), fledgeEnabled: chromeSetting(), adMeasurementEnabled: chromeSetting() });
     chrome.contentSettings = chrome.contentSettings || {};
     fill(chrome.contentSettings, {
       cookies: chromeSetting(), images: chromeSetting(), javascript: chromeSetting(), location: chromeSetting(),
@@ -4587,6 +4875,10 @@ var __C2S_DEBUG__ = false;
     });
     chrome.browsingData = chrome.browsingData || {};
     fill(chrome.browsingData, { remove: resolveEmpty(undefined), settings: resolveEmpty({ options: {}, dataToRemove: {}, dataRemovalPermitted: {} }) });
+    ["Appcache", "Cache", "CacheStorage", "Cookies", "Downloads", "FileSystems", "FormData", "History", "IndexedDB", "LocalStorage", "Passwords", "PluginData", "ServiceWorkers", "WebSQL"].forEach(function (kind) {
+      var one = {}; one["remove" + kind] = resolveEmpty(undefined);
+      fill(chrome.browsingData, one);
+    });
 
     // Capture APIs are unsupported in Safari (no tab/display capture surface).
     chrome.tabCapture = chrome.tabCapture || {};
@@ -4619,19 +4911,14 @@ var __C2S_DEBUG__ = false;
     chrome.pageCapture = chrome.pageCapture || {};
     fill(chrome.pageCapture, { saveAsMHTML: rejectUnsupported("pageCapture") });
 
-    // chrome.readingList — Safari's native Reading List has no JS API, so emulate
-    // it over an extension-private store in storage.local (like bookmarks): real
-    // add/remove/update/query keyed by URL, with live events. Not the user's actual
-    // Safari Reading List (unreachable), but the API behaves and persists.
-    chrome.readingList = chrome.readingList || {};
-    (function () {
-      var KEY = "__viaduct_readinglist__";
-      var added = eventList(), removed = eventList(), updated = eventList();
-      // Every call reads the list from storage and a change writes it straight back,
-      // one call at a time. A copy kept across calls was written back wholesale, so an
-      // entry another context added in between (the popup, next to a background that
-      // had already loaded) was lost everywhere.
-      var memory = {}; // no storage.local: this context only
+    // A store in storage.local behind an emulated API. Every call reads it from storage
+    // and a change writes it straight back, one call at a time. A copy kept across calls
+    // was written back wholesale, so an entry another context added in between (the popup,
+    // next to a background that had already loaded) was lost everywhere. `initial()` makes
+    // the value for an empty store. run(fn, cb, writes): fn(value) returns the call's
+    // result, `writes` saves value afterwards.
+    var storedCalls = function (KEY, initial) {
+      var memory = initial(); // no storage.local: this context only
       var area = function () { try { return chrome.storage && chrome.storage.local; } catch (e) { return null; } };
       var settleOnce = function (resolve) {
         var done = false;
@@ -4641,39 +4928,44 @@ var __C2S_DEBUG__ = false;
         return new Promise(function (resolve) {
           var a = area();
           if (!a) { resolve(memory); return; }
-          var fin = settleOnce(function (g) { var v = g && g[KEY]; resolve(v && typeof v === "object" ? v : {}); });
+          var fin = settleOnce(function (g) { var v = g && g[KEY]; resolve(v && typeof v === "object" ? v : initial()); });
           try {
             var r = a.get(KEY, function (g) { try { void chrome.runtime.lastError; } catch (e) {} fin(g); });
             if (r && typeof r.then === "function") r.then(fin, function () { fin(null); });
           } catch (e) { fin(null); }
         });
       };
-      var save = function (entries) {
+      var save = function (value) {
         return new Promise(function (resolve) {
           var a = area();
-          if (!a) { memory = entries; resolve(); return; }
+          if (!a) { memory = value; resolve(); return; }
           var fin = settleOnce(resolve);
           try {
-            var b = {}; b[KEY] = entries;
+            var b = {}; b[KEY] = value;
             var r = a.set(b, function () { try { void chrome.runtime.lastError; } catch (e) {} fin(); });
             if (r && typeof r.then === "function") r.then(fin, fin);
           } catch (e) { fin(); }
         });
       };
       var chain = Promise.resolve();
-      // fn(entries) returns the call's result; `writes` saves entries afterwards.
-      var run = function (fn, cb, writes) {
-        var p = chain.then(load).then(function (entries) {
-          var v = fn(entries);
-          return writes ? save(entries).then(function () { return v; }) : v;
+      return function (fn, cb, writes) {
+        var p = chain.then(load).then(function (value) {
+          var v = fn(value);
+          return writes ? save(value).then(function () { return v; }) : v;
         });
         chain = p.then(function () {}, function () {});
-        if (typeof cb !== "function") return p;
-        p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (e) {
-          callbackWithError(e.message, cb);
-        });
-        return undefined;
+        return settleCall(p, cb);
       };
+    };
+
+    // chrome.readingList — Safari's native Reading List has no JS API, so emulate
+    // it over an extension-private store in storage.local (like bookmarks): real
+    // add/remove/update/query keyed by URL, with live events. Not the user's actual
+    // Safari Reading List (unreachable), but the API behaves and persists.
+    chrome.readingList = chrome.readingList || {};
+    (function () {
+      var added = eventList(), removed = eventList(), updated = eventList();
+      var run = storedCalls("__viaduct_readinglist__", function () { return {}; });
       var norm = function (e) { return { url: e.url, title: e.title || "", hasBeenRead: !!e.hasBeenRead, creationTime: e.creationTime || Date.now(), lastUpdateTime: e.lastUpdateTime || Date.now() }; };
       fill(chrome.readingList, {
         addEntry: function (entry, cb) {
@@ -5071,7 +5363,8 @@ var __C2S_DEBUG__ = false;
     // scheme it doesn't recognize ("'abp:*' is not a valid pattern") and throws,
     // aborting the caller. Chrome silently ignores unknown patterns. uBlock registers
     // an "abp:*" targetUrlPattern. Wrap create to drop patterns that don't parse as a
-    // standard http/https/file/ftp/* match so the menu item still registers.
+    // standard http/https/file/ftp/* match so the menu item still registers. The
+    // extension's own pages count: Safari parses its own scheme in any host case.
     try {
       var __menuNs = chrome.contextMenus || chrome.menus;
       if (__menuNs && typeof __menuNs.create === "function" && !__menuNs.__c2sCreate) {
@@ -5079,8 +5372,12 @@ var __C2S_DEBUG__ = false;
         var __okPattern = function (p) {
           // Safari's menus.create ALSO rejects ftp:// patterns ("'ftp://*/*' is not a
           // valid pattern" — TWP registers them), so ftp is NOT in the allowed set.
-          return typeof p === "string" && (p === "<all_urls>" || /^(\*|https?|file):\/\//i.test(p));
+          return typeof p === "string" && (p === "<all_urls>" || /^(\*|https?|file|safari-web-extension):\/\//i.test(p));
         };
+        // An item whose patterns Safari knows none of shows up nowhere in practice, where
+        // one without patterns shows up everywhere. It still has to exist, for its children
+        // and for a later update(), so it gets a pattern no page can match.
+        var __NO_PAGE = "https://viaduct.invalid/*";
         var __sanitizePatterns = function (arr) {
           if (!Array.isArray(arr)) return arr;
           var out = arr.filter(__okPattern).map(function (p) {
@@ -5090,7 +5387,8 @@ var __C2S_DEBUG__ = false;
             // local file"; rewrite to the hostless form Safari parses.
             return /^file:\/\/\*\//i.test(p) ? p.replace(/^file:\/\/\*\//i, "file:///") : p;
           });
-          return out.length ? out : undefined; // empty array would itself be invalid
+          if (out.length) return out;
+          return arr.length ? [__NO_PAGE] : undefined; // an empty array would itself be invalid
         };
         // Safari (current) rejects Chrome's MV2-era context aliases with a throw that
         // aborts the create ("'page_action' is not a valid context" — TWP, live in the
@@ -5108,28 +5406,40 @@ var __C2S_DEBUG__ = false;
           }
           return out.length ? out : undefined;
         };
+        // Sanitize a shallow COPY — callers reuse/inspect their properties object, and
+        // Chrome never mutates it.
+        var __sanitizeMenuProps = function (props) {
+          if (!props || typeof props !== "object") return props;
+          var out = {}; for (var __ck in props) out[__ck] = props[__ck];
+          ["targetUrlPatterns", "documentUrlPatterns"].forEach(function (k) {
+            if (!(k in out)) return;
+            out[k] = __sanitizePatterns(out[k]);
+            if (out[k] === undefined) delete out[k];
+          });
+          if (Array.isArray(out.contexts)) out.contexts = __sanitizeContexts(out.contexts);
+          else delete out.contexts;
+          return out;
+        };
         var __wrapMenuCreate = function (props, cb) {
-          if (props && typeof props === "object") {
-            try {
-              // Sanitize a shallow COPY — callers reuse/inspect their properties
-              // object, and Chrome's create() never mutates it.
-              var __copy = {}; for (var __ck in props) __copy[__ck] = props[__ck]; props = __copy;
-              if ("targetUrlPatterns" in props) props.targetUrlPatterns = __sanitizePatterns(props.targetUrlPatterns);
-              if ("documentUrlPatterns" in props) props.documentUrlPatterns = __sanitizePatterns(props.documentUrlPatterns);
-              if ("contexts" in props) {
-                props.contexts = __sanitizeContexts(props.contexts);
-                // A contexts array that sanitized to nothing means the item only
-                // existed for surfaces Safari doesn't have; register nothing.
-                if (props.contexts === undefined) return undefined;
-              }
-              if (props.targetUrlPatterns === undefined) delete props.targetUrlPatterns;
-              if (props.documentUrlPatterns === undefined) delete props.documentUrlPatterns;
-            } catch (e) {}
-          }
+          props = __sanitizeMenuProps(props);
+          // A contexts array that sanitized to nothing means the item only existed for
+          // surfaces Safari doesn't have; register nothing.
+          if (props && "contexts" in props && props.contexts === undefined) return undefined;
           return __createRetryingWithoutCb(function (c) { return c ? __menuCreate(props, c) : __menuCreate(props); }, cb);
         };
         try { __menuNs.create = __wrapMenuCreate; __menuNs.__c2sCreate = true; } catch (e) {
           try { Object.defineProperty(__menuNs, "create", { value: __wrapMenuCreate, writable: true, configurable: true }); __menuNs.__c2sCreate = true; } catch (e2) {}
+        }
+        if (typeof __menuNs.update === "function") {
+          var __menuUpdate = __menuNs.update.bind(__menuNs);
+          installOverride(__menuNs, "update", function (id, props) {
+            var args = Array.prototype.slice.call(arguments);
+            if (props && typeof props === "object") {
+              args[1] = __sanitizeMenuProps(props);
+              if (args[1].contexts === undefined) delete args[1].contexts;
+            }
+            return __menuUpdate.apply(null, args);
+          });
         }
       }
     } catch (e) {}
@@ -5656,16 +5966,17 @@ var __C2S_DEBUG__ = false;
     chrome.search = chrome.search || {};
     fill(chrome.search, {
       query: function (opts, cb) {
-        var text = (opts && opts.text) || "";
-        var url = "https://www.google.com/search?q=" + encodeURIComponent(text);
+        opts = opts || {};
+        var url = "https://www.google.com/search?q=" + encodeURIComponent(opts.text || "");
+        var opened;
         try {
           if (chrome.tabs) {
-            var disp = (opts && opts.disposition) || "CURRENT_TAB"; // Chrome's default
-            if (disp === "CURRENT_TAB" && chrome.tabs.update) chrome.tabs.update({ url: url });
-            else if (chrome.tabs.create) chrome.tabs.create({ url: url });
+            if (opts.tabId != null) opened = chrome.tabs.update(opts.tabId, { url: url });
+            else if ((opts.disposition || "CURRENT_TAB") === "CURRENT_TAB" && chrome.tabs.update) opened = chrome.tabs.update({ url: url });
+            else if (chrome.tabs.create) opened = chrome.tabs.create({ url: url });
           }
-        } catch (e) {}
-        return dual(undefined, cb);
+        } catch (e) { opened = Promise.reject(e); }
+        return settleCall(Promise.resolve(opened).then(function () {}), cb);
       },
       Disposition: { CURRENT_TAB: "CURRENT_TAB", NEW_TAB: "NEW_TAB", NEW_WINDOW: "NEW_WINDOW" },
     });
@@ -5684,60 +5995,41 @@ var __C2S_DEBUG__ = false;
     });
 
     // chrome.bookmarks — Safari exposes no bookmark API, so emulate the whole thing
-    // against a flat node map persisted in chrome.storage.local. Real CRUD, search,
+    // against a flat node map kept in chrome.storage.local. Real CRUD, search,
     // tree assembly, and live events (onCreated/onRemoved/onChanged/onMoved). The
     // store is per-extension (not the user's real Safari bookmarks — impossible to
     // reach), but every method behaves and persists, so extensions that keep their
     // own bookmark-like data work end-to-end.
-    // In-memory cache + write-through to storage.local; single-context
-    // correctness. Cross-context live sync would need storage.onChanged rebroadcast —
-    // add if a real extension drives bookmarks from both popup and SW at once.
+    // Every context reads and writes the one stored tree; events fire only in the context
+    // that made the change.
     chrome.bookmarks = chrome.bookmarks || {};
     (function () {
-      var KEY = "__viaduct_bookmarks__";
-      var nodes = null;      // id -> { id, parentId, index, title, url?, dateAdded }
-      var nextId = 3;        // 0/1/2 reserved for roots
-      var loaded = false, loadQueue = [];
+      // The stored tree while a call runs on it, id -> { id, parentId, index, title, url?,
+      // dateAdded }. 0/1/2 are the root folders.
+      var nodes = null, nextId = 3;
       var bmEvent = function () { var ls = []; return { _ls: ls,
         addListener: function (f) { if (typeof f === "function") ls.push(f); },
         removeListener: function (f) { var i = ls.indexOf(f); if (i >= 0) ls.splice(i, 1); },
         hasListener: function (f) { return ls.indexOf(f) >= 0; },
         _emit: function () { var a = arguments, snap = ls.slice(); for (var i = 0; i < snap.length; i++) { try { snap[i].apply(null, a); } catch (e) {} } } }; };
       var onCreated = bmEvent(), onRemoved = bmEvent(), onChanged = bmEvent(), onMoved = bmEvent();
-      var seed = function () {
-        nodes = {
-          "0": { id: "0", title: "", index: 0, children: ["1", "2"] },
+      var run = storedCalls("__viaduct_bookmarks__", function () {
+        return { nextId: 3, nodes: {
+          "0": { id: "0", title: "", index: 0 },
           "1": { id: "1", parentId: "0", index: 0, title: "Bookmarks Bar", dateAdded: Date.now(), dateGroupModified: Date.now() },
           "2": { id: "2", parentId: "0", index: 1, title: "Other Bookmarks", dateAdded: Date.now(), dateGroupModified: Date.now() },
-        };
-        nextId = 3;
+        } };
+      });
+      var onTree = function (fn, cb, writes) {
+        return run(function (store) {
+          nodes = store.nodes; nextId = store.nextId;
+          var v = fn();
+          store.nextId = nextId;
+          return v;
+        }, cb, writes);
       };
-      var persist = function () {
-        try {
-          if (chrome.storage && chrome.storage.local) {
-            var blob = {}; blob[KEY] = { nodes: nodes, nextId: nextId };
-            chrome.storage.local.set(blob);
-          }
-        } catch (e) {}
-      };
-      var ensure = function (cb) {
-        if (loaded) { cb(); return; }
-        loadQueue.push(cb);
-        if (loadQueue.length > 1) return; // a load is already in flight
-        var finish = function () { loaded = true; var q = loadQueue.slice(); loadQueue = []; for (var i = 0; i < q.length; i++) try { q[i](); } catch (e) {} };
-        try {
-          if (chrome.storage && chrome.storage.local) {
-            chrome.storage.local.get(KEY, function (got) {
-              var saved = got && got[KEY];
-              if (saved && saved.nodes && saved.nodes["0"]) { nodes = saved.nodes; nextId = saved.nextId || 3; }
-              else seed();
-              finish();
-            });
-            return;
-          }
-        } catch (e) {}
-        seed(); finish();
-      };
+      var read = function (fn, cb) { return onTree(fn, cb, false); };
+      var change = function (fn, cb) { return onTree(fn, cb, true); };
       // Public node shape (Chrome omits children for leaves; parentId/url only when set).
       var pub = function (id) {
         var n = nodes[id]; if (!n) return null;
@@ -5755,18 +6047,35 @@ var __C2S_DEBUG__ = false;
       var subtree = function (id) { var o = pub(id); if (o && o.url == null) { o.children = childIds(id).map(subtree); } return o; };
       var reindex = function (parentId) { var ids = childIds(parentId); for (var i = 0; i < ids.length; i++) nodes[ids[i]].index = i; };
 
+      var nodeFor = function (id) {
+        var n = nodes[String(id)];
+        if (!n) throw new Error("Can't find bookmark for id.");
+        return n;
+      };
+      // A node the caller may rename, move or remove: anything but the root folders.
+      var ownNodeFor = function (id) {
+        var n = nodeFor(id);
+        if (n.id === "0" || n.id === "1" || n.id === "2") throw new Error("Can't modify the root bookmark folders.");
+        return n;
+      };
+      var folderFor = function (id) {
+        if (!nodes[id]) throw new Error("Can't find parent bookmark for new bookmark.");
+        if (id === "0") throw new Error("Can't modify the root bookmark folders.");
+        if (nodes[id].url != null) throw new Error("Parameter 'parentId' does not specify a folder.");
+      };
+
       fill(chrome.bookmarks, {
-        getTree: function (cb) { return promiseOrCb(function () { return [subtree("0")]; }, cb); },
-        getSubTree: function (id, cb) { return promiseOrCb(function () { var t = subtree(id); return t ? [t] : []; }, cb); },
+        getTree: function (cb) { return read(function () { return [subtree("0")]; }, cb); },
+        getSubTree: function (id, cb) { return read(function () { return [subtree(nodeFor(id).id)]; }, cb); },
         get: function (ids, cb) {
-          return promiseOrCb(function () {
+          return read(function () {
             var arr = Array.isArray(ids) ? ids : [ids];
-            return arr.map(function (i) { return pub(String(i)); }).filter(Boolean);
+            return arr.map(function (i) { return pub(nodeFor(i).id); });
           }, cb);
         },
-        getChildren: function (id, cb) { return promiseOrCb(function () { return childIds(String(id)).map(pub); }, cb); },
+        getChildren: function (id, cb) { return read(function () { return childIds(nodeFor(id).id).map(pub); }, cb); },
         getRecent: function (n, cb) {
-          return promiseOrCb(function () {
+          return read(function () {
             var leaves = [];
             for (var k in nodes) if (nodes[k].url != null) leaves.push(pub(k));
             leaves.sort(function (a, b) { return (b.dateAdded || 0) - (a.dateAdded || 0); });
@@ -5774,7 +6083,7 @@ var __C2S_DEBUG__ = false;
           }, cb);
         },
         search: function (query, cb) {
-          return promiseOrCb(function () {
+          return read(function () {
             var q = typeof query === "string" ? { query: query } : (query || {});
             var terms = q.query ? String(q.query).toLowerCase().split(/\s+/).filter(Boolean) : [];
             var out = [];
@@ -5793,10 +6102,10 @@ var __C2S_DEBUG__ = false;
           }, cb);
         },
         create: function (b, cb) {
-          return promiseOrCb(function () {
+          return change(function () {
             b = b || {};
-            var parentId = b.parentId != null ? String(b.parentId) : "1";
-            if (!nodes[parentId]) throw new Error("Can't find parent bookmark for new bookmark.");
+            var parentId = b.parentId != null ? String(b.parentId) : "2"; // Chrome's default is Other Bookmarks
+            folderFor(parentId);
             var id = String(nextId++);
             var sibs = childIds(parentId).length;
             var idx = (b.index != null && b.index <= sibs) ? b.index : sibs;
@@ -5805,28 +6114,24 @@ var __C2S_DEBUG__ = false;
             // shift siblings at/after idx
             var sib = childIds(parentId);
             for (var i = 0; i < sib.length; i++) if (sib[i] !== id && nodes[sib[i]].index >= idx) nodes[sib[i]].index++;
-            reindex(parentId); persist();
+            reindex(parentId);
             var node = pub(id); onCreated._emit(id, node); return node;
           }, cb);
         },
         update: function (id, changes, cb) {
-          return promiseOrCb(function () {
-            id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
+          return change(function () {
+            id = String(id); var n = ownNodeFor(id);
             if (changes) { if (changes.title != null) n.title = changes.title; if (changes.url != null && n.url != null) n.url = changes.url; }
-            persist();
             var info = { title: n.title || "" }; if (n.url != null) info.url = n.url;
             onChanged._emit(id, info); return pub(id);
           }, cb);
         },
         move: function (id, dest, cb) {
-          return promiseOrCb(function () {
-            id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
-            if (id === "0" || id === "1" || id === "2") throw new Error("Can't modify the root bookmark folders.");
+          return change(function () {
+            id = String(id); var n = ownNodeFor(id);
             var oldParent = n.parentId, oldIndex = n.index;
             var newParent = dest && dest.parentId != null ? String(dest.parentId) : oldParent;
-            if (!nodes[newParent]) throw new Error("Can't find parent bookmark for new bookmark.");
-            if (newParent === "0") throw new Error("Can't modify the root bookmark folders.");
-            if (nodes[newParent].url != null) throw new Error("Parameter 'parentId' does not specify a folder.");
+            folderFor(newParent);
             // Moving a folder under itself would cut it and its subtree off the root and
             // leave a parent cycle that subtree() recurses on forever. Chrome refuses it.
             for (var up = newParent; up != null && nodes[up]; up = nodes[up].parentId) {
@@ -5835,51 +6140,31 @@ var __C2S_DEBUG__ = false;
             var count = childIds(newParent).filter(function (c) { return c !== id; }).length;
             var newIndex = dest && dest.index != null ? Math.max(0, Math.min(dest.index, count)) : count;
             n.parentId = newParent; n.index = newIndex;
-            reindex(oldParent); reindex(newParent); persist();
+            reindex(oldParent); reindex(newParent);
             onMoved._emit(id, { parentId: newParent, index: n.index, oldParentId: oldParent, oldIndex: oldIndex });
             return pub(id);
           }, cb);
         },
         remove: function (id, cb) {
-          return promiseOrCb(function () {
-            id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
+          return change(function () {
+            id = String(id); var n = ownNodeFor(id);
             if (n.url == null && childIds(id).length) throw new Error("Can't remove non-empty folder (use removeTree).");
-            var parentId = n.parentId, index = n.index; delete nodes[id]; reindex(parentId); persist();
+            var parentId = n.parentId, index = n.index; delete nodes[id]; reindex(parentId);
             onRemoved._emit(id, { parentId: parentId, index: index, node: n }); return undefined;
           }, cb);
         },
         removeTree: function (id, cb) {
-          return promiseOrCb(function () {
-            id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
+          return change(function () {
+            id = String(id); var n = ownNodeFor(id);
             var parentId = n.parentId, index = n.index;
             (function rm(x) { var kids = childIds(x); for (var i = 0; i < kids.length; i++) rm(kids[i]); delete nodes[x]; })(id);
-            reindex(parentId); persist();
+            reindex(parentId);
             onRemoved._emit(id, { parentId: parentId, index: index, node: n }); return undefined;
           }, cb);
         },
         onCreated: onCreated, onRemoved: onRemoved, onChanged: onChanged, onMoved: onMoved,
         onChildrenReordered: event(), onImportBegan: event(), onImportEnded: event(),
       });
-
-      // Run fn after the store loads; honor callback form, else return a promise.
-      // Errors surface as a rejected promise / chrome.runtime.lastError + callback.
-      function promiseOrCb(fn, cb) {
-        if (typeof cb === "function") {
-          ensure(function () {
-            var v;
-            try { v = fn(); }
-            catch (e) {
-              callbackWithError(e.message, cb);
-              return;
-            }
-            setLastErr(null); cb(v);
-          });
-          return undefined;
-        }
-        return new Promise(function (resolve, reject) {
-          ensure(function () { try { resolve(fn()); } catch (e) { reject(e); } });
-        });
-      }
     })();
 
     // chrome.sessions / chrome.topSites — no Safari surface; empty reads.
@@ -7236,6 +7521,45 @@ var __C2S_DEBUG__ = false;
           return dual(undefined, cb);
         },
       });
+    }
+
+    // The string enums Chrome hangs on its namespaces. Safari's lack them, and reading a
+    // member (`chrome.idle.IdleState.ACTIVE`) throws, at module scope as often as not.
+    // Chrome derives each key from the value: "allowlistedByPolicy" is
+    // ALLOWLISTED_BY_POLICY. Only a namespace that exists gets any.
+    var ENUMS = {
+      idle: { IdleState: ["active", "idle", "locked"] },
+      notifications: { TemplateType: ["basic", "image", "list", "progress"], PermissionLevel: ["granted", "denied"] },
+      power: { Level: ["system", "display"] },
+      tts: { EventType: ["start", "end", "word", "sentence", "marker", "interrupted", "cancelled", "error", "pause", "resume"], VoiceGender: ["male", "female"] },
+      downloads: {
+        State: ["in_progress", "interrupted", "complete"],
+        FilenameConflictAction: ["uniquify", "overwrite", "prompt"],
+        HttpMethod: ["GET", "POST"],
+        DangerType: ["file", "url", "content", "uncommon", "host", "unwanted", "safe", "accepted", "allowlistedByPolicy", "asyncScanning", "asyncLocalPasswordScanning", "passwordProtected", "blockedTooLarge", "sensitiveContentWarning", "sensitiveContentBlock", "deepScannedFailed", "deepScannedSafe", "deepScannedOpenedDangerous", "promptForScanning", "promptForLocalPasswordScanning", "accountCompromise", "blockedScanFailed", "forceSaveToGdrive"],
+        InterruptReason: ["FILE_FAILED", "FILE_ACCESS_DENIED", "FILE_NO_SPACE", "FILE_NAME_TOO_LONG", "FILE_TOO_LARGE", "FILE_VIRUS_INFECTED", "FILE_TRANSIENT_ERROR", "FILE_BLOCKED", "FILE_SECURITY_CHECK_FAILED", "FILE_TOO_SHORT", "FILE_HASH_MISMATCH", "FILE_SAME_AS_SOURCE", "NETWORK_FAILED", "NETWORK_TIMEOUT", "NETWORK_DISCONNECTED", "NETWORK_SERVER_DOWN", "NETWORK_INVALID_REQUEST", "SERVER_FAILED", "SERVER_NO_RANGE", "SERVER_BAD_CONTENT", "SERVER_UNAUTHORIZED", "SERVER_CERT_PROBLEM", "SERVER_FORBIDDEN", "SERVER_UNREACHABLE", "SERVER_CONTENT_LENGTH_MISMATCH", "SERVER_CROSS_ORIGIN_REDIRECT", "USER_CANCELED", "USER_SHUTDOWN", "CRASH"],
+      },
+      storage: { AccessLevel: ["TRUSTED_CONTEXTS", "TRUSTED_AND_UNTRUSTED_CONTEXTS"] },
+      scripting: { StyleOrigin: ["AUTHOR", "USER"] },
+      tabs: {
+        TabStatus: ["unloaded", "loading", "complete"], MutedInfoReason: ["user", "capture", "extension"],
+        ZoomSettingsMode: ["automatic", "manual", "disabled"], ZoomSettingsScope: ["per-origin", "per-tab"],
+        WindowType: ["normal", "popup", "panel", "app", "devtools"],
+      },
+      windows: {
+        WindowType: ["normal", "popup", "panel", "app", "devtools"],
+        WindowState: ["normal", "minimized", "maximized", "fullscreen", "locked-fullscreen"],
+        CreateType: ["normal", "popup", "panel"],
+      },
+      extension: { ViewType: ["tab", "popup"] },
+      privacy: { IPHandlingPolicy: ["default", "default_public_and_private_interfaces", "default_public_interface_only", "disable_non_proxied_udp"] },
+    };
+    for (var ens in ENUMS) {
+      for (var en in ENUMS[ens]) {
+        var members = {};
+        ENUMS[ens][en].forEach(function (v) { members[v.replace(/([a-z])([A-Z])/g, "$1_$2").replace(/-/g, "_").toUpperCase()] = v; });
+        try { setIfMissing(chrome[ens], en, members); } catch (e) {}
+      }
     }
 
     // Catch-all safety net: any documented chrome.* namespace NOT explicitly shimmed

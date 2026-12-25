@@ -969,6 +969,40 @@ function backgroundRegistersActionOnClicked(manifest: Manifest, extPath: string)
   return sawOnClicked;
 }
 
+/** The bundle's scripts. A local walk: stage.ts has one, but reaches back here through extract.ts. */
+function* scriptFiles(dir: string): Generator<string> {
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const e of entries) {
+    if (e.isDirectory()) { if (e.name !== "node_modules") yield* scriptFiles(join(dir, e.name)); }
+    else if (/\.m?js$/i.test(e.name)) yield join(dir, e.name);
+  }
+}
+
+/**
+ * The side-panel page of an extension that names it only in code,
+ * `chrome.sidePanel.setOptions({path: "panel/main.html"})`: the first literal path that
+ * exists in the bundle, and whether the toolbar button opens it
+ * (`setPanelBehavior({openPanelOnActionClick: true})`, `!0` once minified).
+ */
+function sidePanelFromScripts(extPath: string): { page: string; onActionClick: boolean } | null {
+  let page: string | undefined;
+  let onActionClick = false;
+  for (const file of scriptFiles(extPath)) {
+    let src: string;
+    try { src = readFileSync(file, "utf-8"); } catch { continue; }
+    if (!src.includes("sidePanel")) continue;
+    if (/\bopenPanelOnActionClick["']?\s*:\s*(?:true|!0)/.test(src)) onActionClick = true;
+    if (page) continue;
+    // A template literal counts up to its first substitution: `panel.html?tabId=${id}`.
+    for (const call of src.matchAll(/\bsidePanel\s*\??\.\s*setOptions\s*\(\s*\{([^{}]*)/g)) {
+      const path = /(?:^|[,\s])["']?path["']?\s*:\s*["'`](?:\.?\/)*([^"'`?#$]+\.html?)(?=["'`?#])/i.exec(call[1])?.[1];
+      if (path && existsSync(join(extPath, path))) { page = path; break; }
+    }
+  }
+  return page ? { page, onActionClick } : null;
+}
+
 /** Produce the Safari-ready manifest. Pure: does not write to disk. */
 export function transformManifest(
   m: Manifest,
@@ -1199,6 +1233,11 @@ export function transformManifest(
     delete out[wrongKey];
   }
   const action = (out[actionKey] as Manifest["action"]) ?? {};
+  // Declare a panel the extension only sets from code, so everything that reads the
+  // declaration (the popup wiring below, its sizing, the shim) treats the two alike.
+  const codedPanel = mv === 3 && !out.side_panel?.default_path && [...(m.permissions ?? []), ...(m.optional_permissions ?? [])].includes("sidePanel")
+    ? sidePanelFromScripts(extPath) : null;
+  if (codedPanel) out.side_panel = { ...out.side_panel, default_path: codedPanel.page };
   if (!action.default_popup) {
     // An extension whose UI is a Chrome side panel (chrome.sidePanel) has no Safari
     // equivalent; the shim emulates sidePanel.open() by toggling the panel page as
@@ -1215,7 +1254,10 @@ export function transformManifest(
     const declaredAction = (["action", "browser_action", "page_action"] as const).some(
       (k) => typeof m[k] === "object" && m[k] !== null,
     );
-    if (panelPath && existsSync(join(extPath, panelPath))) {
+    // A coded panel doesn't take the button from an onClicked handler, which Chrome runs
+    // unless the extension says the click opens the panel.
+    const clickIsCode = !!codedPanel && !codedPanel.onActionClick && backgroundRegistersActionOnClicked(out, extPath);
+    if (panelPath && !clickIsCode && existsSync(join(extPath, panelPath))) {
       action.default_popup = panelPath;
     } else if (declaredAction && !backgroundRegistersActionOnClicked(out, extPath)) {
       // Only guess a popup page when the toolbar button has no other behavior. If the
