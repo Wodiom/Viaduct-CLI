@@ -1692,19 +1692,24 @@ var __C2S_DEBUG__ = false;
   // working storage.sync, so the local mapping below then leaves sync alone.
   // __C2S_ICLOUD_SYNC__
 
-  // The shim keeps records of its own in storage.local, every one under a __c2s… or
-  // __viaduct… key: the installed version behind the onInstalled correction, the message
-  // relay's mailbox, the tabGroups/readingList/bookmarks emulations, DNR bookkeeping.
-  // Chrome would show the extension none of them, and a bundle iterating get(null) for a
-  // settings export, or reacting to any storage change, must not trip over them. So
-  // local.get(null) leaves them out, local.clear() leaves them in place (a wiped version
-  // record would turn the next spurious Safari reload into a fresh install and re-run
-  // first-run actions), and the extension's storage.onChanged listeners get "local"
-  // changes with them stripped, or no call when nothing else changed. The shim's own
-  // listeners are tagged with internalListener() and see everything, and its own reads
-  // of the whole area go through localGetAll(). Installed before storage.sync and the
-  // per-area onChanged are derived from local below, so both inherit it.
-  function isInternalKey(k) { return /^__(c2s|viaduct)/.test(k); }
+  // The shim keeps records of its own in the extension's storage, under __c2s… and
+  // __viaduct… keys: in local the installed version behind the onInstalled correction, the
+  // message relay's mailbox, the tabGroups/readingList/bookmarks emulations and DNR
+  // bookkeeping, in session the panel's open markers and session redirect rules. Chrome
+  // would show the extension none of them, and a bundle iterating get(null) for a settings
+  // export, or reacting to any storage change, must not trip over them. So get(null),
+  // getKeys() and getBytesInUse(null) leave them out, clear() leaves them in place (a wiped
+  // version record would turn the next spurious Safari reload into a fresh install and
+  // re-run first-run actions), and listeners on storage.onChanged and on each area's own
+  // onChanged get changes with them stripped, or no call when nothing else changed. The
+  // shim's own listeners are tagged with internalListener() and see everything, and its
+  // own reads of the whole area go through localGetAll(). A named read is never filtered.
+  // Installed before storage.sync and a missing per-area onChanged are derived from local
+  // below, so both inherit it.
+  // The panel page also writes the ChatGPT extension's own open-panel key, in every
+  // extension (see c2sMarkOpen), so that one is hidden with the rest.
+  function isInternalKey(k) { return /^__(c2s|viaduct)/.test(k) || k === "codexSidePanelOpenWindowIds"; }
+  function isUserKey(k) { return !isInternalKey(k); }
   function withoutInternalKeys(obj) {
     if (!obj || typeof obj !== "object") return obj;
     var out = {}, hidden = false;
@@ -1717,142 +1722,148 @@ var __C2S_DEBUG__ = false;
     for (var i = 0; i < c2sUnfilteredGets.length; i++) if (c2sUnfilteredGets[i][0] === area) return c2sUnfilteredGets[i][1].call(area, null, cb);
     return area.get(null, cb);
   }
-  function hideInternalStorageKeys(ns) {
-    try {
-      if (!ns || !ns.storage || !ns.storage.local) return;
-      var stg = mutableNamespace(ns, "storage") || ns.storage;
-      var area = mutableNamespace(stg, "local") || stg.local;
-      if (!area || typeof area.get !== "function") return;
-      for (var i = 0; i < c2sUnfilteredGets.length; i++) if (c2sUnfilteredGets[i][0] === area) return;
-      var nGet = area.get, nRemove = area.remove;
-      // Callback or Promise, whichever the caller used; an error reaches the callback
-      // with lastError set for its duration, like Chrome.
-      var settle = function (p, cb) {
-        if (!cb) return p;
-        p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (err) {
-          setLastErr({ message: (err && err.message) || String(err) });
-          try { cb(); } catch (e) {}
-          setLastErr(null);
-        });
+  // Returns the patched area, or null when there was nothing (more) to patch.
+  function hideInternalKeysIn(stg, areaKey) {
+    if (!stg[areaKey]) return null;
+    var area = mutableNamespace(stg, areaKey) || stg[areaKey];
+    if (!area || typeof area.get !== "function") return null;
+    for (var i = 0; i < c2sUnfilteredGets.length; i++) if (c2sUnfilteredGets[i][0] === area) return null;
+    var nGet = area.get, nRemove = area.remove, nGetKeys = area.getKeys, nBytes = area.getBytesInUse;
+    // Callback or Promise, whichever the caller used; an error reaches the callback
+    // with lastError set for its duration, like Chrome.
+    var settle = function (p, cb) {
+      if (!cb) return p;
+      p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (err) {
+        setLastErr({ message: (err && err.message) || String(err) });
+        try { cb(); } catch (e) {}
+        setLastErr(null);
+      });
+    };
+    // Ask the native area, taking whichever of the two forms it answers in.
+    var ask = function (fn, args) {
+      return new Promise(function (resolve, reject) {
+        var r = fn.apply(area, args.concat([function (v) {
+          var le = null; try { le = api.runtime && api.runtime.lastError; } catch (e) {}
+          if (le) reject(le); else resolve(v);
+        }]));
+        if (r && typeof r.then === "function") r.then(resolve, reject);
+      });
+    };
+    var userKeys = function () {
+      return (typeof nGetKeys === "function" ? ask(nGetKeys, []) : ask(nGet, [null]).then(function (all) { return Object.keys(all || {}); }))
+        .then(function (ks) { return ks.filter(isUserKey); });
+    };
+    // clear() is a read and then a remove, and Chrome runs one context's calls in the
+    // order they were made: in `clear(); set(defaults)` the set must not land between
+    // the two, where the remove would delete what it wrote. So while a clear is under
+    // way, every later call on the area waits here and runs, in order, once it is done.
+    var held = null;
+    var inOrder = function (run) {
+      if (!held) return run();
+      return new Promise(function (resolve, reject) {
+        held.push(function () { try { resolve(inOrder(run)); } catch (e) { reject(e); } });
+      });
+    };
+    var release = function () { var q = held; held = null; for (var i = 0; i < q.length; i++) q[i](); };
+    var ordered = function (orig) {
+      return function () {
+        if (!held) return orig.apply(area, arguments);
+        var a = [].slice.call(arguments);
+        if (typeof a[0] === "object") a[0] = cloneValue(a[0]);
+        var p = inOrder(function () { return orig.apply(area, a); });
+        return typeof a[a.length - 1] === "function" ? undefined : p;
       };
-      var readAll = function () {
-        return new Promise(function (resolve, reject) {
-          var done = false;
-          var ok = function (v) { if (!done) { done = true; resolve(v || {}); } };
-          try {
-            var r = nGet.call(area, null, function (v) {
-              var le = null; try { le = api.runtime && api.runtime.lastError; } catch (e) {}
-              if (le) { if (!done) { done = true; reject(le); } } else ok(v);
-            });
-            if (r && typeof r.then === "function") r.then(ok, function (e) { if (!done) { done = true; reject(e); } });
-          } catch (e) { reject(e); }
-        });
-      };
-      // clear() is a read and then a remove, and Chrome runs one context's calls in the
-      // order they were made: in `clear(); set(defaults)` the set must not land between
-      // the two, where the remove would delete what it wrote. So while a clear is under
-      // way, every later call on the area waits here and runs, in order, once it is done.
-      var held = null;
-      var inOrder = function (run) {
-        if (!held) return run();
-        return new Promise(function (resolve, reject) {
-          held.push(function () { try { resolve(inOrder(run)); } catch (e) { reject(e); } });
-        });
-      };
-      var release = function () { var q = held; held = null; for (var i = 0; i < q.length; i++) q[i](); };
-      var ordered = function (orig) {
-        return function () {
-          if (!held) return orig.apply(area, arguments);
-          var a = [].slice.call(arguments);
-          if (typeof a[0] === "object") a[0] = cloneValue(a[0]);
-          var p = inOrder(function () { return orig.apply(area, a); });
-          return typeof a[a.length - 1] === "function" ? undefined : p;
-        };
-      };
-      var get = function () {
+    };
+    // A call about the whole area answers from `whole`; one that names keys goes through.
+    var wholeArea = function (native, whole) {
+      return ordered(function () {
         var a = [].slice.call(arguments);
         var cb = typeof a[a.length - 1] === "function" ? a.pop() : null;
-        if (a.length && a[0] != null) { if (cb) a.push(cb); return nGet.apply(area, a); }
-        return settle(readAll().then(withoutInternalKeys), cb);
+        if (a.length && a[0] != null) return native.apply(area, arguments);
+        return settle(whole(), cb);
+      });
+    };
+    if (!installOverride(area, "get", wholeArea(nGet, function () { return ask(nGet, [null]).then(withoutInternalKeys); }))) return null;
+    c2sUnfilteredGets.push([area, nGet]);
+    if (typeof nGetKeys === "function") installOverride(area, "getKeys", wholeArea(nGetKeys, userKeys));
+    if (typeof nBytes === "function") {
+      installOverride(area, "getBytesInUse", wholeArea(nBytes, function () {
+        return userKeys().then(function (ks) { return ks.length ? ask(nBytes, [ks]) : 0; });
+      }));
+    }
+    if (typeof nRemove === "function") {
+      ["set", "remove"].forEach(function (name) {
+        if (typeof area[name] === "function") installOverride(area, name, ordered(area[name]));
+      });
+      var clearNow = function () {
+        held = [];
+        return userKeys().then(function (ks) { if (ks.length) return ask(nRemove, [ks]); })
+          .then(release, function (e) { release(); throw e; });
       };
-      if (!installOverride(area, "get", ordered(get))) return;
-      c2sUnfilteredGets.push([area, nGet]);
-      if (typeof nRemove === "function") {
-        ["set", "remove", "getBytesInUse"].forEach(function (name) {
-          if (typeof area[name] === "function") installOverride(area, name, ordered(area[name]));
-        });
-        var clearNow = function () {
-          held = [];
-          return readAll().then(function (all) {
-            var ks = [];
-            for (var k in all) if (!isInternalKey(k)) ks.push(k);
-            if (!ks.length) return;
-            return new Promise(function (resolve, reject) {
-              var done = false;
-              var fin = function () { if (!done) { done = true; resolve(); } };
-              try {
-                var r = nRemove.call(area, ks, function () {
-                  var le = null; try { le = api.runtime && api.runtime.lastError; } catch (e) {}
-                  if (le) { if (!done) { done = true; reject(le); } } else fin();
-                });
-                if (r && typeof r.then === "function") r.then(fin, function (e) { if (!done) { done = true; reject(e); } });
-              } catch (e) { reject(e); }
-            });
-          }).then(release, function (e) { release(); throw e; });
-        };
-        installOverride(area, "clear", function (cb) { return settle(inOrder(clearNow), typeof cb === "function" ? cb : null); });
-      }
-      var ev = stg.onChanged;
-      if (!ev || typeof ev.addListener !== "function") return;
-      var pairs = [];
-      var wrapperOf = function (fn) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === fn) return pairs[i][1]; return null; };
-      var ops = {
-        addListener: function (base, self, fn) {
-          if (typeof fn !== "function" || fn.__c2sInternal) return base.call(self, fn);
-          var w = wrapperOf(fn);
-          if (!w) {
-            w = function (changes, areaName) {
-              if (areaName === "local" && changes) {
-                changes = withoutInternalKeys(changes);
-                for (var k in changes) return fn.call(this, changes, areaName);
-                return;
-              }
-              return fn.apply(this, arguments);
-            };
-            pairs.push([fn, w]);
-          }
+      installOverride(area, "clear", function (cb) { return settle(inOrder(clearNow), typeof cb === "function" ? cb : null); });
+    }
+    hideInternalChanges(area, function () { return true; });
+    return area;
+  }
+  // Strip internal keys from what owner.onChanged reports for the areas `applies` names.
+  function hideInternalChanges(owner, applies) {
+    var ev = owner.onChanged;
+    if (!ev || typeof ev.addListener !== "function") return;
+    var pairs = [];
+    var wrapperOf = function (fn) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === fn) return pairs[i][1]; return null; };
+    var ops = {
+      addListener: function (base, self, fn) {
+        if (typeof fn !== "function" || fn.__c2sInternal) return base.call(self, fn);
+        var w = wrapperOf(fn);
+        if (!w) {
+          w = function (changes, areaName) {
+            if (!changes || !applies(areaName)) return fn.apply(this, arguments);
+            var a = [].slice.call(arguments);
+            a[0] = withoutInternalKeys(changes);
+            for (var k in a[0]) return fn.apply(this, a);
+          };
+          pairs.push([fn, w]);
+        }
+        return base.call(self, w);
+      },
+      removeListener: function (base, self, fn) {
+        for (var i = 0; i < pairs.length; i++) {
+          if (pairs[i][0] !== fn) continue;
+          var w = pairs[i][1];
+          pairs.splice(i, 1);
           return base.call(self, w);
-        },
-        removeListener: function (base, self, fn) {
-          for (var i = 0; i < pairs.length; i++) {
-            if (pairs[i][0] !== fn) continue;
-            var w = pairs[i][1];
-            pairs.splice(i, 1);
-            return base.call(self, w);
-          }
-          return base.call(self, fn);
-        },
-        hasListener: function (base, self, fn) { return base.call(self, wrapperOf(fn) || fn); },
-      };
-      // On the event instance, and, for the fresh wrapper WebKit may hand out on a later
-      // read of storage.onChanged, on the shared event prototype, acting only when `this`
-      // is storage.onChanged (the same two-level patch as the onConnect wrap).
-      Object.keys(ops).forEach(function (name) {
-        var base = ev[name];
-        if (typeof base === "function") installOverride(ev, name, function (fn) { return ops[name](base, ev, fn); });
+        }
+        return base.call(self, fn);
+      },
+      hasListener: function (base, self, fn) { return base.call(self, wrapperOf(fn) || fn); },
+    };
+    // On the event instance, and, for the fresh wrapper WebKit may hand out on a later
+    // read of onChanged, on the shared event prototype, acting only when `this` is that
+    // event (the same two-level patch as the onConnect wrap).
+    Object.keys(ops).forEach(function (name) {
+      var base = ev[name];
+      if (typeof base === "function") installOverride(ev, name, function (fn) { return ops[name](base, ev, fn); });
+    });
+    var proto = Object.getPrototypeOf(ev);
+    while (proto && !Object.prototype.hasOwnProperty.call(proto, "addListener")) proto = Object.getPrototypeOf(proto);
+    if (!proto || proto === Object.prototype) return;
+    Object.keys(ops).forEach(function (name) {
+      var pbase = proto[name];
+      if (typeof pbase !== "function") return;
+      installOverride(proto, name, function (fn) {
+        var live = false;
+        try { live = this !== ev && this === owner.onChanged; } catch (e) {}
+        return live ? ops[name](pbase, this, fn) : pbase.apply(this, arguments);
       });
-      var proto = Object.getPrototypeOf(ev);
-      while (proto && !Object.prototype.hasOwnProperty.call(proto, "addListener")) proto = Object.getPrototypeOf(proto);
-      if (!proto || proto === Object.prototype) return;
-      Object.keys(ops).forEach(function (name) {
-        var pbase = proto[name];
-        if (typeof pbase !== "function") return;
-        installOverride(proto, name, function (fn) {
-          var live = false;
-          try { live = this !== ev && this === stg.onChanged; } catch (e) {}
-          return live ? ops[name](pbase, this, fn) : pbase.apply(this, arguments);
-        });
-      });
+    });
+  }
+  function hideInternalStorageKeys(ns) {
+    try {
+      if (!ns || !ns.storage) return;
+      var stg = mutableNamespace(ns, "storage") || ns.storage;
+      if (!hideInternalKeysIn(stg, "local")) return;
+      try { hideInternalKeysIn(stg, "session"); } catch (e) {}
+      hideInternalChanges(stg, function (areaName) { return areaName === "local" || areaName === "session"; });
     } catch (e) {}
   }
   hideInternalStorageKeys(api);
@@ -2079,7 +2090,7 @@ var __C2S_DEBUG__ = false;
     };
     try {
       if (chrome.storage && chrome.storage.onChanged && chrome.storage.onChanged.addListener) {
-        chrome.storage.onChanged.addListener(function (changes, area) {
+        chrome.storage.onChanged.addListener(internalListener(function (changes, area) {
           try {
             if (area !== "session" || !changes || !changes[C2S_PANEL_WID_KEY]) return;
             var nv = changes[C2S_PANEL_WID_KEY].newValue;
@@ -2088,7 +2099,7 @@ var __C2S_DEBUG__ = false;
             // focus loss; clearing here would force the wait-for-listener race again).
             if (typeof nv === "number") c2sEmitPanel(nv, true);
           } catch (e) {}
-        });
+        }));
       }
     } catch (e) {}
     // The marker may have been written while this bg was asleep (no onChanged then), so
@@ -5054,6 +5065,7 @@ var __C2S_DEBUG__ = false;
         setAccessLevel: function (o, cb) { return dual(undefined, cb); },
         onChanged: sessOnChanged || event(),
       });
+      try { hideInternalKeysIn(stg, "session"); } catch (e) {}
     }
     // Safari (16.4+) SHIPS chrome.storage.session, but WITHOUT setAccessLevel — that's
     // a Chrome-MV3-only API (it controls content-script visibility of session storage).
@@ -8657,7 +8669,8 @@ var __C2S_DEBUG__ = false;
         }
         if (nat.clear) {
           installOverride(area, "clear", function (cb) {
-            mirror = {}; saveMirror();
+            for (var k in mirror) if (isUserKey(k)) delete mirror[k];
+            saveMirror();
             return nat.clear(typeof cb === "function" ? cb : undefined);
           });
         }
