@@ -631,6 +631,9 @@ export function convertServiceWorkerToBackgroundPage(
   // --no-shim conversions have no shim file; don't reference a missing script.
   const shimTag = existsSync(join(dir, SHIM_FILENAME)) ? `<script src="${SHIM_FILENAME}"></script>\n` : "";
 
+  // Staged by wireActionClickBridge when there is no shim to record the click listeners.
+  const clickTag = existsSync(join(dir, ACTION_BACKGROUND_JS)) ? `<script src="${ACTION_BACKGROUND_JS}"></script>\n` : "";
+
   // importScripts() is undefined in a module background page, so the first call
   // throws and aborts SW evaluation BEFORE its onConnect/onMessage listeners
   // register (→ popup's runtime.connect() gets "No onConnect listeners found").
@@ -721,7 +724,7 @@ export function convertServiceWorkerToBackgroundPage(
   const html = `<!DOCTYPE html>
 <meta charset="utf-8">
 <title>${title} background</title>
-${lifecycleTag}${polyTag}${shimTag}${idPolyTag}${importTags}${swScriptTag}
+${lifecycleTag}${polyTag}${shimTag}${clickTag}${idPolyTag}${importTags}${swScriptTag}
 ${chunkTags}`;
   writeFileSync(join(dir, BACKGROUND_PAGE_FILENAME), html, "utf-8");
   // MV3 (Safari) rejects persistent background: "A manifest_version >= 3 must be non-persistent."
@@ -732,6 +735,8 @@ ${chunkTags}`;
 /** Synthetic-popup filenames for the action-click bridge (see wireActionClickBridge). */
 const ACTION_BRIDGE_HTML = "__viaduct-action.html";
 const ACTION_BRIDGE_JS = "__viaduct-action.js";
+/** Records the click listeners in a background that loads no shim to do it. */
+const ACTION_BACKGROUND_JS = "__viaduct-action-background.js";
 
 function actionSlot(manifest: Manifest): "action" | "browser_action" | "page_action" {
   if (manifest.action) return "action";
@@ -805,6 +810,14 @@ export function wireActionClickBridge(dir: string, manifest: Manifest): boolean 
 `;
   writeFileSync(join(dir, ACTION_BRIDGE_HTML), html, "utf-8");
   writeFileSync(join(dir, ACTION_BRIDGE_JS), js, "utf-8");
+  // The popup calls __viaductFireClick on the background, which the shim defines. A
+  // background.scripts list never gets the shim, and with --no-shim nothing does.
+  const background = manifest.background;
+  const scripts = !background?.service_worker && Array.isArray(background?.scripts) ? background.scripts : null;
+  if (scripts || !existsSync(join(dir, SHIM_FILENAME))) {
+    copyFileSync(join(TEMPLATE_DIR, ACTION_BACKGROUND_JS), join(dir, ACTION_BACKGROUND_JS));
+    scripts?.unshift(ACTION_BACKGROUND_JS);
+  }
   manifest[slot] = { ...(current ?? {}), default_popup: ACTION_BRIDGE_HTML };
   return true;
 }
