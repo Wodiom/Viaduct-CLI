@@ -1,7 +1,7 @@
 import { readdirSync, existsSync, readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir, homedir } from "node:os";
-import { join, basename, dirname } from "node:path";
+import { join, basename, dirname, relative } from "node:path";
 import { run, runKillable, removeOnExit, moveBundle, info, warn, type RunResult } from "../util.js";
 import { readProjectFile, writeProjectFile, editSettingsBlocks, getSetting, setSetting, isExtensionBlock } from "./xcproj.js";
 import { SYNC_DISPATCH_SWIFT, syncHandlerSwift } from "./icloud-sync.js";
@@ -44,8 +44,8 @@ export interface PackageOptions {
   copyResources: boolean;
 }
 
-/** Run the Apple packager. Returns path to the generated .xcodeproj, or null. */
-export function runPackager(opts: PackageOptions): string | null {
+/** Run the Apple packager. Resolves with the path of the generated .xcodeproj, or null. */
+export async function runPackager(opts: PackageOptions): Promise<string | null> {
   const args = [
     "safari-web-extension-packager",
     opts.stagedDir,
@@ -65,7 +65,7 @@ export function runPackager(opts: PackageOptions): string | null {
   else if (opts.platforms === "ios") args.push("--ios-only");
 
   info(`xcrun ${args.join(" ")}`);
-  const res = run("xcrun", args);
+  const res = await runKillable("xcrun", args);
   if (res.code !== 0) {
     warn(`packager stderr:\n${res.stderr.trim()}`);
     return null;
@@ -76,7 +76,8 @@ export function runPackager(opts: PackageOptions): string | null {
   // be the one patched.
   const expected = join(opts.outputDir, opts.appName, `${opts.appName}.xcodeproj`);
   if (existsSync(expected)) return expected;
-  const projects = findFiles(opts.outputDir, (n) => n.endsWith(".xcodeproj"), 4);
+  const projects = findFiles(opts.outputDir, (n) => n.endsWith(".xcodeproj"), 4)
+    .filter((p) => !/^\.[^/]+\.previous\//.test(relative(opts.outputDir, p)));
   // Prefer the project we just generated; a stale .xcodeproj from a prior run in a
   // reused outputDir can otherwise be picked (readdir order is not guaranteed).
   return projects.find((p) => sameName(basename(p), `${opts.appName}.xcodeproj`)) ?? projects[0] ?? null;

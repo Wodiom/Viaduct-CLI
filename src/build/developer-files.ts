@@ -374,23 +374,58 @@ export function ensureNativeHooks(xcodeproj: string, handlerPath: string): strin
 
 // ── carrying the previous project over ───────────────────────────────────────
 
+interface ProjectRecord {
+  version: number;
+  /** projectSources() of the run that made the project; empty in a version 1 record. */
+  sources: string[];
+  /** rel path → sha256 of every file viaduct generated. */
+  files: Record<string, string>;
+}
+
 export interface PreviousProject {
   outputDir: string;
+  /** Where the new project goes. */
   projectDir: string;
   asideDir: string;
-  /** rel path → sha256 of every file viaduct generated last time; null for a project made before the record existed. */
-  record: Record<string, string> | null;
+  /** The app name the previous project was made with. */
+  appName: string;
+  /** What viaduct generated last time; null for a project made before the record existed. */
+  record: ProjectRecord | null;
+  /** projectSources() of this run. */
+  sources: string[];
   settled: boolean;
 }
 
+/**
+ * What says two runs convert the same extension even when its name changed: the input
+ * path (hashed, the record sits in a project people commit) and its Chrome id.
+ */
+export function projectSources(input: string, chromeId: string | null | undefined): string[] {
+  const path = `path:${createHash("sha256").update(input).digest("hex")}`;
+  return chromeId ? [path, `id:${chromeId}`] : [path];
+}
+
+const nfc = (s: string) => s.normalize("NFC");
 const asideName = (appName: string) => `.${appName}.previous`;
+
+/**
+ * The name `name` has in `dir`, or null when nothing is there. It can differ from the
+ * one asked for: the packager writes names decomposed, and on the usual case-insensitive
+ * volume "Myext" finds what an earlier run wrote as "MyExt".
+ */
+function onDisk(dir: string, name: string): string | null {
+  if (!existsSync(join(dir, name))) return null;
+  const names = readdirSync(dir);
+  const want = nfc(name);
+  return names.find((n) => nfc(n) === want) ?? names.find((n) => nfc(n).toLowerCase() === want.toLowerCase()) ?? name;
+}
 
 function stamp(): string {
   return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
-/** Files under `root` as posix relative paths. The .xcodeproj bundle and Finder litter are left out. */
-function listFiles(root: string): string[] {
+/** Files under `root` as posix relative paths. Finder litter and `bundle`, the generated .xcodeproj, are left out. */
+function listFiles(root: string, bundle?: string): string[] {
   const out: string[] = [];
   const walk = (dir: string, rel: string) => {
     let entries;
@@ -402,7 +437,7 @@ function listFiles(root: string): string[] {
     for (const e of entries) {
       if (e.name === ".DS_Store") continue;
       const r = rel ? `${rel}/${e.name}` : e.name;
-      if (!rel && (e.name === RECORD_FILE || e.name.endsWith(".xcodeproj"))) continue;
+      if (!rel && (e.name === RECORD_FILE || (bundle !== undefined && nfc(e.name) === nfc(bundle)))) continue;
       if (e.isDirectory()) walk(join(dir, e.name), r);
       else out.push(r);
     }
@@ -427,10 +462,11 @@ function moveInto(src: string, dest: string): void {
   renameSync(src, dest);
 }
 
-function readRecord(projectDir: string): Record<string, string> | null {
+function readRecord(projectDir: string): ProjectRecord | null {
   try {
-    const doc = JSON.parse(readFileSync(join(projectDir, RECORD_FILE), "utf-8")) as { files?: Record<string, string> };
-    return doc.files && typeof doc.files === "object" ? doc.files : null;
+    const doc = JSON.parse(readFileSync(join(projectDir, RECORD_FILE), "utf-8")) as { viaduct?: number; sources?: unknown; files?: Record<string, string> };
+    if (!doc.files || typeof doc.files !== "object") return null;
+    return { version: doc.viaduct ?? 1, sources: Array.isArray(doc.sources) ? doc.sources : [], files: doc.files };
   } catch {
     return null;
   }
@@ -441,27 +477,46 @@ function projectFileRel(xcodeproj: string): string | null {
   return file ? `${basename(xcodeproj)}/${basename(file.path)}` : null;
 }
 
-function writeRecord(projectDir: string, xcodeproj: string, developer: Set<string>): void {
+/**
+ * Record what viaduct generated. `generated` is the project's file list from before
+ * any developer file came back into it: subtracting them from a later listing misses
+ * the ones readdir spells differently, and a developer file on the record is deleted
+ * by the next run as viaduct's own.
+ */
+function writeRecord(projectDir: string, xcodeproj: string, generated: string[], sources: string[]): void {
   const files: Record<string, string> = {};
-  for (const rel of listFiles(projectDir)) {
-    if (developer.has(rel) || basename(rel) === HOOKS_FILE) continue;
+  for (const rel of generated) {
+    if (basename(rel) === HOOKS_FILE) continue;
     const h = hashFile(join(projectDir, rel));
     if (h) files[rel] = h;
   }
   const pf = projectFileRel(xcodeproj);
   const ph = pf && hashFile(join(projectDir, pf));
   if (pf && ph) files[pf] = ph;
-  writeFileSync(join(projectDir, RECORD_FILE), JSON.stringify({ viaduct: 1, files }, null, 2) + "\n", "utf-8");
+  writeFileSync(join(projectDir, RECORD_FILE), JSON.stringify({ viaduct: 2, sources, files }, null, 2) + "\n", "utf-8");
 }
 
 // What a run leaves in its output directory, besides the project.
 const OUTPUT_MARKERS = new Set(["staged_extension", "CONVERSION_REPORT.md", "SAFARI_LOAD_INSTRUCTIONS.md", BACKUP_DIR]);
 
+const ASIDE_RE = /^\..+\.previous$/;
+
+/** A directory an Xcode project lives in, or the .xcodeproj itself: a developer may have written files there. */
+function holdsProject(dir: string): boolean {
+  if (dir.endsWith(".xcodeproj") || existsSync(join(dir, RECORD_FILE))) return true;
+  try {
+    return readdirSync(dir).some((n) => n.endsWith(".xcodeproj"));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * `--clean` empties the output directory but leaves the project, which the packager
  * replaces anyway and whose developer files the run carries over, plus the backups.
  * Names are compared in NFC: the packager writes the project dir decomposed (NFD),
- * and an NFC-only compare deleted it, developer files and all.
+ * and an NFC-only compare deleted it, developer files and all. A project under any
+ * other name stays too: after a rename it is the one holding the developer's files.
  *
  * Returns why it refused, or null once done. A blank or mistyped -o resolves to the
  * current directory or somewhere like the home folder, so it never cleans the home
@@ -470,13 +525,10 @@ const OUTPUT_MARKERS = new Set(["staged_extension", "CONVERSION_REPORT.md", "SAF
  * when it is a previous run's output (`cd App_Safari && viaduct ../ext -o . --clean`).
  */
 export function cleanOutputDir(outputDir: string, appName: string): string | null {
-  const app = appName.normalize("NFC");
-  const aside = asideName(appName).normalize("NFC");
+  const app = nfc(appName);
   const names = readdirSync(outputDir);
-  const doomed = names.filter((name) => {
-    const n = name.normalize("NFC");
-    return n !== app && n !== aside && n !== BACKUP_DIR;
-  });
+  const others = names.filter((name) => nfc(name) !== app && name !== BACKUP_DIR && (ASIDE_RE.test(name) || holdsProject(join(outputDir, name))));
+  const doomed = names.filter((name) => nfc(name) !== app && name !== BACKUP_DIR && !others.includes(name));
   if (doomed.length === 0) return null;
 
   const real = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
@@ -489,39 +541,72 @@ export function cleanOutputDir(outputDir: string, appName: string): string | nul
   if (dir !== cwd && contains(cwd)) return refuse("it holds the current directory.");
 
   const isOutput = names.some((name) => {
-    const n = name.normalize("NFC");
-    if (OUTPUT_MARKERS.has(n) || n === aside) return true;
-    return n === app && (existsSync(join(outputDir, name, RECORD_FILE)) || existsSync(join(outputDir, name, `${appName}.xcodeproj`)));
+    if (OUTPUT_MARKERS.has(name) || nfc(name) === nfc(asideName(appName)) || existsSync(join(outputDir, name, RECORD_FILE))) return true;
+    return nfc(name) === app && existsSync(join(outputDir, name, `${appName}.xcodeproj`));
   });
   if (!isOutput) {
     return refuse(`nothing in it comes from a viaduct run (no staged_extension/, CONVERSION_REPORT.md or ${appName}/ Xcode project), so --clean would delete files that aren't viaduct's.`);
   }
   for (const name of doomed) rmSync(join(outputDir, name), { recursive: true, force: true });
+  if (others.length > 0) info(`--clean kept ${others.map((name) => `${name}/`).join(", ")}: an Xcode project may hold files of yours. Delete it yourself if you don't need it.`);
   return null;
 }
 
 /**
- * Move the project an earlier run left in `<outputDir>/<appName>` out of the
- * packager's way. Returns null when there is none.
+ * The project this extension had under another name, when a finished run made it: its
+ * record names a source this run shares. Two extensions converted into one directory
+ * share none, and each keeps its own project.
  */
-export function setAsidePreviousProject(outputDir: string, appName: string): PreviousProject | null {
+function renamedProject(outputDir: string, sources: string[], accept: (name: string) => boolean): string | null {
+  const same = readdirSync(outputDir).filter((name) => {
+    if (!accept(name) || (!ASIDE_RE.test(name) && existsSync(join(outputDir, asideName(name))))) return false;
+    return readRecord(join(outputDir, name))?.sources.some((s) => sources.includes(s)) ?? false;
+  });
+  return same.length === 1 ? same[0] : null;
+}
+
+/**
+ * Move the project an earlier run left out of the packager's way: the one in
+ * `<outputDir>/<appName>`, or the one this extension had before its name changed.
+ * Returns null when there is none.
+ */
+export function setAsidePreviousProject(outputDir: string, appName: string, sources: string[] = []): PreviousProject | null {
+  if (!existsSync(outputDir)) return null;
   const projectDir = join(outputDir, appName);
-  const asideDir = join(outputDir, asideName(appName));
-  if (existsSync(asideDir)) {
+  let current = onDisk(outputDir, appName);
+  let aside = onDisk(outputDir, asideName(appName));
+  if (!aside && !current) {
+    const renamed = renamedProject(outputDir, sources, () => true);
+    if (!renamed) {
+      const others = readdirSync(outputDir).filter((name) => name !== BACKUP_DIR && holdsProject(join(outputDir, name)));
+      if (others.length > 0) {
+        warn(`${outputDir} also holds ${others.map((name) => `${name}/`).join(", ")}, not known to be this extension's project; nothing in it goes into ${appName}/. If the extension was renamed, move your files over yourself.`);
+      }
+      return null;
+    }
+    if (ASIDE_RE.test(renamed)) aside = renamed;
+    else current = renamed;
+  } else if (!aside && !existsSync(join(projectDir, RECORD_FILE))) {
+    // No record: either the project is older than records, or a run stopped before it
+    // finished. When that run was renaming the app, the project it had set aside is
+    // still here under the old name and holds the developer's files.
+    aside = renamedProject(outputDir, sources, (name) => ASIDE_RE.test(name));
+  }
+  if (!aside && !current) return null;
+  const oldName = nfc(aside ? aside.slice(1, -".previous".length) : current!);
+  const asideDir = join(outputDir, aside ?? asideName(oldName));
+  if (oldName !== nfc(appName)) info(`This extension's project was ${oldName}/; your files in it move to ${appName}/`);
+  if (!aside) {
+    renameSync(join(outputDir, current!), asideDir);
+  } else if (current) {
     // A run stopped between the packager and carrying files over: the set-aside
     // project still holds the developer's files, and what sits in projectDir was
     // generated by that run. Keep both, the latter as a backup.
-    if (existsSync(projectDir)) {
-      const saved = join(outputDir, BACKUP_DIR, stamp(), appName);
-      moveInto(projectDir, saved);
-      warn(`An earlier run stopped before it finished; the project it left is saved in ${saved}`);
-    }
-  } else if (existsSync(projectDir)) {
-    renameSync(projectDir, asideDir);
-  } else {
-    return null;
+    const saved = join(outputDir, BACKUP_DIR, stamp(), current);
+    moveInto(join(outputDir, current), saved);
+    warn(`An earlier run stopped before it finished; the project it left is saved in ${saved}`);
   }
-  return { outputDir, projectDir, asideDir, record: readRecord(asideDir), settled: false };
+  return { outputDir, projectDir, asideDir, appName: oldName, record: readRecord(asideDir), sources, settled: false };
 }
 
 /** True when the previous project had a hooks file, so the new one must call it. */
@@ -533,6 +618,22 @@ export function hadNativeHooks(prev: PreviousProject | null): boolean {
 // staged extension, never the developer's. Only consulted without a record.
 const COPIED_RESOURCES = /^[^/]*Extension\)?\/Resources\//;
 
+/**
+ * Maps a folder or target name of the previous project to its name in the new one.
+ * The packager names both after the app ("MyExt", "MyExt Extension", "MyExt (iOS)"), so
+ * a renamed app has its counterparts under the new name. `present` is what the new
+ * project has; a name without a counterpart there is returned as it is.
+ */
+function renamer(from: string, to: string, present: Iterable<string>): (name: string) => string {
+  if (from === to) return (name) => name;
+  const byName = new Map([...present].map((n) => [nfc(n), n]));
+  return (name) => {
+    const n = nfc(name);
+    if (n !== from && !n.startsWith(`${from} `)) return name;
+    return byName.get(to + n.slice(from.length)) ?? name;
+  };
+}
+
 export interface CarryOver {
   kept: { rel: string; memberships: Membership[] | null; lostTargets: boolean }[];
   backedUp: { rel: string; to: string }[];
@@ -543,26 +644,34 @@ export interface CarryOver {
  * viaduct has written everything it writes. Records what viaduct generated, so the
  * next run can tell the two apart, and prints what was kept and what was saved.
  */
-export function finishProject(prev: PreviousProject | null, xcodeproj: string): CarryOver {
+export function finishProject(prev: PreviousProject | null, xcodeproj: string, sources: string[] = prev?.sources ?? []): CarryOver {
   const projectDir = dirname(xcodeproj);
   const result: CarryOver = { kept: [], backedUp: [] };
+  const newFiles = listFiles(projectDir, basename(xcodeproj));
   if (!prev) {
-    writeRecord(projectDir, xcodeproj, new Set());
+    writeRecord(projectDir, xcodeproj, newFiles, sources);
     announceHooks(projectDir, false);
     return result;
   }
   const old = prev.asideDir;
-  const newFiles = listFiles(projectDir);
   const newSet = new Set(newFiles);
   const newDirs = new Set<string>();
   for (const rel of newFiles) for (let d = dirname(rel); d !== "."; d = dirname(d)) newDirs.add(d);
-  const oldFiles = listFiles(old);
-  const record = prev.record;
-  const generated = (rel: string) => basename(rel) !== HOOKS_FILE && (record ? rel in record : newSet.has(rel) || COPIED_RESOURCES.test(rel));
+  const bundle = `${prev.appName}.xcodeproj`;
+  const oldFiles = listFiles(old, bundle);
+  const record = prev.record?.files;
+  const appName = nfc(basename(projectDir));
+  const renameTop = renamer(prev.appName, appName, new Set(newFiles.map((rel) => rel.split("/", 1)[0])));
+  // Where a file of the previous project belongs in the new one.
+  const inNew = (rel: string) => {
+    const slash = rel.indexOf("/");
+    return slash < 0 ? rel : renameTop(rel.slice(0, slash)) + rel.slice(slash);
+  };
+  const generated = (rel: string) => basename(rel) !== HOOKS_FILE && (record ? rel in record : newSet.has(inNew(rel)) || COPIED_RESOURCES.test(rel));
   const developer = oldFiles.filter((rel) => !generated(rel));
   const developerSet = new Set(developer);
   // Read before any backup moves the old project file away.
-  const oldProj = join(old, basename(xcodeproj));
+  const oldProj = join(old, bundle);
   const oldModel = existsSync(oldProj) ? readProjectModel(oldProj) : null;
 
   let backupRoot: string | null = null;
@@ -574,28 +683,32 @@ export function finishProject(prev: PreviousProject | null, xcodeproj: string): 
   };
 
   // A generated file the developer edited is regenerated all the same; save the edit.
-  const pf = projectFileRel(xcodeproj);
+  const pf = existsSync(oldProj) ? projectFileRel(oldProj) : null;
   if (record) {
+    // A version 1 record could list the developer's own Swift after a run that only
+    // changed the case of the app's name. The files the packager writes keep their
+    // names between runs, so one with no namesake in the new project is saved.
+    const names = prev.record!.version < 2 ? new Set(newFiles.map((rel) => basename(rel))) : null;
     for (const [rel, hash] of Object.entries(record)) {
       const was = hashFile(join(old, rel));
-      if (was === null || was === hash) continue;
-      if (rel !== pf && newSet.has(rel) && hashFile(join(projectDir, rel)) === was) continue;
+      if (was === null) continue;
+      if (was === hash && !(names && rel.endsWith(".swift") && !names.has(basename(rel)))) continue;
+      if (rel !== pf && newSet.has(inNew(rel)) && hashFile(join(projectDir, inNew(rel))) === was) continue;
       backup(rel);
     }
   } else {
     // No record: the project predates it. Edits to its Swift (the old docs said to
     // put native code in SafariWebExtensionHandler.swift) are the ones worth saving.
     for (const rel of oldFiles) {
-      if (!rel.endsWith(".swift") || !newSet.has(rel) || developerSet.has(rel)) continue;
-      if (hashFile(join(old, rel)) !== hashFile(join(projectDir, rel))) backup(rel);
+      if (!rel.endsWith(".swift") || !newSet.has(inNew(rel)) || developerSet.has(rel)) continue;
+      if (hashFile(join(old, rel)) !== hashFile(join(projectDir, inNew(rel)))) backup(rel);
     }
   }
   // Schemes, breakpoints and the rest of Xcode's state in the old .xcodeproj point
   // at target ids the new project doesn't share: saved, not carried over.
-  const bundle = basename(xcodeproj);
   for (const inner of listFiles(join(old, bundle))) {
     const rel = `${bundle}/${inner}`;
-    if (rel === pf) continue;
+    if (rel === pf && inner === basename(projectFileRel(xcodeproj) ?? "")) continue;
     const was = hashFile(join(old, rel));
     if (was !== null && was !== hashFile(join(xcodeproj, inner))) backup(rel);
   }
@@ -620,10 +733,11 @@ export function finishProject(prev: PreviousProject | null, xcodeproj: string): 
     }
   }
 
-  const moved: string[] = [];
+  // Old path → path in the new project.
+  const moved = new Map<string, string>();
   for (const rel of developer) {
     if (!developerSet.has(rel)) continue;
-    const dest = join(projectDir, rel);
+    const dest = join(projectDir, inNew(rel));
     const there = hashFile(dest);
     if (there !== null || existsSync(dest)) {
       // viaduct now generates a file by this name. Its copy wins; the developer's is saved.
@@ -631,15 +745,17 @@ export function finishProject(prev: PreviousProject | null, xcodeproj: string): 
       continue;
     }
     moveInto(join(old, rel), dest);
-    moved.push(rel);
+    moved.set(rel, inNew(rel));
   }
-  const movedSet = new Set(moved);
 
   // Re-add the developer's files to the targets they were in.
   const newModel = readProjectModel(xcodeproj);
   const newRefs = new Set(newModel?.refs.map((r) => r.rel) ?? []);
-  const owned = (rel: string) => movedSet.has(rel) || (moved.some((m) => m.startsWith(rel + "/")) && !oldFiles.some((f) => f.startsWith(rel + "/") && !developerSet.has(f)));
-  const wanted = (oldModel?.refs ?? []).filter((r) => !newRefs.has(r.rel) && owned(r.rel));
+  const owned = (rel: string) => moved.has(rel) || ([...moved.keys()].some((m) => m.startsWith(rel + "/")) && !oldFiles.some((f) => f.startsWith(rel + "/") && !developerSet.has(f)));
+  const renameTarget = renamer(prev.appName, appName, newModel?.targets.keys() ?? []);
+  const wanted = (oldModel?.refs ?? [])
+    .filter((r) => !newRefs.has(inNew(r.rel)) && owned(r.rel))
+    .map((r) => ({ ...r, rel: inNew(r.rel), memberships: r.memberships.map((m) => ({ ...m, target: renameTarget(m.target) })) }));
   const registered = registerFiles(xcodeproj, wanted);
   const covered = new Set<string>();
   for (const r of wanted) {
@@ -650,7 +766,7 @@ export function finishProject(prev: PreviousProject | null, xcodeproj: string): 
   }
   // Files no reference covers, reported by the outermost folder the new project lacks.
   const reported = new Set<string>();
-  for (const rel of moved) {
+  for (const rel of moved.values()) {
     if ([...covered].some((c) => rel === c || rel.startsWith(c + "/"))) continue;
     let top = rel;
     for (let d = dirname(rel); d !== "." && !newDirs.has(d); d = dirname(d)) top = d + "/";
@@ -659,7 +775,7 @@ export function finishProject(prev: PreviousProject | null, xcodeproj: string): 
     result.kept.push({ rel: top, memberships: null, lostTargets: false });
   }
 
-  writeRecord(projectDir, xcodeproj, new Set([...moved, ...placed]));
+  writeRecord(projectDir, xcodeproj, newFiles, sources);
   rmSync(old, { recursive: true, force: true });
   prev.settled = true;
   report(result, projectDir);
@@ -705,21 +821,21 @@ function announceHooks(projectDir: string, carried: boolean): void {
 
 /**
  * For a run that stops after the project was set aside (packager failure, an
- * exception, a cancel): finish carrying files over when the new project exists,
- * otherwise put the previous project back.
+ * exception, a cancel): finish carrying files over into `xcodeproj`, the project the
+ * packager completed, or put the previous project back when it completed none. What a
+ * packager stopped halfway wrote is no project to carry files into.
  */
-export function settlePreviousProject(prev: PreviousProject | null): void {
+export function settlePreviousProject(prev: PreviousProject | null, xcodeproj?: string): void {
   if (!prev || prev.settled || !existsSync(prev.asideDir)) return;
-  const proj = existsSync(prev.projectDir) ? readdirSync(prev.projectDir).find((name) => name.endsWith(".xcodeproj")) : undefined;
-  if (proj) {
+  if (xcodeproj) {
     try {
-      finishProject(prev, join(prev.projectDir, proj));
+      finishProject(prev, xcodeproj);
     } catch {
       warn(`Your previous project is in ${prev.asideDir}; the next run into this directory carries its files over.`);
     }
     return;
   }
   rmSync(prev.projectDir, { recursive: true, force: true });
-  renameSync(prev.asideDir, prev.projectDir);
+  renameSync(prev.asideDir, join(prev.outputDir, prev.appName));
   prev.settled = true;
 }
