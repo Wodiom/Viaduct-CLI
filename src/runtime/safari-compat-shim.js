@@ -1424,14 +1424,17 @@ var __C2S_DEBUG__ = false;
   // needs "the active tab" then throws "No active tab" and the chat/agent dies.
   // Wrap tabs.query: if an active-tab query comes back empty, retry against the
   // last-focused normal window, then any active tab. Supports callback + promise.
-  // Only that exact query is retried: one with any other filter (url, status,
-  // audible…) can be empty by design, and answering it with another window's
-  // active tab says "the current tab is on github.com" when it isn't.
+  // A query with any other filter (url, status, audible…) can be empty by design, and
+  // answering it with another window's active tab says "the current tab is on
+  // github.com" when it isn't. So that one is retried only in the popover, and only
+  // against the last-focused window, the one the popover is attached to.
   var POPOVER_QUERY_KEYS = { active: 1, currentWindow: 1, windowType: 1 };
-  function isPopoverActiveQuery(qi) {
-    if (!qi || typeof qi !== "object" || qi.active !== true || qi.currentWindow !== true) return false;
-    for (var k in qi) if (qi[k] !== undefined && !POPOVER_QUERY_KEYS[k]) return false;
-    return true;
+  function isActiveTabQuery(qi) {
+    return !!qi && typeof qi === "object" && qi.active === true && qi.currentWindow === true;
+  }
+  function hasOtherFilters(qi) {
+    for (var k in qi) if (qi[k] !== undefined && !POPOVER_QUERY_KEYS[k]) return true;
+    return false;
   }
   function wrapTabsQuery(ns) {
     if (!ns || !ns.tabs || typeof ns.tabs.query !== "function" || ns.tabs.__c2sWrapped) return;
@@ -1472,12 +1475,13 @@ var __C2S_DEBUG__ = false;
       });
     }
     ns.tabs.query = function (qi, cb) {
-      var retry = isPopoverActiveQuery(qi);
+      var filtered = isActiveTabQuery(qi) && hasOtherFilters(qi);
+      var retry = isActiveTabQuery(qi) && (!filtered || c2sIsPanelDoc());
       var p = runQuery(qi).then(function (res) {
         if (res.length || !retry) return res;
         var q2 = Object.assign({}, qi); delete q2.currentWindow; q2.lastFocusedWindow = true;
         return runQuery(q2).then(function (r2) {
-          if (r2.length) return r2;
+          if (r2.length || filtered) return r2;
           var q3 = Object.assign({}, qi); delete q3.currentWindow; delete q3.lastFocusedWindow;
           return runQuery(q3);
         });
@@ -9361,7 +9365,7 @@ var __C2S_DEBUG__ = false;
   // missing. Runs in the side-panel/popup document — detected by the conventional
   // "sidepanel" filename OR by matching the manifest's configured side_panel /
   // action popup page, so a panel named panel.html (etc.) is still covered.
-  var c2sIsPanelDoc = function () {
+  function c2sIsPanelDoc() {
     if (typeof location === "undefined") return false;
     var path = (location.pathname || "").replace(/^\//, "").toLowerCase();
     if (/sidepanel/i.test(path)) return true;
@@ -9376,7 +9380,7 @@ var __C2S_DEBUG__ = false;
       }
     } catch (e) {}
     return false;
-  };
+  }
   // …but only a SIDE PANEL gets that param. Chrome puts no query on an action popup's
   // URL, so injecting one there invents a Chrome behavior that does not exist, and it
   // costs real extensions: a popup that routes its own messages by comparing its href to
