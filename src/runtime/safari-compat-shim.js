@@ -2055,6 +2055,16 @@ var __C2S_DEBUG__ = false;
       onOpened: c2sPanelOpened,
       onClosed: c2sPanelClosed,
     };
+    // A side panel lays out against the height Chrome docks it at; a popover takes its
+    // size from the page, and `height: 100%` of nothing collapses. The conversion sizes
+    // the page it wires as the popover. Any other panel sizes itself here, where it is
+    // known to be in the popover and not in a tab. An adopted sheet, so no CSP applies.
+    if (popoverWindow() === window) currentPath().then(function (path) {
+      if (!panelKnown || !samePage(location.href, path) || document.getElementById("c2s-popup-size")) return;
+      var sheet = new CSSStyleSheet();
+      sheet.replaceSync("html,body{margin:0!important;height:600px!important;width:400px!important;min-width:400px!important;}");
+      document.adoptedStyleSheets = Array.prototype.concat.apply([sheet], document.adoptedStyleSheets);
+    }).catch(function () {});
     // Safari's only surface for the panel is the action popover. With no openPopup
     // (Safari before 17.4, or an extension without a toolbar button) use a tab.
     function openPanel(path) {
