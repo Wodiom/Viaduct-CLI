@@ -1436,14 +1436,39 @@ var __C2S_DEBUG__ = false;
   function wrapTabsQuery(ns) {
     if (!ns || !ns.tabs || typeof ns.tabs.query !== "function" || ns.tabs.__c2sWrapped) return;
     var _query = ns.tabs.query.bind(ns.tabs);
-    function runQuery(q) {
+    // Resolves null when Safari refuses the query.
+    function tryQuery(q) {
       return new Promise(function (resolve) {
-        var settled = false;
-        var done = function (r) { if (!settled) { settled = true; resolve(r || []); } };
+        var refused = function () { resolve(null); };
         try {
-          var ret = _query(q, function (r) { done(r); });
-          if (ret && typeof ret.then === "function") ret.then(done, function () { done([]); });
-        } catch (e) { done([]); }
+          var ret = _query(q, function (r) {
+            var le = null; try { le = api.runtime && api.runtime.lastError; } catch (e) {}
+            resolve(le ? null : r || []);
+          });
+          if (ret && typeof ret.then === "function") ret.then(function (r) { resolve(r || []); }, refused);
+        } catch (e) { refused(); }
+      });
+    }
+    // Safari refuses the whole query when one url pattern has a scheme it doesn't support
+    // (ftp://, chrome://…), where Chrome still answers for the others. Which ones it takes
+    // is Safari's to say, so on a refusal try each alone, once, and ask again without the
+    // ones it refused.
+    var unsupportedUrls = Object.create(null);
+    function runQuery(q) {
+      var urls = q && Array.isArray(q.url) ? q.url : null;
+      if (!urls) return tryQuery(q).then(function (r) { return r || []; });
+      var withUrls = function (url) { return tryQuery(Object.assign({}, q, { url: url })); };
+      var usable = function () { return urls.filter(function (u) { return !unsupportedUrls[u]; }); };
+      var left = usable();
+      if (urls.length && !left.length) return Promise.resolve([]);
+      return withUrls(left).then(function (r) {
+        if (r || left.length < 2) return r || [];
+        return Promise.all(left.map(function (u) { return withUrls(u); })).then(function (each) {
+          // All refused: something other than a pattern may be at fault.
+          if (!each.some(Boolean)) return [];
+          each.forEach(function (tabs, i) { if (!tabs) unsupportedUrls[left[i]] = true; });
+          return withUrls(usable()).then(function (r2) { return r2 || []; });
+        });
       });
     }
     ns.tabs.query = function (qi, cb) {
