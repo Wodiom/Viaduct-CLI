@@ -8646,53 +8646,40 @@ var __C2S_DEBUG__ = false;
         // (the listener below resolves these members at call time).
         var area = mutableNamespace(chrome.storage, "session") || s;
         var nat = {};
-        for (var __op in { get: 1, set: 1, remove: 1, clear: 1 }) {
+        for (var __op in { get: 1, getKeys: 1, getBytesInUse: 1, set: 1, remove: 1, clear: 1 }) {
           try { if (typeof area[__op] === "function") nat[__op] = area[__op].bind(area); } catch (e) {}
         }
         var once = function (fn) { var ran = false; return function () { if (!ran) { ran = true; fn(); } }; };
-        if (nat.set) {
-          installOverride(area, "set", function (obj, cb) {
-            try { for (var k in obj) mirror[k] = obj[k]; saveMirror(); } catch (e) {}
-            var p = nat.set(obj, typeof cb === "function" ? cb : undefined);
-            return p;
-          });
-        }
-        if (nat.remove) {
-          installOverride(area, "remove", function (keys, cb) {
-            try {
-              var list = Array.isArray(keys) ? keys : [keys];
-              for (var i = 0; i < list.length; i++) delete mirror[list[i]];
-              saveMirror();
-            } catch (e) {}
-            return nat.remove(keys, typeof cb === "function" ? cb : undefined);
-          });
-        }
-        if (nat.clear) {
-          installOverride(area, "clear", function (cb) {
-            for (var k in mirror) if (isUserKey(k)) delete mirror[k];
-            saveMirror();
-            return nat.clear(typeof cb === "function" ? cb : undefined);
-          });
-        }
-        // A read that arrives before the restore has landed would see the empty store and
-        // conclude the state is gone — which is the exact bug this block exists to fix. So
-        // hold reads until the restore settles; it is one storage.local round trip.
-        if (nat.get) {
-          installOverride(area, "get", function (arg, cb) {
-            // As given: get(callback) has no keys, and an added undefined would make the
-            // callback read as the keys.
-            var args = arguments;
-            var run = function () { return nat.get.apply(null, args); };
+        // A call that arrives before the restore has landed waits for it: one storage.local
+        // round trip. A read would see the empty store and conclude the state is gone —
+        // which is the exact bug this block exists to fix. A write would be overwritten by
+        // the older values the restore puts back, and would replace the copy on disk with
+        // one holding that write alone. `note` records a write in the mirror when it runs.
+        var afterRestore = function (name, note) {
+          if (!nat[name]) return;
+          installOverride(area, name, function () {
+            var args = [].slice.call(arguments);
+            var run = function () {
+              if (note) { try { note(args[0]); saveMirror(); } catch (e) {} }
+              return nat[name].apply(null, args);
+            };
             if (restored) return run();
-            if (typeof args[args.length - 1] === "function") { waiting.push(run); return undefined; }
-            return new Promise(function (resolve) {
-              waiting.push(function () {
-                var r = nat.get(arg, function (o) { resolve(o); });
-                if (r && typeof r.then === "function") r.then(resolve, function () { resolve({}); });
-              });
+            if (typeof args[0] === "object") args[0] = cloneValue(args[0]);
+            var p = new Promise(function (resolve, reject) {
+              waiting.push(function () { try { resolve(run()); } catch (e) { reject(e); } });
             });
+            return typeof args[args.length - 1] === "function" ? undefined : p;
           });
-        }
+        };
+        afterRestore("get");
+        afterRestore("getKeys");
+        afterRestore("getBytesInUse");
+        afterRestore("set", function (items) { for (var k in items) mirror[k] = items[k]; });
+        afterRestore("remove", function (keys) {
+          var list = Array.isArray(keys) ? keys : [keys];
+          for (var i = 0; i < list.length; i++) delete mirror[list[i]];
+        });
+        afterRestore("clear", function () { for (var k in mirror) if (isUserKey(k)) delete mirror[k]; });
         var finishRestore = once(function () {
           restored = true;
           var q = waiting; waiting = [];
