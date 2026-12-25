@@ -485,11 +485,24 @@ function writeRecord(projectDir: string, xcodeproj: string, generated: string[])
 // What a run leaves in its output directory, besides the project.
 const OUTPUT_MARKERS = new Set(["staged_extension", "CONVERSION_REPORT.md", "SAFARI_LOAD_INSTRUCTIONS.md", BACKUP_DIR]);
 
+const ASIDE_RE = /^\..+\.previous$/;
+
+/** A directory an Xcode project lives in, or the .xcodeproj itself: a developer may have written files there. */
+function holdsProject(dir: string): boolean {
+  if (dir.endsWith(".xcodeproj") || existsSync(join(dir, RECORD_FILE))) return true;
+  try {
+    return readdirSync(dir).some((n) => n.endsWith(".xcodeproj"));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * `--clean` empties the output directory but leaves the project, which the packager
  * replaces anyway and whose developer files the run carries over, plus the backups.
  * Names are compared in NFC: the packager writes the project dir decomposed (NFD),
- * and an NFC-only compare deleted it, developer files and all.
+ * and an NFC-only compare deleted it, developer files and all. A project under any
+ * other name stays too: after a rename it is the one holding the developer's files.
  *
  * Returns why it refused, or null once done. A blank or mistyped -o resolves to the
  * current directory or somewhere like the home folder, so it never cleans the home
@@ -498,13 +511,10 @@ const OUTPUT_MARKERS = new Set(["staged_extension", "CONVERSION_REPORT.md", "SAF
  * when it is a previous run's output (`cd App_Safari && viaduct ../ext -o . --clean`).
  */
 export function cleanOutputDir(outputDir: string, appName: string): string | null {
-  const app = appName.normalize("NFC");
-  const aside = asideName(appName).normalize("NFC");
+  const app = nfc(appName);
   const names = readdirSync(outputDir);
-  const doomed = names.filter((name) => {
-    const n = name.normalize("NFC");
-    return n !== app && n !== aside && n !== BACKUP_DIR;
-  });
+  const others = names.filter((name) => nfc(name) !== app && name !== BACKUP_DIR && (ASIDE_RE.test(name) || holdsProject(join(outputDir, name))));
+  const doomed = names.filter((name) => nfc(name) !== app && name !== BACKUP_DIR && !others.includes(name));
   if (doomed.length === 0) return null;
 
   const real = (p: string) => { try { return realpathSync(p); } catch { return resolve(p); } };
@@ -517,14 +527,14 @@ export function cleanOutputDir(outputDir: string, appName: string): string | nul
   if (dir !== cwd && contains(cwd)) return refuse("it holds the current directory.");
 
   const isOutput = names.some((name) => {
-    const n = name.normalize("NFC");
-    if (OUTPUT_MARKERS.has(n) || n === aside) return true;
-    return n === app && (existsSync(join(outputDir, name, RECORD_FILE)) || existsSync(join(outputDir, name, `${appName}.xcodeproj`)));
+    if (OUTPUT_MARKERS.has(name) || nfc(name) === nfc(asideName(appName)) || existsSync(join(outputDir, name, RECORD_FILE))) return true;
+    return nfc(name) === app && existsSync(join(outputDir, name, `${appName}.xcodeproj`));
   });
   if (!isOutput) {
     return refuse(`nothing in it comes from a viaduct run (no staged_extension/, CONVERSION_REPORT.md or ${appName}/ Xcode project), so --clean would delete files that aren't viaduct's.`);
   }
   for (const name of doomed) rmSync(join(outputDir, name), { recursive: true, force: true });
+  if (others.length > 0) info(`--clean kept ${others.map((name) => `${name}/`).join(", ")}: an Xcode project may hold files of yours. Delete it yourself if you don't need it.`);
   return null;
 }
 
