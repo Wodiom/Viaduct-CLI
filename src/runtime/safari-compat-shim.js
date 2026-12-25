@@ -6552,12 +6552,15 @@ var __C2S_DEBUG__ = false;
       });
     }
 
-    // chrome.app — legacy hosted-app probe; bundles read chrome.app.isInstalled
-    // and chrome.app.getDetails() to detect a companion app. Report "no app".
+    // chrome.app — legacy hosted-app probe. isInstalled and the states report "no app", but
+    // in an extension's own contexts Chrome's getDetails() returns the extension's manifest
+    // with its id, and Auto Tab Discard reads its content_scripts there.
     chrome.app = chrome.app || {};
     fill(chrome.app, {
       isInstalled: false,
-      getDetails: function () { return null; },
+      getDetails: function () {
+        try { return Object.assign({}, chrome.runtime.getManifest(), { id: chrome.runtime.id }); } catch (e) { return null; }
+      },
       getIsInstalled: function () { return false; },
       installState: function (cb) { if (typeof cb === "function") { cb("not_installed"); return; } return Promise.resolve("not_installed"); },
       runningState: function () { return "cannot_run"; },
