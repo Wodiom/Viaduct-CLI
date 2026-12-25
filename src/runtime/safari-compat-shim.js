@@ -8061,9 +8061,8 @@ var __C2S_DEBUG__ = false;
     }
     function b64encode(data) {
       var bytes;
-      if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
-      else if (data && data.buffer instanceof ArrayBuffer) bytes = new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength);
-      else return "";
+      if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      else bytes = new Uint8Array(data);
       var bin = "";
       for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
       return btoa(bin);
@@ -8122,11 +8121,26 @@ var __C2S_DEBUG__ = false;
       var self = socketBase(url);
       var id = uid("ws-"), openFired = false, closedFired = false, queued = [], pollT = null, chunks = {};
       function fire(type, ev) { try { self.dispatchEvent(ev); } catch (e) {} }
+      function post(env) { callHost(env).then(function () {}, function () {}); }
+      // Reading a Blob takes a turn or more. Whatever is sent (or closed) meanwhile
+      // waits behind it, so frames leave in the order they were sent.
+      var reading = null;
+      function behind(step) {
+        var mine = reading = (reading || Promise.resolve()).then(step).catch(function (e) {
+          dbg("[c2s] ws tunnel: Blob not sent, " + String((e && e.message) || e));
+        }).then(function () { if (reading === mine) reading = null; });
+      }
       function rawSend(data) {
         var env = { op: "wssend", wsId: id };
-        if (typeof data === "string") { env.kind = "text"; env.text = data; }
-        else { env.kind = "binary"; env.b64 = b64encode(data); }
-        callHost(env).then(function () {}, function () {});
+        if (data && typeof data.arrayBuffer === "function") {
+          behind(function () {
+            return data.arrayBuffer().then(function (buf) { env.kind = "binary"; env.b64 = b64encode(buf); post(env); });
+          });
+          return;
+        }
+        if (ArrayBuffer.isView(data) || /^\[object (Shared)?ArrayBuffer\]$/.test(Object.prototype.toString.call(data))) { env.kind = "binary"; env.b64 = b64encode(data); }
+        else { env.kind = "text"; env.text = String(data); }
+        if (reading) behind(function () { post(env); }); else post(env);
       }
       function markOpen(protocol) {
         if (openFired || self.readyState === 3) return;
@@ -8199,7 +8213,8 @@ var __C2S_DEBUG__ = false;
       self.close = function (code) {
         if (self.readyState >= 2) return;
         self.readyState = 2;
-        callHost({ op: "wsclose", wsId: id }).then(function () {}, function () {});
+        var bye = { op: "wsclose", wsId: id };
+        if (reading) behind(function () { post(bye); }); else post(bye);
         closeLocal(code || 1000, true);
       };
       var openEnv = { op: "wsopen", wsId: id, url: self.url, origin: ORIGIN };
