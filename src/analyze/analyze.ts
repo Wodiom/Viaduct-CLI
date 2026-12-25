@@ -2,7 +2,8 @@ import { readdirSync, readFileSync, existsSync, realpathSync, statSync } from "n
 import { join, relative, posix } from "node:path";
 import type { Issue, Manifest, Platforms } from "../types.js";
 import { UNSUPPORTED_APIS, parseJsonc, resolveI18nStringStrict } from "../manifest/manifest.js";
-import { matchBalancedParen, rootLiteralsFromGetURL, importScriptsTargets } from "../runtime/shim.js";
+import { matchBalancedParen } from "../runtime/js-source.js";
+import { rootLiteralsFromGetURL, importScriptsTargets } from "../runtime/shim.js";
 
 /**
  * Recursive file finder. Dirent-based so each entry costs no extra stat (only
