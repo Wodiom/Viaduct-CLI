@@ -7033,9 +7033,18 @@ var __C2S_DEBUG__ = false;
   // (User-Agent, Origin, Referer, ...) ride along to the native-host proxy retry,
   // which sets anything. Page subresources and WebSockets are out of reach and
   // stay unmodified. The registry is mirrored into storage.local because the
-  // background registers the rules and a panel makes the calls.
-  var dnrHeaderRules = Object.create(null); // id -> rule
-  var DNR_HDR_KEY = "__c2sDnrHeaderRules";
+  // background registers the rules and a panel makes the calls: Safari gives every
+  // context its own storage.session, so session rules can't live there. Dynamic and
+  // session rules are kept apart, since an id is scoped to its ruleset.
+  var dnrHeaderRules = { dynamic: Object.create(null), session: Object.create(null) }; // id -> rule
+  var DNR_HDR_KEY = { dynamic: "__c2sDnrHeaderRules", session: "__c2sDnrSessionHeaderRules" };
+  // Updates made before the stored rules were read, replayed on top of them. null once read.
+  var dnrHdrEarly = { dynamic: [], session: [] };
+  var dnrHdrLoaded = { dynamic: Promise.resolve(), session: Promise.resolve() };
+  // Safari gives no browser-start signal (see the storage.session mirror), so session
+  // rules left behind by an earlier browser session go when no background has run for
+  // this long.
+  var DNR_HDR_SESSION_TTL = 12 * 60 * 60 * 1000;
   var FORBIDDEN_HDR = /^(accept-charset|accept-encoding|access-control-request-headers|access-control-request-method|connection|content-length|cookie|cookie2|date|dnt|expect|host|keep-alive|origin|referer|set-cookie|te|trailer|transfer-encoding|upgrade|via|user-agent|proxy-.*|sec-.*)$/i;
   function dnrUrlFilterToRegExp(filter, caseSensitive) {
     var src = "";
@@ -7190,7 +7199,11 @@ var __C2S_DEBUG__ = false;
       if (!srs || !dnrStaticEnabled[String(srs.id)] || !Array.isArray(srs.rules)) continue;
       for (var sj = 0; sj < srs.rules.length; sj++) { if (dnrRuleMatchesOwnRequest(srs.rules[sj], url, method)) rules.push(srs.rules[sj]); }
     }
-    for (var id in dnrHeaderRules) { if (dnrRuleMatchesOwnRequest(dnrHeaderRules[id], url, method)) rules.push(dnrHeaderRules[id]); }
+    // Session after dynamic, so at equal priority the session rule wins.
+    ["dynamic", "session"].forEach(function (store) {
+      var map = dnrHeaderRules[store];
+      for (var id in map) { if (dnrRuleMatchesOwnRequest(map[id], url, method)) rules.push(map[id]); }
+    });
     if (!rules.length) return null;
     rules.sort(function (a, b) { return (a.priority || 1) - (b.priority || 1); });
     var ops = [];
@@ -7214,40 +7227,77 @@ var __C2S_DEBUG__ = false;
     }
     return { applied: applied, forwarded: forwarded };
   }
-  function dnrNoteHeaderRules(opts) {
-    if (!opts) return;
+  function dnrUpdateHeaderMap(map, opts) {
     var changed = false;
-    if (Array.isArray(opts.removeRuleIds)) for (var r = 0; r < opts.removeRuleIds.length; r++) { if (dnrHeaderRules[opts.removeRuleIds[r]]) { delete dnrHeaderRules[opts.removeRuleIds[r]]; changed = true; } }
+    if (Array.isArray(opts.removeRuleIds)) for (var r = 0; r < opts.removeRuleIds.length; r++) { if (map[opts.removeRuleIds[r]]) { delete map[opts.removeRuleIds[r]]; changed = true; } }
     if (Array.isArray(opts.addRules)) for (var a = 0; a < opts.addRules.length; a++) {
       var rule = opts.addRules[a];
-      if (rule && rule.action && rule.action.type === "modifyHeaders" && rule.id != null) { dnrHeaderRules[rule.id] = rule; changed = true; }
+      if (!rule || rule.id == null) continue;
+      if (map[rule.id]) { delete map[rule.id]; changed = true; }
+      if (rule.action && rule.action.type === "modifyHeaders") { map[rule.id] = rule; changed = true; }
     }
-    if (!changed) return;
+    return changed;
+  }
+  function dnrSaveHeaderRules(store) {
     try {
-      if (api.storage && api.storage.local) {
-        var obj = {}; obj[DNR_HDR_KEY] = dnrHeaderRules;
-        var p = api.storage.local.set(obj, function () { try { void (api.runtime && api.runtime.lastError); } catch (e) {} });
-        if (p && typeof p.catch === "function") p.catch(function () {});
-      }
+      if (!api.storage || !api.storage.local) return;
+      var obj = {}; obj[DNR_HDR_KEY[store]] = store === "session" ? { t: Date.now(), rules: dnrHeaderRules.session } : dnrHeaderRules.dynamic;
+      var p = api.storage.local.set(obj, function () { try { void (api.runtime && api.runtime.lastError); } catch (e) {} });
+      if (p && typeof p.catch === "function") p.catch(function () {});
     } catch (e) {}
   }
-  try {
-    if (api.storage && api.storage.local) {
-      var loadHdr = function (res) {
-        var stored = res && res[DNR_HDR_KEY];
-        if (stored && typeof stored === "object") for (var id in stored) dnrHeaderRules[id] = stored[id];
-      };
-      var hp = api.storage.local.get(DNR_HDR_KEY, function (res) { try { void (api.runtime && api.runtime.lastError); } catch (e) {} loadHdr(res); });
-      if (hp && typeof hp.then === "function") hp.then(loadHdr, function () {});
+  function dnrNoteHeaderRules(store, opts) {
+    if (!opts) return;
+    var early = dnrHdrEarly[store];
+    if (early) early.push(opts);
+    if (dnrUpdateHeaderMap(dnrHeaderRules[store], opts) && !early) dnrSaveHeaderRules(store);
+  }
+  // The header rules of one ruleset, in the shape getDynamicRules/getSessionRules return.
+  function dnrKeptHeaderRules(store, filter) {
+    return dnrHdrLoaded[store].then(function () {
+      var ids = filter && Array.isArray(filter.ruleIds) ? filter.ruleIds : null, map = dnrHeaderRules[store], out = [];
+      for (var id in map) if (!ids || ids.indexOf(map[id].id) >= 0) out.push(JSON.parse(JSON.stringify(map[id])));
+      return out;
+    });
+  }
+  ["dynamic", "session"].forEach(function (store) {
+    var key = DNR_HDR_KEY[store];
+    var take = function (stored) {
+      var rules = store === "session" ? stored && stored.rules : stored, map = Object.create(null);
+      if (rules && typeof rules === "object") for (var id in rules) map[id] = rules[id];
+      dnrHeaderRules[store] = map;
+    };
+    var loaded = function (stored) {
+      var early = dnrHdrEarly[store];
+      if (!early) return;
+      dnrHdrEarly[store] = null;
+      var save = false;
+      if (store === "session" && stored && c2sIsBackgroundDoc()) {
+        if (!(Date.now() - stored.t < DNR_HDR_SESSION_TTL)) stored = null;
+        save = true;
+      }
+      take(stored);
+      for (var i = 0; i < early.length; i++) if (dnrUpdateHeaderMap(dnrHeaderRules[store], early[i])) save = true;
+      if (save) dnrSaveHeaderRules(store);
+    };
+    try {
+      if (!api.storage || !api.storage.local) { loaded(null); return; }
+      dnrHdrLoaded[store] = new Promise(function (resolve) {
+        var fin = function (res) { loaded(res && res[key]); resolve(); };
+        try {
+          var hp = api.storage.local.get(key, function (res) { try { void (api.runtime && api.runtime.lastError); } catch (e) {} fin(res); });
+          if (hp && typeof hp.then === "function") hp.then(fin, function () { fin(null); });
+        } catch (e) { fin(null); }
+      });
       if (api.storage.onChanged && api.storage.onChanged.addListener) {
         api.storage.onChanged.addListener(internalListener(function (changes, area) {
-          if (area !== "local" || !changes || !changes[DNR_HDR_KEY]) return;
-          dnrHeaderRules = Object.create(null);
-          var nv = {}; nv[DNR_HDR_KEY] = changes[DNR_HDR_KEY].newValue; loadHdr(nv);
+          if (area !== "local" || !changes || !changes[key]) return;
+          var nv = changes[key].newValue;
+          if (dnrHdrEarly[store]) loaded(nv); else take(nv);
         }));
       }
-    }
-  } catch (e) {}
+    } catch (e) {}
+  });
 
   // Safari ACCEPTS a declarativeNetRequest modifyHeaders rule and then never acts on
   // it. Measured on Safari 26.6.2 with a converted extension holding all-website
@@ -7408,7 +7458,7 @@ var __C2S_DEBUG__ = false;
         }
       };
       var wrapped = function (opts, cb) {
-        try { dnrNoteHeaderRules(opts); } catch (e) {}
+        try { dnrNoteHeaderRules(name === "updateSessionRules" ? "session" : "dynamic", opts); } catch (e) {}
         try { dnrNoteNavRules(name === "updateSessionRules" ? "session" : "dynamic", opts); } catch (e) {}
         try { opts = stripModifyHeaders(opts); } catch (e) {}
         try { opts = stripRefusedTypes(opts); } catch (e) {}
@@ -7464,6 +7514,35 @@ var __C2S_DEBUG__ = false;
     };
     wrapDnrUpdate("updateSessionRules");
     wrapDnrUpdate("updateDynamicRules");
+    // List the header rules kept above next to Safari's own: an extension clears its
+    // rules by removing every id these return, and one it can't see it can't remove.
+    var wrapDnrGet = function (name, store) {
+      var orig = dnrNs[name];
+      if (typeof orig !== "function" || orig.__c2sWrapped) return;
+      var wrapped = function (filter, cb) {
+        if (typeof filter === "function") { cb = filter; filter = undefined; }
+        var listed = new Promise(function (resolve, reject) {
+          var done = function (list) {
+            var err = null;
+            try { err = chrome.runtime && chrome.runtime.lastError; } catch (e) {}
+            if (err) reject(new Error(err.message || String(err))); else resolve(list);
+          };
+          var p = filter == null ? orig.call(dnrNs, done) : orig.call(dnrNs, filter, done);
+          if (p && typeof p.then === "function") p.then(resolve, reject);
+        }).then(function (list) {
+          return dnrKeptHeaderRules(store, filter).then(function (kept) { return (Array.isArray(list) ? list : []).concat(kept); });
+        });
+        if (typeof cb !== "function") return listed;
+        listed.then(function (list) { setLastErr(null); try { cb(list); } catch (e) {} }, function (e) {
+          setLastErr({ message: String((e && e.message) || e) });
+          try { cb(); } catch (e2) {}
+          setLastErr(null);
+        });
+      };
+      if (installOverride(dnrNs, name, wrapped)) wrapped.__c2sWrapped = true;
+    };
+    wrapDnrGet("getDynamicRules", "dynamic");
+    wrapDnrGet("getSessionRules", "session");
     // Follow the extension's own ruleset toggles so a carried static header rule
     // stops (or starts) applying with its ruleset. The call itself goes through
     // untouched; afterwards Safari is asked what is on, or, if it can't say, the
