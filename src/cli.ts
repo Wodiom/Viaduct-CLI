@@ -1156,6 +1156,7 @@ async function main(): Promise<void> {
   // Process each input independently and remember whether it succeeded. One bad
   // input doesn't abort the rest of a batch; the exit code is non-zero if any failed.
   const batch = inputs.length > 1;
+  const batchOutputs = batch ? new Map<string, string>() : undefined;
   let anyFailed = false;
   // A failure before an input's conversion still owes the --json object and the
   // --result file. Neither is allowed in a batch, so this only adds to a single run.
@@ -1208,6 +1209,7 @@ async function main(): Promise<void> {
       result = await convert(watchedOptions = {
         input: localInput,
         output: values.output,
+        batchOutputs,
         bundleId: values["bundle-id"],
         appName: values["app-name"],
         minSafariVersion: values["min-safari"],

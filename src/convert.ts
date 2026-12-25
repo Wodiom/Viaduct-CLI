@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, existsSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, existsSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve, basename, dirname, sep } from "node:path";
@@ -155,6 +155,14 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       return result;
     }
 
+    // Compared by inode: a case-insensitive volume has one folder for "App" and "app".
+    const dirId = () => { const st = statSync(outputDir); return `${st.dev}:${st.ino}`; };
+    const holder = existsSync(outputDir) ? opts.batchOutputs?.get(dirId()) : undefined;
+    if (holder !== undefined) {
+      fail(`${opts.input} would overwrite ${outputDir}, where this run already converted ${holder}. Convert it by itself with -o <dir>.`);
+      return result;
+    }
+
     if (opts.clean && existsSync(outputDir)) {
       const refusal = cleanOutputDir(outputDir, appName);
       if (refusal) {
@@ -164,6 +172,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       ok(`Cleaned output dir → ${outputDir}`);
     }
     mkdirSync(outputDir, { recursive: true });
+    opts.batchOutputs?.set(dirId(), opts.input);
 
     // Persistent staged dir (NOT in scratch) so dev-mode symlinks survive cleanup.
     const stageDir = join(outputDir, "staged_extension");

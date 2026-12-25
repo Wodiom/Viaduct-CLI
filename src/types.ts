@@ -74,6 +74,9 @@ export type Platforms = "all" | "macos" | "ios";
 export interface ConvertOptions {
   input: string;
   output?: string;
+  /** The output dirs a batch has written so far, by device and inode, with the input
+   *  each one holds. Two extensions of one name would otherwise share a folder. */
+  batchOutputs?: Map<string, string>;
   bundleId?: string;
   appName?: string;
   platforms: Platforms;
