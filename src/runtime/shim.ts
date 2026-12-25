@@ -1307,15 +1307,6 @@ document.addEventListener(${JSON.stringify(event)}, function (e) {
   return wired;
 }
 
-/**
- * Find importScripts("a.js", "b.js") calls in the SW bundle, resolve each path
- * relative to the SW file, and return <script src="..."> tags for the ones that
- * exist on disk (root-relative so they resolve from background.html). The calls
- * themselves are replaced in the SW source with a void 0 no-op so the undefined
- * worker global is never invoked. Paths are resolved against the SW's directory;
- * the emitted src is relative to the extension root (where background.html lives).
- * Returns "" when there are no resolvable importScripts calls.
- */
 interface HoistResult {
   /** <script> tags for the resolved string-literal targets, "" when none. */
   tags: string;
@@ -1326,6 +1317,14 @@ interface HoistResult {
   dynamic: boolean;
 }
 
+/**
+ * Find importScripts("a.js", "b.js") calls in the SW bundle, resolve each path
+ * relative to the SW file, and return <script src="..."> tags for the ones that
+ * exist on disk (root-relative so they resolve from background.html). The calls
+ * themselves are replaced in the SW source with a void 0 no-op so the undefined
+ * worker global is never invoked. Paths are resolved against the SW's directory;
+ * the emitted src is relative to the extension root (where background.html lives).
+ */
 function hoistImportScripts(dir: string, swPath: string): HoistResult {
   const none: HoistResult = { tags: "", hoisted: new Set(), dynamic: false };
   const swFile = stagePath(dir, swPath);
