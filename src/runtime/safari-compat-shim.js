@@ -7232,6 +7232,45 @@ var __C2S_DEBUG__ = false;
       });
     }
 
+    // The string enums Chrome hangs on its namespaces. Safari's lack them, and reading a
+    // member (`chrome.idle.IdleState.ACTIVE`) throws, at module scope as often as not.
+    // Chrome derives each key from the value: "allowlistedByPolicy" is
+    // ALLOWLISTED_BY_POLICY. Only a namespace that exists gets any.
+    var ENUMS = {
+      idle: { IdleState: ["active", "idle", "locked"] },
+      notifications: { TemplateType: ["basic", "image", "list", "progress"], PermissionLevel: ["granted", "denied"] },
+      power: { Level: ["system", "display"] },
+      tts: { EventType: ["start", "end", "word", "sentence", "marker", "interrupted", "cancelled", "error", "pause", "resume"], VoiceGender: ["male", "female"] },
+      downloads: {
+        State: ["in_progress", "interrupted", "complete"],
+        FilenameConflictAction: ["uniquify", "overwrite", "prompt"],
+        HttpMethod: ["GET", "POST"],
+        DangerType: ["file", "url", "content", "uncommon", "host", "unwanted", "safe", "accepted", "allowlistedByPolicy", "asyncScanning", "asyncLocalPasswordScanning", "passwordProtected", "blockedTooLarge", "sensitiveContentWarning", "sensitiveContentBlock", "deepScannedFailed", "deepScannedSafe", "deepScannedOpenedDangerous", "promptForScanning", "promptForLocalPasswordScanning", "accountCompromise", "blockedScanFailed", "forceSaveToGdrive"],
+        InterruptReason: ["FILE_FAILED", "FILE_ACCESS_DENIED", "FILE_NO_SPACE", "FILE_NAME_TOO_LONG", "FILE_TOO_LARGE", "FILE_VIRUS_INFECTED", "FILE_TRANSIENT_ERROR", "FILE_BLOCKED", "FILE_SECURITY_CHECK_FAILED", "FILE_TOO_SHORT", "FILE_HASH_MISMATCH", "FILE_SAME_AS_SOURCE", "NETWORK_FAILED", "NETWORK_TIMEOUT", "NETWORK_DISCONNECTED", "NETWORK_SERVER_DOWN", "NETWORK_INVALID_REQUEST", "SERVER_FAILED", "SERVER_NO_RANGE", "SERVER_BAD_CONTENT", "SERVER_UNAUTHORIZED", "SERVER_CERT_PROBLEM", "SERVER_FORBIDDEN", "SERVER_UNREACHABLE", "SERVER_CONTENT_LENGTH_MISMATCH", "SERVER_CROSS_ORIGIN_REDIRECT", "USER_CANCELED", "USER_SHUTDOWN", "CRASH"],
+      },
+      storage: { AccessLevel: ["TRUSTED_CONTEXTS", "TRUSTED_AND_UNTRUSTED_CONTEXTS"] },
+      scripting: { StyleOrigin: ["AUTHOR", "USER"] },
+      tabs: {
+        TabStatus: ["unloaded", "loading", "complete"], MutedInfoReason: ["user", "capture", "extension"],
+        ZoomSettingsMode: ["automatic", "manual", "disabled"], ZoomSettingsScope: ["per-origin", "per-tab"],
+        WindowType: ["normal", "popup", "panel", "app", "devtools"],
+      },
+      windows: {
+        WindowType: ["normal", "popup", "panel", "app", "devtools"],
+        WindowState: ["normal", "minimized", "maximized", "fullscreen", "locked-fullscreen"],
+        CreateType: ["normal", "popup", "panel"],
+      },
+      extension: { ViewType: ["tab", "popup"] },
+      privacy: { IPHandlingPolicy: ["default", "default_public_and_private_interfaces", "default_public_interface_only", "disable_non_proxied_udp"] },
+    };
+    for (var ens in ENUMS) {
+      for (var en in ENUMS[ens]) {
+        var members = {};
+        ENUMS[ens][en].forEach(function (v) { members[v.replace(/([a-z])([A-Z])/g, "$1_$2").replace(/-/g, "_").toUpperCase()] = v; });
+        try { setIfMissing(chrome[ens], en, members); } catch (e) {}
+      }
+    }
+
     // Catch-all safety net: any documented chrome.* namespace NOT explicitly shimmed
     // above (audio, dns, documentScan, printing, vpnProvider, wallpaper, input, etc.
     // — rare / ChromeOS-only surfaces) stays undefined, so chrome.audio.getInfo()
