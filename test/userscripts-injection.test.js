@@ -133,7 +133,7 @@ test("excludeMatches and globs are honoured in the page", async () => {
   await bg.sandbox.chrome.userScripts.register([
     userScript({ id: "excluded", matches: ["<all_urls>"], excludeMatches: ["https://example.com/*"],
                  js: [{ code: "window.__excluded = true;" }] }),
-    userScript({ id: "globbed", matches: ["<all_urls>"], includeGlobs: ["*/other*"],
+    userScript({ id: "globbed", matches: ["https://other.test/*"], includeGlobs: ["*/other*"],
                  js: [{ code: "window.__globbed = true;" }] }),
   ]);
   const { sandbox } = page(bg.published());

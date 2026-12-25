@@ -11,7 +11,7 @@ import { scanExtension } from "./analyze/analyze.js";
 import { printIssues, countBlocking, summarizeManifestChanges, buildReportMarkdown } from "./analyze/report.js";
 import { loadBaseline, compareToBaseline, type BaselineIssue } from "./analyze/baseline.js";
 import { hostAppFeatures } from "./analyze/host-app.js";
-import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, stopChildren, FORWARDED_SIGNALS } from "./util.js";
+import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, stopChildren, checkpoint, removeOnExit, FORWARDED_SIGNALS } from "./util.js";
 import { LSREGISTER, uninstallFromSafari, listSafariExtensions } from "./build/installer.js";
 import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/packager.js";
 import { isFreeTeam } from "./build/icloud-sync.js";
@@ -369,7 +369,7 @@ async function devices(json: boolean): Promise<number> {
   return 0;
 }
 
-function analyzeOnly(
+async function analyzeOnly(
   input: string,
   platforms: Platforms,
   json: boolean,
@@ -377,15 +377,18 @@ function analyzeOnly(
   keepModuleBackground: boolean,
   reportPath?: string,
   baselineInput?: { path: string; issues: BaselineIssue[] }
-): number {
+): Promise<number> {
   const scratch = mkdtempSync(join(tmpdir(), "viaduct-"));
+  const keep = removeOnExit(scratch);
   try {
     const extPath = extractExtension(resolve(input), scratch);
+    await checkpoint();
     const manifest = loadManifest(extPath);
     const name = resolveI18nString(manifest.name, extPath, manifest.default_locale) ?? manifest.name ?? "Unknown";
     if (!json) info(`${name} (MV${manifest.manifest_version ?? 3})`);
     const { issues: mIssues, permissionsToRemove } = analyzeManifest(manifest);
     const issues = [...mIssues, ...scanExtension(extPath, manifest, platforms)];
+    await checkpoint();
 
     // Preview the real manifest rewrites the converter would apply. transformManifest
     // deep-clones its input and only reads from extPath, so this is side-effect-free.
@@ -478,7 +481,8 @@ function analyzeOnly(
     else fail(msg);
     return 1;
   } finally {
-    if (existsSync(scratch)) rmSync(scratch, { recursive: true, force: true });
+    keep();
+    rmSync(scratch, { recursive: true, force: true });
   }
 }
 
@@ -554,7 +558,9 @@ async function main(): Promise<void> {
     });
   } catch (e) {
     fail((e as Error).message);
-    console.log(HELP);
+    // Whoever asked for JSON parses stdout, so the help goes next to the error.
+    if (process.argv.includes("--json")) console.error(HELP);
+    else console.log(HELP);
     process.exit(2);
   }
 
@@ -579,6 +585,12 @@ async function main(): Promise<void> {
   if (values.help) {
     console.log(HELP);
     process.exit(0);
+  }
+
+  // A script's unset variable (--config "$CONF"), not a request for no config.
+  if (values.config !== undefined && !values.config.trim()) {
+    fail("--config needs a file (got an empty value).");
+    process.exit(2);
   }
 
   // Overlay config before validation so config-supplied bundle-id/team/etc. are
@@ -641,7 +653,8 @@ async function main(): Promise<void> {
   const inputs = positionals;
   if (inputs.length === 0) {
     fail("Missing <input> (a .zip, .crx, extension directory, or URL).");
-    console.log(HELP);
+    if (values.json) console.error(HELP);
+    else console.log(HELP);
     process.exit(2);
   }
   // Existence is checked per-input inside the loop below so one bad input doesn't
@@ -661,6 +674,15 @@ async function main(): Promise<void> {
       configApplied.has("output")
         ? `Config "output" in ${configPath} is empty; set it to a directory or remove the key.`
         : "--output needs a directory (got an empty value).",
+    );
+    process.exit(2);
+  }
+
+  if (values["page-script"] !== undefined && !values["page-script"].trim()) {
+    fail(
+      configApplied.has("page-script")
+        ? `Config "page-script" in ${configPath} is empty; set it to a file or remove the key.`
+        : "--page-script needs a file (got an empty value).",
     );
     process.exit(2);
   }
@@ -719,7 +741,7 @@ async function main(): Promise<void> {
   let archiveMode = values.archive || exportMethod !== undefined;
   // A config's category is the default for the runs that archive; the others ignore it.
   if (configApplied.has("app-category") && !archiveMode) values["app-category"] = undefined;
-  if (values.upload && exportMethod !== "app-store" && exportMethod !== "testflight") {
+  if (values.upload && exportMethod !== "app-store" && exportMethod !== "testflight" && !(exportMethod !== undefined && configYields("upload", "export"))) {
     fail(
       exportMethod === undefined
         ? "--upload sends an export to App Store Connect; add --export app-store or --export testflight."
@@ -776,7 +798,7 @@ async function main(): Promise<void> {
       fail("--ipa writes the app to a file instead of installing it; pass --ipa or --install, not both.");
       process.exit(2);
     }
-    if (values["no-build"] || values["temp-load"]) {
+    if (values["temp-load"] || (values["no-build"] && !configYields("no-build", "ipa"))) {
       fail("--ipa requires a build; remove --no-build / --temp-load.");
       process.exit(2);
     }
@@ -1152,6 +1174,7 @@ async function main(): Promise<void> {
   // Process each input independently and remember whether it succeeded. One bad
   // input doesn't abort the rest of a batch; the exit code is non-zero if any failed.
   const batch = inputs.length > 1;
+  const batchOutputs = batch ? new Map<string, string>() : undefined;
   let anyFailed = false;
   // A failure before an input's conversion still owes the --json object and the
   // --result file. Neither is allowed in a batch, so this only adds to a single run.
@@ -1167,6 +1190,7 @@ async function main(): Promise<void> {
   let watchedResult: ConvertResult | undefined;
   const watchBefore = values.watch && existsSync(inputs[0]) ? snapshotSource(inputs[0]) : undefined;
   for (const input of inputs) {
+    await checkpoint();
     if (batch) console.error(`\n${color("bold", `── ${basename(input)} ──`)}`);
 
     // Per-input existence check (batch-aware): a missing local path fails just this
@@ -1193,7 +1217,7 @@ async function main(): Promise<void> {
     }
 
     if (values.analyze) {
-      const code = analyzeOnly(localInput, platforms, values.json, values.strict, values["keep-module"], values.report, baselineInput);
+      const code = await analyzeOnly(localInput, platforms, values.json, values.strict, values["keep-module"], values.report, baselineInput);
       if (code !== 0) anyFailed = true;
       continue;
     }
@@ -1203,6 +1227,7 @@ async function main(): Promise<void> {
       result = await convert(watchedOptions = {
         input: localInput,
         output: values.output,
+        batchOutputs,
         bundleId: values["bundle-id"],
         appName: values["app-name"],
         minSafariVersion: values["min-safari"],
@@ -1229,7 +1254,7 @@ async function main(): Promise<void> {
         smokeTest: values.test,
         panelQuery: values["panel-query"],
         icloudSync: values["icloud-sync"],
-        pageScript: values["page-script"] ? resolve(values["page-script"]) : undefined,
+        pageScript: values["page-script"] !== undefined ? resolve(values["page-script"]) : undefined,
         ios: iosDeviceBuild
           ? {
               device: device && { name: device.name, udid: device.udid },
@@ -1242,6 +1267,7 @@ async function main(): Promise<void> {
           : undefined,
       });
     } catch (e) {
+      await checkpoint();
       fail((e as Error).message);
       jsonError((e as Error).message);
       report({ device, failure: { kind: "other", error: (e as Error).message } });
@@ -1249,6 +1275,7 @@ async function main(): Promise<void> {
       continue;
     }
     watchedResult = result;
+    await checkpoint();
 
     let verifyFailed = false;
     let deviceProvision: Provision | null = null;
@@ -1428,6 +1455,7 @@ async function main(): Promise<void> {
     }
   }
 
+  await checkpoint();
   if (batch) {
     const n = inputs.length;
     if (anyFailed) fail(`Batch finished with failures (${n} input(s)). See messages above.`);

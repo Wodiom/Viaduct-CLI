@@ -68,3 +68,24 @@ test("a matched extension without a recorded log names --debug as the fix", () =
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test("an exact bundle id or app name wins over a longer one that contains it", () => {
+  const base = mkdtempSync(join(tmpdir(), "viaduct-logs-test-"));
+  try {
+    for (const id of ["com.viaduct.Foo", "com.viaduct.FooBar"]) {
+      const dir = join(base, `${id}.Extension (ABCDE12345)`);
+      mkdirSync(dir);
+      const r = spawnSync("/usr/bin/sqlite3", [join(dir, "LocalStorage.db"),
+        "CREATE TABLE extension_storage (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);" +
+        `INSERT INTO extension_storage VALUES ('${DEBUG_LOG_KEY}', '${JSON.stringify(ENTRIES)}');`], { encoding: "utf-8" });
+      assert.equal(r.status, 0, r.stderr);
+    }
+    for (const query of ["com.viaduct.Foo", "com.viaduct.foo", "com.viaduct.Foo.Extension", "Foo"]) {
+      assert.match(readDebugLog(query, base).dir, /com\.viaduct\.Foo\.Extension/, query);
+    }
+    assert.match(readDebugLog("Foo Bar", base).dir, /FooBar/);
+    assert.throws(() => readDebugLog("com.viaduct", base), /matches 2 extensions/);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
