@@ -5729,16 +5729,17 @@ var __C2S_DEBUG__ = false;
     chrome.search = chrome.search || {};
     fill(chrome.search, {
       query: function (opts, cb) {
-        var text = (opts && opts.text) || "";
-        var url = "https://www.google.com/search?q=" + encodeURIComponent(text);
+        opts = opts || {};
+        var url = "https://www.google.com/search?q=" + encodeURIComponent(opts.text || "");
+        var opened;
         try {
           if (chrome.tabs) {
-            var disp = (opts && opts.disposition) || "CURRENT_TAB"; // Chrome's default
-            if (disp === "CURRENT_TAB" && chrome.tabs.update) chrome.tabs.update({ url: url });
-            else if (chrome.tabs.create) chrome.tabs.create({ url: url });
+            if (opts.tabId != null) opened = chrome.tabs.update(opts.tabId, { url: url });
+            else if ((opts.disposition || "CURRENT_TAB") === "CURRENT_TAB" && chrome.tabs.update) opened = chrome.tabs.update({ url: url });
+            else if (chrome.tabs.create) opened = chrome.tabs.create({ url: url });
           }
-        } catch (e) {}
-        return dual(undefined, cb);
+        } catch (e) { opened = Promise.reject(e); }
+        return settleCall(Promise.resolve(opened).then(function () {}), cb);
       },
       Disposition: { CURRENT_TAB: "CURRENT_TAB", NEW_TAB: "NEW_TAB", NEW_WINDOW: "NEW_WINDOW" },
     });
