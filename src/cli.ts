@@ -11,7 +11,7 @@ import { scanExtension } from "./analyze/analyze.js";
 import { printIssues, countBlocking, summarizeManifestChanges, buildReportMarkdown } from "./analyze/report.js";
 import { loadBaseline, compareToBaseline, type BaselineIssue } from "./analyze/baseline.js";
 import { hostAppFeatures } from "./analyze/host-app.js";
-import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, stopChildren, FORWARDED_SIGNALS } from "./util.js";
+import { run, info, ok, warn, fail, color, commandExists, setVerbose, setQuiet, stopChildren, checkpoint, removeOnExit, FORWARDED_SIGNALS } from "./util.js";
 import { LSREGISTER, uninstallFromSafari, listSafariExtensions } from "./build/installer.js";
 import { detectXcodeTeam, defaultBundleId, deriveAppName } from "./build/packager.js";
 import { isFreeTeam } from "./build/icloud-sync.js";
@@ -369,7 +369,7 @@ async function devices(json: boolean): Promise<number> {
   return 0;
 }
 
-function analyzeOnly(
+async function analyzeOnly(
   input: string,
   platforms: Platforms,
   json: boolean,
@@ -377,15 +377,18 @@ function analyzeOnly(
   keepModuleBackground: boolean,
   reportPath?: string,
   baselineInput?: { path: string; issues: BaselineIssue[] }
-): number {
+): Promise<number> {
   const scratch = mkdtempSync(join(tmpdir(), "viaduct-"));
+  const keep = removeOnExit(scratch);
   try {
     const extPath = extractExtension(resolve(input), scratch);
+    await checkpoint();
     const manifest = loadManifest(extPath);
     const name = resolveI18nString(manifest.name, extPath, manifest.default_locale) ?? manifest.name ?? "Unknown";
     if (!json) info(`${name} (MV${manifest.manifest_version ?? 3})`);
     const { issues: mIssues, permissionsToRemove } = analyzeManifest(manifest);
     const issues = [...mIssues, ...scanExtension(extPath, manifest, platforms)];
+    await checkpoint();
 
     // Preview the real manifest rewrites the converter would apply. transformManifest
     // deep-clones its input and only reads from extPath, so this is side-effect-free.
@@ -478,7 +481,8 @@ function analyzeOnly(
     else fail(msg);
     return 1;
   } finally {
-    if (existsSync(scratch)) rmSync(scratch, { recursive: true, force: true });
+    keep();
+    rmSync(scratch, { recursive: true, force: true });
   }
 }
 
@@ -1167,6 +1171,7 @@ async function main(): Promise<void> {
   let watchedResult: ConvertResult | undefined;
   const watchBefore = values.watch && existsSync(inputs[0]) ? snapshotSource(inputs[0]) : undefined;
   for (const input of inputs) {
+    await checkpoint();
     if (batch) console.error(`\n${color("bold", `── ${basename(input)} ──`)}`);
 
     // Per-input existence check (batch-aware): a missing local path fails just this
@@ -1193,7 +1198,7 @@ async function main(): Promise<void> {
     }
 
     if (values.analyze) {
-      const code = analyzeOnly(localInput, platforms, values.json, values.strict, values["keep-module"], values.report, baselineInput);
+      const code = await analyzeOnly(localInput, platforms, values.json, values.strict, values["keep-module"], values.report, baselineInput);
       if (code !== 0) anyFailed = true;
       continue;
     }
@@ -1242,6 +1247,7 @@ async function main(): Promise<void> {
           : undefined,
       });
     } catch (e) {
+      await checkpoint();
       fail((e as Error).message);
       jsonError((e as Error).message);
       report({ device, failure: { kind: "other", error: (e as Error).message } });
@@ -1249,6 +1255,7 @@ async function main(): Promise<void> {
       continue;
     }
     watchedResult = result;
+    await checkpoint();
 
     let verifyFailed = false;
     let deviceProvision: Provision | null = null;
@@ -1428,6 +1435,7 @@ async function main(): Promise<void> {
     }
   }
 
+  await checkpoint();
   if (batch) {
     const n = inputs.length;
     if (anyFailed) fail(`Batch finished with failures (${n} input(s)). See messages above.`);

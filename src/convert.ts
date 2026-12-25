@@ -38,7 +38,7 @@ import { writeICloudSyncEntitlements, kvstoreIdentifier, KVSTORE_ENTITLEMENT, gr
 import { projectSources, setAsidePreviousProject, hadNativeHooks, finishProject, settlePreviousProject, cleanOutputDir, type PreviousProject } from "./build/developer-files.js";
 import { archiveAndExport } from "./build/archive.js";
 import { printIssues, countBlocking, writeReportFile } from "./analyze/report.js";
-import { info, ok, warn, fail, moveBundle, run, stopChildren, FORWARDED_SIGNALS } from "./util.js";
+import { info, ok, warn, fail, moveBundle, run, stopChildren, checkpoint, FORWARDED_SIGNALS } from "./util.js";
 
 export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
   const result: ConvertResult = {
@@ -54,7 +54,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
   // The project an earlier run left in the output dir, moved out of the packager's way.
   let previous: PreviousProject | null = null;
   const cleanup = () => {
-    settlePreviousProject(previous);
+    settlePreviousProject(previous, result.xcodeProject);
     if (existsSync(scratch)) rmSync(scratch, { recursive: true, force: true });
     if (derivedDir && existsSync(derivedDir)) rmSync(derivedDir, { recursive: true, force: true });
   };
@@ -71,6 +71,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
   try {
     info(`Extracting ${basename(opts.input)} …`);
     const extPath = extractExtension(resolve(opts.input), scratch);
+    await checkpoint();
 
     const manifest = loadManifest(extPath);
     result.extensionName = resolveI18nString(manifest.name, extPath, manifest.default_locale) ?? manifest.name ?? "Unknown";
@@ -90,6 +91,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       : analyzedManifestIssues;
     const issues: Issue[] = [...manifestIssues, ...scanExtension(extPath, manifest, opts.platforms)];
     result.issues = issues;
+    await checkpoint();
 
     // Safari gates every website match pattern behind a per-user grant defaulting
     // to "Ask": until the user allows website access, content scripts never inject
@@ -428,6 +430,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     }
     result.stagedPath = stageDir;
     ok(`Staged → ${stageDir}`);
+    await checkpoint();
 
     const reportPath = writeReportFile(
       outputDir,
@@ -474,7 +477,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const sources = projectSources(realOrSelf(opts.input), chromeId);
     previous = setAsidePreviousProject(outputDir, appName, sources);
     info("Running safari-web-extension-packager …");
-    const xcodeproj = runPackager({
+    const xcodeproj = await runPackager({
       stagedDir: stageDir,
       outputDir,
       bundleId,

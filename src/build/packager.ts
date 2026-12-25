@@ -44,8 +44,8 @@ export interface PackageOptions {
   copyResources: boolean;
 }
 
-/** Run the Apple packager. Returns path to the generated .xcodeproj, or null. */
-export function runPackager(opts: PackageOptions): string | null {
+/** Run the Apple packager. Resolves with the path of the generated .xcodeproj, or null. */
+export async function runPackager(opts: PackageOptions): Promise<string | null> {
   const args = [
     "safari-web-extension-packager",
     opts.stagedDir,
@@ -65,7 +65,7 @@ export function runPackager(opts: PackageOptions): string | null {
   else if (opts.platforms === "ios") args.push("--ios-only");
 
   info(`xcrun ${args.join(" ")}`);
-  const res = run("xcrun", args);
+  const res = await runKillable("xcrun", args);
   if (res.code !== 0) {
     warn(`packager stderr:\n${res.stderr.trim()}`);
     return null;

@@ -821,15 +821,15 @@ function announceHooks(projectDir: string, carried: boolean): void {
 
 /**
  * For a run that stops after the project was set aside (packager failure, an
- * exception, a cancel): finish carrying files over when the new project exists,
- * otherwise put the previous project back.
+ * exception, a cancel): finish carrying files over into `xcodeproj`, the project the
+ * packager completed, or put the previous project back when it completed none. What a
+ * packager stopped halfway wrote is no project to carry files into.
  */
-export function settlePreviousProject(prev: PreviousProject | null): void {
+export function settlePreviousProject(prev: PreviousProject | null, xcodeproj?: string): void {
   if (!prev || prev.settled || !existsSync(prev.asideDir)) return;
-  const proj = existsSync(prev.projectDir) ? readdirSync(prev.projectDir).find((name) => name.endsWith(".xcodeproj")) : undefined;
-  if (proj) {
+  if (xcodeproj) {
     try {
-      finishProject(prev, join(prev.projectDir, proj));
+      finishProject(prev, xcodeproj);
     } catch {
       warn(`Your previous project is in ${prev.asideDir}; the next run into this directory carries its files over.`);
     }

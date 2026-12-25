@@ -70,6 +70,7 @@ const liveChildren = new Set<ChildProcess>();
 // ssh session (SIGHUP). The run's own cleanup handlers listen for the same list.
 export const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 let stopping: Promise<void> | null = null;
+let cancelled = false;
 
 function signalGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   if (child.pid === undefined) return;
@@ -89,6 +90,7 @@ function signalGroup(child: ChildProcess, signal: NodeJS.Signals): void {
  * they were registered.
  */
 export function stopChildren(signal: NodeJS.Signals = "SIGTERM"): Promise<void> {
+  cancelled = true;
   if (stopping) return stopping;
   if (liveChildren.size === 0) return Promise.resolve();
   const children = [...liveChildren];
@@ -109,6 +111,16 @@ export function stopChildren(signal: NodeJS.Signals = "SIGTERM"): Promise<void> 
     for (const c of children) signalGroup(c, signal);
   });
   return stopping;
+}
+
+/**
+ * Let a signal that arrived during synchronous work reach its handler. Nothing between
+ * two awaits does that, and staging or analyzing a large extension takes seconds. Once
+ * a cancel is under way this never resolves: its handler ends the process.
+ */
+export async function checkpoint(): Promise<void> {
+  await new Promise<void>((resolve) => { setImmediate(resolve); });
+  if (cancelled) await new Promise<never>(() => {});
 }
 
 // While a child runs, a cancel has to reach it. With nobody else handling the signal
