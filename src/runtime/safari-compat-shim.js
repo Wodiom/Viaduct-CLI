@@ -2392,6 +2392,13 @@ var __C2S_DEBUG__ = false;
       var tabsOf = function (gid) {
         var ids = []; for (var t in c2sTabGroup) if (c2sTabGroup[t] === gid) ids.push(+t); return ids;
       };
+      // A group ends with its last tab.
+      var dropIfEmpty = function (gid) {
+        var gone = c2sGroups[gid];
+        if (!gone || tabsOf(+gid).length) return;
+        delete c2sGroups[gid];
+        evRemoved.__emit(Object.assign({}, gone));
+      };
       chrome.tabGroups = {
         TAB_GROUP_ID_NONE: NONE,
         Color: { GREY: "grey", BLUE: "blue", RED: "red", YELLOW: "yellow", GREEN: "green", PINK: "pink", PURPLE: "purple", CYAN: "cyan", ORANGE: "orange" },
@@ -2464,7 +2471,12 @@ var __C2S_DEBUG__ = false;
               c2sGroups[gid] = { id: gid, title: "", color: "grey", collapsed: false, windowId: cp && cp.windowId != null ? cp.windowId : (tabWindow == null ? NONE : tabWindow) };
               created = true;
             }
-            for (var i = 0; i < ids.length; i++) c2sTabGroup[ids[i]] = gid;
+            var left = Object.create(null); // the groups these tabs come from
+            for (var i = 0; i < ids.length; i++) {
+              if (c2sTabGroup[ids[i]] != null) left[c2sTabGroup[ids[i]]] = true;
+              c2sTabGroup[ids[i]] = gid;
+            }
+            for (var old in left) dropIfEmpty(old);
             c2sGroupsWrite();
             dbg("[c2s] tabs.group", JSON.stringify(opts), "->", gid, created ? "(new)" : "(join)");
             // Best-effort: pull grouped tabs adjacent. Safari may reject; ignore.
@@ -2483,9 +2495,7 @@ var __C2S_DEBUG__ = false;
               var g = c2sTabGroup[ids[i]];
               if (g != null) { touched[g] = true; delete c2sTabGroup[ids[i]]; }
             }
-            for (var gid in touched) {
-              if (tabsOf(+gid).length === 0) { var gone = c2sGroups[gid]; delete c2sGroups[gid]; if (gone) evRemoved.__emit(Object.assign({}, gone)); }
-            }
+            for (var gid in touched) dropIfEmpty(gid);
             c2sGroupsWrite();
           });
           if (typeof cb === "function") { p.then(function () { try { cb(); } catch (e) {} }); return; }
@@ -2687,7 +2697,7 @@ var __C2S_DEBUG__ = false;
             var gid = c2sTabGroup[tabId];
             if (gid == null) return;
             delete c2sTabGroup[tabId];
-            if (tabsOf(gid).length === 0) { var gone = c2sGroups[gid]; delete c2sGroups[gid]; if (gone) evRemoved.__emit(Object.assign({}, gone)); }
+            dropIfEmpty(gid);
             c2sGroupsWrite();
           });
         }
