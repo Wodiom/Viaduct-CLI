@@ -103,3 +103,27 @@ test("an extension that never named a panel page keeps its popup", async () => {
   await boot(s, { action: { default_popup: "popup.html" } }).sidePanel.open({ windowId: 1 });
   assert.equal(s.shown(), "popup.html");
 });
+
+test("a click opens the panel once the extension asks for that and clears its popup", async () => {
+  const s = safari("popup.html");
+  const chrome = boot(s, { side_panel: { default_path: "panel.html" }, action: { default_popup: "popup.html" } });
+  await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+  assert.equal(s.popup, "popup.html", "a popup of its own comes first");
+  await chrome.action.setPopup({ popup: "" });
+  assert.equal(s.popup, "panel.html");
+  assert.equal((await chrome.sidePanel.getPanelBehavior()).openPanelOnActionClick, true);
+  await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false });
+  assert.equal(s.popup, "", "the click is the extension's again");
+});
+
+test("clearing the popup first works too, and a tab's popup is left alone", async () => {
+  const s = safari("");
+  const chrome = boot(s, { side_panel: { default_path: "panel.html" }, action: {} });
+  await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+  assert.equal(s.popup, "panel.html");
+  await chrome.sidePanel.setOptions({ path: "other.html" });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(s.popup, "other.html");
+  await chrome.action.setPopup({ popup: "own.html" });
+  assert.equal(s.popup, "own.html");
+});

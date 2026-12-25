@@ -2233,6 +2233,7 @@ var __C2S_DEBUG__ = false;
       if (!opts || typeof opts.path !== "string" || !opts.path) return;
       panelPath = opts.path;
       panelKnown = true;
+      if (panelStandsIn) wirePanelToClick().catch(function () {});
       var ss = c2sSession();
       if (!ss || typeof ss.set !== "function") return;
       var o = {}; o[C2S_PANEL_PATH_KEY] = panelPath;
@@ -2279,11 +2280,38 @@ var __C2S_DEBUG__ = false;
         if (typeof opts === "function") cb = opts;
         return settleCall(currentPath().then(function (path) { return { path: path, enabled: true }; }), cb);
       },
-      setPanelBehavior: function (behavior, cb) { return settleCall(Promise.resolve(), cb); },
-      getPanelBehavior: function (cb) { return settleCall(Promise.resolve({}), cb); },
+      setPanelBehavior: function (behavior, cb) { return settleCall(setPanelBehavior(behavior), cb); },
+      getPanelBehavior: function (cb) { return settleCall(Promise.resolve({ openPanelOnActionClick: clickOpensPanel }), cb); },
       onOpened: c2sPanelOpened,
       onClosed: c2sPanelClosed,
     };
+    // While openPanelOnActionClick is on, Chrome opens the panel for a click on a toolbar
+    // button without a popup; MetaMask turns it on and clears its popup. A click in Safari
+    // can only show the popup, so the panel page stands in as one, or the button is dead.
+    var clickOpensPanel = false, panelStandsIn = false, nativeSetPopup = null;
+    function wirePanelToClick() {
+      return currentPath().then(function (path) {
+        panelStandsIn = clickOpensPanel && panelKnown;
+        return nativeSetPopup({ popup: panelStandsIn ? path : "" });
+      });
+    }
+    function setPanelBehavior(behavior) {
+      var action = chrome.action;
+      if (!behavior || typeof behavior.openPanelOnActionClick !== "boolean") return Promise.resolve();
+      clickOpensPanel = behavior.openPanelOnActionClick;
+      if (!action || typeof action.setPopup !== "function") return Promise.resolve();
+      if (!nativeSetPopup) {
+        nativeSetPopup = action.setPopup.bind(action);
+        installOverride(action, "setPopup", function (details, cb) {
+          if (!details || details.tabId != null) return nativeSetPopup.apply(null, arguments);
+          if (clickOpensPanel && details.popup === "") return settleCall(wirePanelToClick(), cb);
+          panelStandsIn = false;
+          return nativeSetPopup.apply(null, arguments);
+        });
+      }
+      if (!clickOpensPanel) return panelStandsIn ? wirePanelToClick() : Promise.resolve();
+      return actionPopup().then(function (popup) { return popup === "" ? wirePanelToClick() : undefined; });
+    }
     // A side panel lays out against the height Chrome docks it at; a popover takes its
     // size from the page, and `height: 100%` of nothing collapses. The conversion sizes
     // the page it wires as the popover. Any other panel sizes itself here, where it is
