@@ -995,13 +995,6 @@ async function main(): Promise<void> {
     }
   }
 
-  // Every report of "your fix didn't work" starts with figuring out which version
-  // actually ran, and nothing in a run used to say. The GUI compounds it: it updates
-  // its bundled CLI in the background, so the user cannot know which one their
-  // conversion used either. One line on stderr — it lands in a pasted terminal log and
-  // in the app's log pane, and stdout stays clean for --analyze --json.
-  info(`viaduct ${pkgVersion()}`);
-
   // The JSON modes owe stdout one object however the run ends, a failure before any
   // conversion included: {error, convertible:false} for --analyze, {ok:false, error}
   // for --test. Returning from main (not process.exit) lets a piped stdout drain.
@@ -1021,6 +1014,35 @@ async function main(): Promise<void> {
     const err = writeResult(resultPath, buildResult(r));
     if (err) warn(`Could not write --result ${resultPath}: ${err}`);
   };
+
+  let device: IosDevice | undefined;
+  // Download scratch dirs in flight. Each is removed per-iteration in a finally, but a
+  // process.exit() on an error path skips that finally — a single exit handler drains
+  // whatever is still tracked, so nothing leaks no matter which path exits. (One
+  // handler, not one-per-input: avoids Node's MaxListenersExceededWarning on big
+  // URL batches and frees each archive as soon as its conversion finishes.)
+  const liveScratch = new Set<string>();
+  // One dir failing to remove (EPERM/EBUSY) must not abort cleanup of the rest.
+  process.on("exit", () => { for (const d of liveScratch) { try { rmSync(d, { recursive: true, force: true }); } catch {} } });
+  // Signal death skips 'exit' handlers entirely (Ctrl-C mid-download leaked the
+  // scratch dir). Route signals through process.exit so the cleanup above runs: once
+  // any xcodebuild/devicectl has stopped, then deferred one tick so convert()'s own
+  // handler (registered later, waiting on the same children, exits itself after its
+  // cleanup) still runs first when a conversion is in flight. Registered before the
+  // first line of output, so a cancel during the team or device lookups, which can take
+  // most of a minute, exits 130 too and still writes the --result file.
+  const onSignal = (signal: NodeJS.Signals) => {
+    void stopChildren(signal).then(() => setImmediate(() => process.exit(130)));
+    if (resultPath) report({ device, failure: { kind: "other", error: `Stopped by ${signal}.` } });
+  };
+  for (const s of FORWARDED_SIGNALS) process.on(s, onSignal);
+
+  // Every report of "your fix didn't work" starts with figuring out which version
+  // actually ran, and nothing in a run used to say. The GUI compounds it: it updates
+  // its bundled CLI in the background, so the user cannot know which one their
+  // conversion used either. One line on stderr — it lands in a pasted terminal log and
+  // in the app's log pane, and stdout stays clean for --analyze --json.
+  info(`viaduct ${pkgVersion()}`);
 
   if (values.test) {
     const stpError = !findTechnologyPreview()
@@ -1118,28 +1140,6 @@ async function main(): Promise<void> {
       process.exit(2);
     }
   }
-
-  let device: IosDevice | undefined;
-  // Download scratch dirs in flight. Each is removed per-iteration in a finally, but a
-  // process.exit() on an error path skips that finally — a single exit handler drains
-  // whatever is still tracked, so nothing leaks no matter which path exits. (One
-  // handler, not one-per-input: avoids Node's MaxListenersExceededWarning on big
-  // URL batches and frees each archive as soon as its conversion finishes.)
-  const liveScratch = new Set<string>();
-  // One dir failing to remove (EPERM/EBUSY) must not abort cleanup of the rest.
-  process.on("exit", () => { for (const d of liveScratch) { try { rmSync(d, { recursive: true, force: true }); } catch {} } });
-  // Signal death skips 'exit' handlers entirely (Ctrl-C mid-download leaked the
-  // scratch dir). Route signals through process.exit so the cleanup above runs: once
-  // any xcodebuild/devicectl has stopped, then deferred one tick so convert()'s own
-  // handler (registered later, waiting on the same children, exits itself after its
-  // cleanup) still runs first when a conversion is in flight. Registered before the
-  // device lookup, which can take most of a minute, so a cancel there still writes
-  // the --result file.
-  const onSignal = (signal: NodeJS.Signals) => {
-    void stopChildren(signal).then(() => setImmediate(() => process.exit(130)));
-    if (resultPath) report({ device, failure: { kind: "other", error: `Stopped by ${signal}.` } });
-  };
-  for (const s of FORWARDED_SIGNALS) process.on(s, onSignal);
 
   // Find the device before converting anything: a run that can only fail at the
   // install step should fail before the build, not after it.
