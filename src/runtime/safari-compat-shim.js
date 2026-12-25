@@ -2621,7 +2621,17 @@ var __C2S_DEBUG__ = false;
               else stampGroup(res);
               return res;
             };
-            if (hasCb) { var cb = args[cbIdx]; args[cbIdx] = function (r) { c2sGroupsReady.then(function () { cb(wrap(r)); }); }; return orig.apply(chrome.tabs, args); }
+            if (hasCb) {
+              var cb = args[cbIdx];
+              args[cbIdx] = function (r) {
+                // Safari clears lastError as soon as this returns, so a failure is
+                // passed on right here. There is no tab to stamp then anyway.
+                var failed = null; try { failed = chrome.runtime.lastError; } catch (e) {}
+                if (failed) { cb(r); return; }
+                c2sGroupsReady.then(function () { cb(wrap(r)); });
+              };
+              return orig.apply(chrome.tabs, args);
+            }
             var ret = orig.apply(chrome.tabs, args);
             return ret && typeof ret.then === "function" ? ret.then(function (r) { return c2sGroupsReady.then(function () { return wrap(r); }); }) : ret;
           };
