@@ -83,7 +83,7 @@ test("a stripped modifyHeaders rule is still applied to the extension's own matc
   assert.equal(calls[0].headers["anthropic-client-version"], "1.0.91");
   assert.equal(calls[0].headers["content-type"], "application/json", "the caller's own headers survive");
   assert.equal(calls[0].headers["user-agent"], undefined, "a forbidden header is not attempted in the browser");
-  assert.ok(store.__c2sDnrHeaderRules && store.__c2sDnrHeaderRules[1], "the rule is mirrored for the other contexts");
+  assert.ok(store.__c2sDnrSessionHeaderRules && store.__c2sDnrSessionHeaderRules.rules[1], "the rule is mirrored for the other contexts");
 });
 
 test("a request the rule's condition excludes is left alone, and a removed rule stops applying", async () => {

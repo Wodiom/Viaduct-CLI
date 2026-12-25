@@ -5810,6 +5810,8 @@ var __C2S_DEBUG__ = false;
       var seq = 1;
       var dlCreated = eventList(), dlChanged = eventList(), dlErased = eventList();
       var nowIso = function () { try { return new Date().toISOString(); } catch (e) { return ""; } };
+      var DL_EXACT = ["url", "finalUrl", "filename", "state", "mime", "danger", "error", "paused", "exists",
+        "startTime", "endTime", "bytesReceived", "totalBytes", "fileSize"];
       var matchItem = function (it, q) {
         if (!q) return true;
         // id can be a scalar or an array of ids; check the array form first, else the
@@ -5819,9 +5821,27 @@ var __C2S_DEBUG__ = false;
           if (Array.isArray(q.id)) { if (q.id.indexOf(it.id) < 0) return false; }
           else if (it.id !== q.id) return false;
         }
-        if (q.url != null && it.url !== q.url) return false;
-        if (q.state != null && it.state !== q.state) return false;
-        if (q.filename != null && it.filename !== q.filename) return false;
+        for (var i = 0; i < DL_EXACT.length; i++) if (q[DL_EXACT[i]] != null && it[DL_EXACT[i]] !== q[DL_EXACT[i]]) return false;
+        // Every term has to appear in the filename or url, and none that starts with "-".
+        var text = (it.filename + "\n" + it.url + "\n" + it.finalUrl).toLowerCase();
+        var terms = q.query == null ? [] : [].concat(q.query);
+        for (var t = 0; t < terms.length; t++) {
+          var term = String(terms[t]).toLowerCase(), not = term.length > 1 && term.charAt(0) === "-";
+          if ((text.indexOf(not ? term.slice(1) : term) >= 0) === not) return false;
+        }
+        try {
+          if (q.filenameRegex != null && !new RegExp(q.filenameRegex).test(it.filename)) return false;
+          if (q.urlRegex != null && !new RegExp(q.urlRegex).test(it.url)) return false;
+          if (q.finalUrlRegex != null && !new RegExp(q.finalUrlRegex).test(it.finalUrl)) return false;
+        } catch (e) { return false; } // not a pattern: nothing matches it
+        // Times are ISO strings or milliseconds. One that isn't set yet is in no range.
+        var ms = function (v) { return isNaN(+v) ? Date.parse(v) : +v; };
+        if (q.startedBefore != null && !(ms(it.startTime) < ms(q.startedBefore))) return false;
+        if (q.startedAfter != null && !(ms(it.startTime) > ms(q.startedAfter))) return false;
+        if (q.endedBefore != null && !(ms(it.endTime) < ms(q.endedBefore))) return false;
+        if (q.endedAfter != null && !(ms(it.endTime) > ms(q.endedAfter))) return false;
+        if (q.totalBytesGreater != null && !(it.totalBytes > q.totalBytesGreater)) return false;
+        if (q.totalBytesLess != null && !(it.totalBytes < q.totalBytesLess)) return false;
         return true;
       };
       // Real file, real name: the containing app's handler writes the bytes into
@@ -5847,12 +5867,24 @@ var __C2S_DEBUG__ = false;
           return { b64: btoa(s), size: bytes.length, mime: mime };
         } catch (e) { return null; }
       };
-      var hostDownload = function (url, filename, conflictAction) {
+      // The request Chrome makes for a download: the caller's method, headers and body,
+      // with the site's cookies. A server open to any origin refuses a request with
+      // cookies, so a plain one follows, unless that would post twice.
+      var fetchDownload = function (url, opts) {
+        if (/^blob:/i.test(url)) return fetch(url);
+        var init = { method: opts.method || "GET" };
+        if (Array.isArray(opts.headers)) init.headers = opts.headers.map(function (h) { return [h.name, h.value]; });
+        if (isPost(opts) && opts.body != null) init.body = opts.body;
+        var withCookies = fetch(url, Object.assign({ credentials: "include" }, init));
+        return isPost(opts) ? withCookies : withCookies.catch(function () { return fetch(url, init); });
+      };
+      var isPost = function (opts) { return String(opts.method || "GET").toUpperCase() === "POST"; };
+      var hostDownload = function (url, filename, opts) {
         var rt = chrome.runtime;
         if (!rt || typeof rt.sendNativeMessage !== "function" || typeof fetch !== "function") return Promise.resolve(null);
         var bytesP = /^data:/i.test(url)
           ? Promise.resolve(readDataUrl(url)).then(function (d) { if (!d) throw new Error("undecodable data: URL"); return d; })
-          : fetch(url).then(function (r) {
+          : Promise.resolve().then(function () { return fetchDownload(url, opts); }).then(function (r) {
               if (!r.ok && !/^blob:/i.test(url)) throw new Error("status " + r.status);
               return r.blob();
             }).then(function (b) {
@@ -5864,7 +5896,7 @@ var __C2S_DEBUG__ = false;
               });
             });
         return bytesP.then(function (payload) {
-          var env = { __c2sDownload: 1, filename: filename, base64: payload.b64, conflictAction: conflictAction || "uniquify" };
+          var env = { __c2sDownload: 1, filename: filename, base64: payload.b64, conflictAction: opts.conflictAction || "uniquify" };
           var p;
           try { p = rt.sendNativeMessage("application.id", env); } catch (e) { return null; }
           return Promise.resolve(p).then(function (reply) {
@@ -5887,23 +5919,21 @@ var __C2S_DEBUG__ = false;
           };
           items.push(item);
           dlCreated._emit(shallow(item));
-          var complete = function (saved) {
+          var failed = false;
+          var complete = function () {
             // Bail if the caller already canceled/paused this download — otherwise
             // we'd resurrect an interrupted item and emit a bogus transition.
             if (item.state !== "in_progress") return;
-            if (saved) {
-              item.filename = saved.path || saved.filename || item.filename;
-              item.fileSize = item.totalBytes = item.bytesReceived = saved.size || 0;
-              item.mime = saved.mime || "";
-            }
-            item.state = "complete"; item.endTime = nowIso();
-            dlChanged._emit({ id: id, state: { previous: "in_progress", current: "complete" } });
+            item.state = failed ? "interrupted" : "complete"; item.endTime = nowIso();
+            var delta = { id: id, state: { previous: "in_progress", current: item.state } };
+            if (failed) { item.error = "NETWORK_FAILED"; delta.error = { current: item.error }; }
+            dlChanged._emit(delta);
           };
           var legacy = function () {
             // No handler: navigate so WebKit's downloader takes over. blob:/data: go
             // through forceBlobDownload (WebKit navigates on a bare <a download> for
-            // these; window.open makes it save). No progress signal from WebKit →
-            // complete on the next tick.
+            // these; window.open makes it save). No progress signal from WebKit, so it
+            // counts as complete once started.
             var wentViaBlob = false;
             try {
               if (/^(blob:|data:)/i.test(url) && forceBlobDownload(url, opts.filename)) {
@@ -5916,21 +5946,31 @@ var __C2S_DEBUG__ = false;
                 chrome.tabs.create({ url: url, active: false });
               }
             } catch (e) {}
-            setTimeout(function () { complete(null); }, 0);
             // A blob download via window.open needs the page to STAY ALIVE until
             // WebKit has committed it; the common popover pattern closes the page in
             // the callback. ~350ms is enough for WebKit to take over the blob.
             return wentViaBlob ? 350 : 0;
           };
-          var settled = hostDownload(url, fname, opts.conflictAction).then(function (saved) {
-            if (saved) { complete(saved); return 0; }
-            return legacy();
+          var settled = hostDownload(url, fname, opts).then(function (saved) {
+            // A navigation can't post: it would save whatever a bare GET answers.
+            if (!saved && isPost(opts)) { failed = true; return 0; }
+            if (!saved) return legacy();
+            item.filename = saved.path || saved.filename || item.filename;
+            item.fileSize = item.totalBytes = item.bytesReceived = saved.size || 0;
+            item.mime = saved.mime || "";
+            return 0;
           });
-          var finish = settled.then(function (delay) {
-            return new Promise(function (res) { setTimeout(function () { res(id); }, delay); });
+          // The id only goes out once the bytes are safe, because a popup closes itself
+          // in the callback. Chrome hands it out when the download starts and reports the
+          // end later, so callers take the id, store it, and then listen for "complete":
+          // leave them a moment to do that before the event.
+          var started = settled.then(function (delay) {
+            return new Promise(function (res) {
+              setTimeout(function () { res(id); setTimeout(complete, 50); }, delay);
+            });
           });
-          if (typeof cb === "function") { finish.then(function () { try { cb(id); } catch (e) {} }); return; }
-          return finish;
+          if (typeof cb === "function") { started.then(function () { try { cb(id); } catch (e) {} }); return; }
+          return started;
         },
         search: function (q, cb) {
           var out = items.filter(function (it) { return matchItem(it, q); }).map(shallow);
@@ -7614,9 +7654,18 @@ var __C2S_DEBUG__ = false;
   // (User-Agent, Origin, Referer, ...) ride along to the native-host proxy retry,
   // which sets anything. Page subresources and WebSockets are out of reach and
   // stay unmodified. The registry is mirrored into storage.local because the
-  // background registers the rules and a panel makes the calls.
-  var dnrHeaderRules = Object.create(null); // id -> rule
-  var DNR_HDR_KEY = "__c2sDnrHeaderRules";
+  // background registers the rules and a panel makes the calls: Safari gives every
+  // context its own storage.session, so session rules can't live there. Dynamic and
+  // session rules are kept apart, since an id is scoped to its ruleset.
+  var dnrHeaderRules = { dynamic: Object.create(null), session: Object.create(null) }; // id -> rule
+  var DNR_HDR_KEY = { dynamic: "__c2sDnrHeaderRules", session: "__c2sDnrSessionHeaderRules" };
+  // Updates made before the stored rules were read, replayed on top of them. null once read.
+  var dnrHdrEarly = { dynamic: [], session: [] };
+  var dnrHdrLoaded = { dynamic: Promise.resolve(), session: Promise.resolve() };
+  // Safari gives no browser-start signal (see the storage.session mirror), so session
+  // rules left behind by an earlier browser session go when no background has run for
+  // this long.
+  var DNR_HDR_SESSION_TTL = 12 * 60 * 60 * 1000;
   var FORBIDDEN_HDR = /^(accept-charset|accept-encoding|access-control-request-headers|access-control-request-method|connection|content-length|cookie|cookie2|date|dnt|expect|host|keep-alive|origin|referer|set-cookie|te|trailer|transfer-encoding|upgrade|via|user-agent|proxy-.*|sec-.*)$/i;
   function dnrUrlFilterToRegExp(filter, caseSensitive) {
     var src = "";
@@ -7683,6 +7732,18 @@ var __C2S_DEBUG__ = false;
   try { if (Array.isArray(__C2S_PROXY_CONFIG__.dnrStatic)) dnrStaticRulesets = __C2S_PROXY_CONFIG__.dnrStatic; } catch (e) {}
   var dnrStaticEnabled = Object.create(null);
   var DNR_STATIC_KEY = "__c2sDnrStaticRulesets";
+  // Single static rules turned off with updateStaticRules: { rulesetId: [ruleId] }.
+  var dnrDisabledStatic = {};
+  var DNR_DISABLED_KEY = "__c2sDnrDisabledStaticRules";
+  function dnrReadDisabledStatic() {
+    return new Promise(function (resolve) {
+      var fin = function (res) { resolve((res && res[DNR_DISABLED_KEY]) || {}); };
+      try {
+        var p = api.storage.local.get(DNR_DISABLED_KEY, function (res) { try { void (api.runtime && api.runtime.lastError); } catch (e) {} fin(res); });
+        if (p && typeof p.then === "function") p.then(fin, function () { fin(null); });
+      } catch (e) { fin(null); }
+    });
+  }
   var dnrStaticStored = null; // the id list last read from or written to storage, as JSON
   var dnrStaticFromSafari = false;
   function dnrSetStaticEnabled(ids) {
@@ -7747,7 +7808,9 @@ var __C2S_DEBUG__ = false;
         });
         if (api.storage.onChanged && api.storage.onChanged.addListener) {
           api.storage.onChanged.addListener(internalListener(function (changes, area) {
-            if (area !== "local" || !changes || !changes[DNR_STATIC_KEY]) return;
+            if (area !== "local" || !changes) return;
+            if (changes[DNR_DISABLED_KEY]) dnrDisabledStatic = changes[DNR_DISABLED_KEY].newValue || {};
+            if (!changes[DNR_STATIC_KEY]) return;
             var nv = changes[DNR_STATIC_KEY].newValue;
             if (!Array.isArray(nv)) return;
             dnrStaticStored = JSON.stringify(nv.map(String).sort());
@@ -7755,6 +7818,7 @@ var __C2S_DEBUG__ = false;
           }));
         }
       }
+      dnrReadDisabledStatic().then(function (map) { dnrDisabledStatic = map; });
       // Safari's own answer outranks the stored copy; read it after the storage
       // load so the mirror only writes when the two differ.
       (sp || Promise.resolve()).then(dnrRefreshStaticEnabled).catch(function () {});
@@ -7769,9 +7833,14 @@ var __C2S_DEBUG__ = false;
     for (var si = 0; si < dnrStaticRulesets.length; si++) {
       var srs = dnrStaticRulesets[si];
       if (!srs || !dnrStaticEnabled[String(srs.id)] || !Array.isArray(srs.rules)) continue;
-      for (var sj = 0; sj < srs.rules.length; sj++) { if (dnrRuleMatchesOwnRequest(srs.rules[sj], url, method)) rules.push(srs.rules[sj]); }
+      var off = dnrDisabledStatic[srs.id] || [];
+      for (var sj = 0; sj < srs.rules.length; sj++) { if (off.indexOf(srs.rules[sj].id) < 0 && dnrRuleMatchesOwnRequest(srs.rules[sj], url, method)) rules.push(srs.rules[sj]); }
     }
-    for (var id in dnrHeaderRules) { if (dnrRuleMatchesOwnRequest(dnrHeaderRules[id], url, method)) rules.push(dnrHeaderRules[id]); }
+    // Session after dynamic, so at equal priority the session rule wins.
+    ["dynamic", "session"].forEach(function (store) {
+      var map = dnrHeaderRules[store];
+      for (var id in map) { if (dnrRuleMatchesOwnRequest(map[id], url, method)) rules.push(map[id]); }
+    });
     if (!rules.length) return null;
     rules.sort(function (a, b) { return (a.priority || 1) - (b.priority || 1); });
     var ops = [];
@@ -7795,40 +7864,77 @@ var __C2S_DEBUG__ = false;
     }
     return { applied: applied, forwarded: forwarded };
   }
-  function dnrNoteHeaderRules(opts) {
-    if (!opts) return;
+  function dnrUpdateHeaderMap(map, opts) {
     var changed = false;
-    if (Array.isArray(opts.removeRuleIds)) for (var r = 0; r < opts.removeRuleIds.length; r++) { if (dnrHeaderRules[opts.removeRuleIds[r]]) { delete dnrHeaderRules[opts.removeRuleIds[r]]; changed = true; } }
+    if (Array.isArray(opts.removeRuleIds)) for (var r = 0; r < opts.removeRuleIds.length; r++) { if (map[opts.removeRuleIds[r]]) { delete map[opts.removeRuleIds[r]]; changed = true; } }
     if (Array.isArray(opts.addRules)) for (var a = 0; a < opts.addRules.length; a++) {
       var rule = opts.addRules[a];
-      if (rule && rule.action && rule.action.type === "modifyHeaders" && rule.id != null) { dnrHeaderRules[rule.id] = rule; changed = true; }
+      if (!rule || rule.id == null) continue;
+      if (map[rule.id]) { delete map[rule.id]; changed = true; }
+      if (rule.action && rule.action.type === "modifyHeaders") { map[rule.id] = rule; changed = true; }
     }
-    if (!changed) return;
+    return changed;
+  }
+  function dnrSaveHeaderRules(store) {
     try {
-      if (api.storage && api.storage.local) {
-        var obj = {}; obj[DNR_HDR_KEY] = dnrHeaderRules;
-        var p = api.storage.local.set(obj, function () { try { void (api.runtime && api.runtime.lastError); } catch (e) {} });
-        if (p && typeof p.catch === "function") p.catch(function () {});
-      }
+      if (!api.storage || !api.storage.local) return;
+      var obj = {}; obj[DNR_HDR_KEY[store]] = store === "session" ? { t: Date.now(), rules: dnrHeaderRules.session } : dnrHeaderRules.dynamic;
+      var p = api.storage.local.set(obj, function () { try { void (api.runtime && api.runtime.lastError); } catch (e) {} });
+      if (p && typeof p.catch === "function") p.catch(function () {});
     } catch (e) {}
   }
-  try {
-    if (api.storage && api.storage.local) {
-      var loadHdr = function (res) {
-        var stored = res && res[DNR_HDR_KEY];
-        if (stored && typeof stored === "object") for (var id in stored) dnrHeaderRules[id] = stored[id];
-      };
-      var hp = api.storage.local.get(DNR_HDR_KEY, function (res) { try { void (api.runtime && api.runtime.lastError); } catch (e) {} loadHdr(res); });
-      if (hp && typeof hp.then === "function") hp.then(loadHdr, function () {});
+  function dnrNoteHeaderRules(store, opts) {
+    if (!opts) return;
+    var early = dnrHdrEarly[store];
+    if (early) early.push(opts);
+    if (dnrUpdateHeaderMap(dnrHeaderRules[store], opts) && !early) dnrSaveHeaderRules(store);
+  }
+  // The header rules of one ruleset, in the shape getDynamicRules/getSessionRules return.
+  function dnrKeptHeaderRules(store) {
+    return dnrHdrLoaded[store].then(function () {
+      var map = dnrHeaderRules[store], out = [];
+      for (var id in map) out.push(JSON.parse(JSON.stringify(map[id])));
+      return out;
+    });
+  }
+  ["dynamic", "session"].forEach(function (store) {
+    var key = DNR_HDR_KEY[store];
+    var take = function (stored) {
+      var rules = store === "session" ? stored && stored.rules : stored, map = Object.create(null);
+      if (rules && typeof rules === "object") for (var id in rules) map[id] = rules[id];
+      dnrHeaderRules[store] = map;
+    };
+    var loaded = function (stored) {
+      var early = dnrHdrEarly[store];
+      if (!early) return;
+      dnrHdrEarly[store] = null;
+      var save = false;
+      if (store === "session" && stored && c2sIsBackgroundDoc()) {
+        if (!(Date.now() - stored.t < DNR_HDR_SESSION_TTL)) stored = null;
+        save = true;
+      }
+      take(stored);
+      for (var i = 0; i < early.length; i++) if (dnrUpdateHeaderMap(dnrHeaderRules[store], early[i])) save = true;
+      if (save) dnrSaveHeaderRules(store);
+    };
+    try {
+      if (!api.storage || !api.storage.local) { loaded(null); return; }
+      dnrHdrLoaded[store] = new Promise(function (resolve) {
+        var fin = function (res) { loaded(res && res[key]); resolve(); };
+        try {
+          var hp = api.storage.local.get(key, function (res) { try { void (api.runtime && api.runtime.lastError); } catch (e) {} fin(res); });
+          if (hp && typeof hp.then === "function") hp.then(fin, function () { fin(null); });
+        } catch (e) { fin(null); }
+      });
       if (api.storage.onChanged && api.storage.onChanged.addListener) {
         api.storage.onChanged.addListener(internalListener(function (changes, area) {
-          if (area !== "local" || !changes || !changes[DNR_HDR_KEY]) return;
-          dnrHeaderRules = Object.create(null);
-          var nv = {}; nv[DNR_HDR_KEY] = changes[DNR_HDR_KEY].newValue; loadHdr(nv);
+          if (area !== "local" || !changes || !changes[key]) return;
+          var nv = changes[key].newValue;
+          if (dnrHdrEarly[store]) loaded(nv); else take(nv);
         }));
       }
-    }
-  } catch (e) {}
+    } catch (e) {}
+  });
 
   // Safari ACCEPTS a declarativeNetRequest modifyHeaders rule and then never acts on
   // it. Measured on Safari 26.6.2 with a converted extension holding all-website
@@ -7857,6 +7963,69 @@ var __C2S_DEBUG__ = false;
       UnsupportedRegexReason: { SYNTAX_ERROR: "syntaxError", MEMORY_LIMIT_EXCEEDED: "memoryLimitExceeded" },
     };
     for (var dk in dnrEnums) { if (!dnrNs[dk]) { try { dnrNs[dk] = dnrEnums[dk]; } catch (e) {} } }
+    // Chrome's limits and ruleset ids. Safari ships only the ruleset counts and the
+    // combined dynamic + session cap.
+    var dnrConsts = {
+      DYNAMIC_RULESET_ID: "_dynamic", SESSION_RULESET_ID: "_session",
+      GUARANTEED_MINIMUM_STATIC_RULES: 30000,
+      MAX_NUMBER_OF_STATIC_RULESETS: 100, MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: 50,
+      MAX_NUMBER_OF_DYNAMIC_RULES: 30000, MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES: 5000,
+      MAX_NUMBER_OF_SESSION_RULES: 5000, MAX_NUMBER_OF_UNSAFE_SESSION_RULES: 5000,
+      MAX_NUMBER_OF_REGEX_RULES: 1000,
+      GETMATCHEDRULES_QUOTA_INTERVAL: 10, MAX_GETMATCHEDRULES_CALLS_PER_INTERVAL: 20,
+    };
+    for (var dc in dnrConsts) { if (dnrNs[dc] === undefined) { try { dnrNs[dc] = dnrConsts[dc]; } catch (e) {} } }
+    var dnrDual = function (p, cb) {
+      if (typeof cb !== "function") return p;
+      p.then(function (v) { setLastErr(null); try { cb(v); } catch (e) {} }, function (e) {
+        callbackWithError(String((e && e.message) || e), cb);
+      });
+    };
+    // Safari can't turn off a single static rule. Remember which ones the extension
+    // turned off, so what it reads back is what it set and a blocker that asks before
+    // registering its own rules (AdGuard) gets past the question. Safari keeps applying
+    // the rule; only the header rules the shim applies itself really stop.
+    if (typeof dnrNs.updateStaticRules !== "function" && typeof dnrNs.getDisabledRuleIds !== "function") {
+      var dnrStaticTail = Promise.resolve();
+      installOverride(dnrNs, "getDisabledRuleIds", function (opts, cb) {
+        return dnrDual(dnrStaticTail.then(dnrReadDisabledStatic).then(function (map) {
+          return (map[opts && opts.rulesetId] || []).slice();
+        }), cb);
+      });
+      installOverride(dnrNs, "updateStaticRules", function (opts, cb) {
+        var update = dnrStaticTail.then(dnrReadDisabledStatic).then(function (map) {
+          var id = opts && opts.rulesetId, on = (opts && opts.enableRuleIds) || [], off = (opts && opts.disableRuleIds) || [];
+          var ids = (map[id] || []).filter(function (r) { return on.indexOf(r) < 0 && off.indexOf(r) < 0; }).concat(off);
+          if (ids.length) map[id] = ids; else delete map[id];
+          dnrDisabledStatic = map;
+          if (off.length) dbg("[c2s] DNR updateStaticRules: Safari keeps applying " + off.length + " rule(s) turned off in " + id);
+          var obj = {}; obj[DNR_DISABLED_KEY] = map;
+          return api.storage.local.set(obj);
+        }).then(function () {});
+        dnrStaticTail = update.catch(function () {});
+        return dnrDual(update, cb);
+      });
+    }
+    // What is left of the guaranteed minimum once the enabled rulesets are counted.
+    // The rule files can't change while the extension runs, so each is counted once.
+    if (typeof dnrNs.getAvailableStaticRuleCount !== "function") {
+      var dnrRuleCounts = Object.create(null);
+      var dnrCountRules = function (path) {
+        if (!dnrRuleCounts[path]) {
+          dnrRuleCounts[path] = fetch(chrome.runtime.getURL(path)).then(function (r) { return r.json(); })
+            .then(function (rules) { return Array.isArray(rules) ? rules.length : 0; }, function () { return 0; });
+        }
+        return dnrRuleCounts[path];
+      };
+      installOverride(dnrNs, "getAvailableStaticRuleCount", function (cb) {
+        return dnrDual(dnrReadStaticEnabled().then(function (ids) {
+          var m = chrome.runtime.getManifest(), res = (m.declarative_net_request && m.declarative_net_request.rule_resources) || [];
+          return Promise.all(res.filter(function (r) { return ids ? ids.indexOf(r.id) >= 0 : r.enabled; }).map(function (r) { return dnrCountRules(r.path); }));
+        }).then(function (counts) {
+          return Math.max(0, dnrNs.GUARANTEED_MINIMUM_STATIC_RULES - counts.reduce(function (a, b) { return a + b; }, 0));
+        }), cb);
+      });
+    }
     if (!dnrNs.onRuleMatchedDebug) { try { dnrNs.onRuleMatchedDebug = event(); } catch (e) {} }
     var stripModifyHeaders = function (opts) {
       if (!opts || !Array.isArray(opts.addRules)) return opts;
@@ -7989,7 +8158,7 @@ var __C2S_DEBUG__ = false;
         }
       };
       var wrapped = function (opts, cb) {
-        try { dnrNoteHeaderRules(opts); } catch (e) {}
+        try { dnrNoteHeaderRules(name === "updateSessionRules" ? "session" : "dynamic", opts); } catch (e) {}
         try { dnrNoteNavRules(name === "updateSessionRules" ? "session" : "dynamic", opts); } catch (e) {}
         try { opts = stripModifyHeaders(opts); } catch (e) {}
         try { opts = stripRefusedTypes(opts); } catch (e) {}
@@ -8046,6 +8215,35 @@ var __C2S_DEBUG__ = false;
     };
     wrapDnrUpdate("updateSessionRules");
     wrapDnrUpdate("updateDynamicRules");
+    // List the header rules kept above next to Safari's own: an extension clears its
+    // rules by removing every id these return, and one it can't see it can't remove.
+    var wrapDnrGet = function (name, store) {
+      var orig = dnrNs[name];
+      if (typeof orig !== "function" || orig.__c2sWrapped) return;
+      var wrapped = function (filter, cb) {
+        if (typeof filter === "function") { cb = filter; filter = undefined; }
+        var listed = new Promise(function (resolve, reject) {
+          var done = function (list) {
+            var err = null;
+            try { err = chrome.runtime && chrome.runtime.lastError; } catch (e) {}
+            if (err) reject(new Error(err.message || String(err))); else resolve(list);
+          };
+          var p = filter == null ? orig.call(dnrNs, done) : orig.call(dnrNs, filter, done);
+          if (p && typeof p.then === "function") p.then(resolve, reject);
+        }).then(function (list) {
+          return dnrKeptHeaderRules(store).then(function (kept) {
+            var all = (Array.isArray(list) ? list : []).concat(kept);
+            // Safari ignores ruleIds and lists every rule.
+            var ids = filter && Array.isArray(filter.ruleIds) ? filter.ruleIds : null;
+            return ids ? all.filter(function (r) { return ids.indexOf(r.id) >= 0; }) : all;
+          });
+        });
+        return dnrDual(listed, cb);
+      };
+      if (installOverride(dnrNs, name, wrapped)) wrapped.__c2sWrapped = true;
+    };
+    wrapDnrGet("getDynamicRules", "dynamic");
+    wrapDnrGet("getSessionRules", "session");
     // Follow the extension's own ruleset toggles so a carried static header rule
     // stops (or starts) applying with its ruleset. The call itself goes through
     // untouched; afterwards Safari is asked what is on, or, if it can't say, the
@@ -8446,9 +8644,8 @@ var __C2S_DEBUG__ = false;
     }
     function b64encode(data) {
       var bytes;
-      if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
-      else if (data && data.buffer instanceof ArrayBuffer) bytes = new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength);
-      else return "";
+      if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      else bytes = new Uint8Array(data);
       var bin = "";
       for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
       return btoa(bin);
@@ -8467,9 +8664,10 @@ var __C2S_DEBUG__ = false;
       } catch (e) { return false; }
     }
 
-    // Minimal WebSocket implementation over the broker relay. EventTarget-backed so
-    // both on* handlers and addEventListener (apps use either) work.
-    function TunnelWS(url) {
+    // What both emulated sockets share: an EventTarget with a WebSocket's members. Each
+    // on* handler is a real listener, so it runs during the dispatch, with event.target
+    // set, in the order it was added among the others.
+    function socketBase(url) {
       var self = new EventTarget();
       self.url = String(url);
       self.readyState = 0; // CONNECTING
@@ -8477,23 +8675,59 @@ var __C2S_DEBUG__ = false;
       self.protocol = "";
       self.extensions = "";
       self.binaryType = "blob";
-      self.onopen = null; self.onmessage = null; self.onerror = null; self.onclose = null;
       self.CONNECTING = 0; self.OPEN = 1; self.CLOSING = 2; self.CLOSED = 3;
+      ["open", "message", "error", "close"].forEach(function (type) {
+        var handler = null, run = function (ev) { return handler.call(self, ev); };
+        Object.defineProperty(self, "on" + type, {
+          get: function () { return handler; },
+          set: function (fn) {
+            var had = handler;
+            handler = typeof fn === "function" ? fn : null;
+            if (handler && !had) self.addEventListener(type, run);
+            else if (!handler && had) self.removeEventListener(type, run);
+          },
+          enumerable: true, configurable: true,
+        });
+      });
+      // For `instanceof WebSocket`. Last: the own members above have to exist already,
+      // since assigning to the prototype's getters does nothing.
+      try { Object.setPrototypeOf(self, Native.prototype); } catch (e) {}
+      return self;
+    }
+
+    // Minimal WebSocket implementation over the broker relay.
+    function TunnelWS(url, protocols) {
+      var offered = protocols === undefined ? [] : [].concat(protocols).map(String);
+      offered.forEach(function (p, i) {
+        if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+$/i.test(p) || offered.indexOf(p) !== i) throw new DOMException("Wrong protocol for WebSocket '" + p + "'", "SyntaxError");
+      });
+      var self = socketBase(url);
       var id = uid("ws-"), openFired = false, closedFired = false, queued = [], pollT = null, chunks = {};
-      function fire(type, ev) {
-        var h = self["on" + type];
-        if (typeof h === "function") { try { h.call(self, ev); } catch (e) {} }
-        try { self.dispatchEvent(ev); } catch (e) {}
+      function fire(type, ev) { try { self.dispatchEvent(ev); } catch (e) {} }
+      function post(env) { callHost(env).then(function () {}, function () {}); }
+      // Reading a Blob takes a turn or more. Whatever is sent (or closed) meanwhile
+      // waits behind it, so frames leave in the order they were sent.
+      var reading = null;
+      function behind(step) {
+        var mine = reading = (reading || Promise.resolve()).then(step).catch(function (e) {
+          dbg("[c2s] ws tunnel: Blob not sent, " + String((e && e.message) || e));
+        }).then(function () { if (reading === mine) reading = null; });
       }
       function rawSend(data) {
         var env = { op: "wssend", wsId: id };
-        if (typeof data === "string") { env.kind = "text"; env.text = data; }
-        else { env.kind = "binary"; env.b64 = b64encode(data); }
-        callHost(env).then(function () {}, function () {});
+        if (data && typeof data.arrayBuffer === "function") {
+          behind(function () {
+            return data.arrayBuffer().then(function (buf) { env.kind = "binary"; env.b64 = b64encode(buf); post(env); });
+          });
+          return;
+        }
+        if (ArrayBuffer.isView(data) || /^\[object (Shared)?ArrayBuffer\]$/.test(Object.prototype.toString.call(data))) { env.kind = "binary"; env.b64 = b64encode(data); }
+        else { env.kind = "text"; env.text = String(data); }
+        if (reading) behind(function () { post(env); }); else post(env);
       }
-      function markOpen() {
+      function markOpen(protocol) {
         if (openFired || self.readyState === 3) return;
-        openFired = true; self.readyState = 1;
+        openFired = true; self.readyState = 1; self.protocol = protocol || "";
         dbg("[c2s] ws tunnel open " + self.url.replace(/\?.*$/, ""));
         var q = queued; queued = [];
         for (var i = 0; i < q.length; i++) rawSend(q[i]);
@@ -8545,7 +8779,7 @@ var __C2S_DEBUG__ = false;
         callHost({ op: "wspoll", wsId: id }).then(function (r) {
           if (self.readyState === 3) return;
           if (!r) { pollT = setTimeout(poll, 200); return; }
-          if (r.open) markOpen();
+          if (r.open) markOpen(r.protocol);
           var msgs = r.messages;
           if (msgs && msgs.length) for (var i = 0; i < msgs.length; i++) deliver(msgs[i]);
           if (r.closed) { closeLocal(r.code || 1006, false); return; }
@@ -8562,10 +8796,13 @@ var __C2S_DEBUG__ = false;
       self.close = function (code) {
         if (self.readyState >= 2) return;
         self.readyState = 2;
-        callHost({ op: "wsclose", wsId: id }).then(function () {}, function () {});
+        var bye = { op: "wsclose", wsId: id };
+        if (reading) behind(function () { post(bye); }); else post(bye);
         closeLocal(code || 1000, true);
       };
-      callHost({ op: "wsopen", wsId: id, url: self.url, origin: ORIGIN }).then(function (r) {
+      var openEnv = { op: "wsopen", wsId: id, url: self.url, origin: ORIGIN };
+      if (offered.length) openEnv.protocols = offered;
+      callHost(openEnv).then(function (r) {
         if (r && r.error) { fail(); return; }
         poll();
       }, function () { fail(); });
@@ -8609,12 +8846,7 @@ var __C2S_DEBUG__ = false;
       } catch (e) {}
     }
     function FailoverWS(url, protocols) {
-      var self = new EventTarget();
-      self.url = String(url);
-      self.readyState = 0;
-      self.bufferedAmount = 0;
-      self.protocol = "";
-      self.extensions = "";
+      var self = socketBase(url);
       var binaryType = "blob";
       try {
         Object.defineProperty(self, "binaryType", {
@@ -8623,14 +8855,8 @@ var __C2S_DEBUG__ = false;
           configurable: true,
         });
       } catch (e) { self.binaryType = binaryType; }
-      self.onopen = null; self.onmessage = null; self.onerror = null; self.onclose = null;
-      self.CONNECTING = 0; self.OPEN = 1; self.CLOSING = 2; self.CLOSED = 3;
       var inner = null, opened = false, tunneled = false, closedByApp = false, queued = [];
-      function fire(type, ev) {
-        var h = self["on" + type];
-        if (typeof h === "function") { try { h.call(self, ev); } catch (e) {} }
-        try { self.dispatchEvent(ev); } catch (e) {}
-      }
+      function fire(type, ev) { try { self.dispatchEvent(ev); } catch (e) {} }
       function attach(ws) {
         inner = ws;
         try { ws.binaryType = binaryType; } catch (e) {}
@@ -8656,7 +8882,7 @@ var __C2S_DEBUG__ = false;
           if (!opened && !tunneled && !closedByApp) {
             tunneled = true;
             dbg("[c2s] ws handshake refused by " + self.url.replace(/\?.*$/, "") + " (code=" + (ev && ev.code) + "), re-establishing through the native tunnel");
-            attach(TunnelWS(self.url));
+            attach(TunnelWS(self.url, protocols));
             return;
           }
           self.readyState = 3;
@@ -8681,7 +8907,7 @@ var __C2S_DEBUG__ = false;
     }
 
     function WS(url, protocols) {
-      if (shouldTunnel(url)) return TunnelWS(url);
+      if (shouldTunnel(url)) return TunnelWS(url, protocols);
       if (isDeclaredBackend(url)) return FailoverWS(url, protocols);
       var ws = (protocols === undefined) ? new Native(url) : new Native(url, protocols);
       traceNative(ws, url);
@@ -9591,11 +9817,52 @@ var __C2S_DEBUG__ = false;
         } catch (e) { finish(null); }
       });
     }
+    // Hold on to a request's body for a possible retry, before the first fetch consumes
+    // it. Returns a function that reads it: a promise for { body } when it is text, or
+    // { bodyB64, type } for bytes, which JSON can't carry as they are. The promise
+    // rejects when the body can't be read a second time (a stream), so the caller gets
+    // the original failure instead of a request sent without its body.
+    function holdBody(input, init) {
+      var b = init && init.body, held = null, isRequest = false;
+      var unreadable = function () { return Promise.reject(new Error("request body can't be read again")); };
+      if (typeof b === "string") return function () { return Promise.resolve({ body: b }); };
+      try {
+        if (b == null) {
+          isRequest = !!(input && typeof input.clone === "function");
+          if (!isRequest) return function () { return Promise.resolve({ body: null }); };
+          held = input.clone();
+        } else if (typeof URLSearchParams !== "undefined" && b instanceof URLSearchParams) {
+          var form = b.toString();
+          return function () { return Promise.resolve({ body: form }); };
+        } else if (typeof b.getReader === "function") {
+          return unreadable;
+        } else {
+          held = new Response(b);
+        }
+      } catch (e) { return unreadable; }
+      return function () {
+        return held.arrayBuffer().then(function (buf) {
+          if (!buf.byteLength) return { body: null };
+          // A Request doesn't say whether it was given text or bytes.
+          if (isRequest) { try { return { body: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf) }; } catch (e) {} }
+          var bytes = new Uint8Array(buf), bin = "";
+          for (var i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+          return { bodyB64: btoa(bin), type: held.headers.get("content-type") || "" };
+        });
+      };
+    }
     // Resolve to a real Response built from the host's reply, or reject so the
     // caller sees a normal failure. Body is base64 to survive JSON transport.
-    function proxyFetch(url, method, headers, body) {
+    function proxyFetch(url, method, headers, payload, signal) {
       return gatherCookieHeader(url).then(function (cookie) {
-      var msg = { __c2sProxy: true, url: url, method: method || "GET", headers: headers || {}, body: body || null, cookie: cookie || "" };
+      if (signal && signal.aborted) throw new Error("aborted");
+      var msg = { __c2sProxy: true, url: url, method: method || "GET", headers: headers || {}, body: payload.body || null, cookie: cookie || "" };
+      if (payload.bodyB64) {
+        msg.bodyB64 = payload.bodyB64;
+        // The browser derives this one from the body (a FormData boundary, a Blob's type)
+        // and sends none for bare bytes, which URLSession would label a urlencoded form.
+        if (!msg.headers["content-type"]) msg.headers["content-type"] = payload.type || "application/octet-stream";
+      }
       return sendToHost(msg).then(function (r) {
         if (!r || r.error) throw new Error((r && r.error) || "native host: empty reply");
         var bytes = null;
@@ -9649,7 +9916,8 @@ var __C2S_DEBUG__ = false;
       g.fetch = function (input, init) {
         var url = "";
         try {
-          url = typeof input === "string" ? input : (input && input.url) || "";
+          // A string, a Request, or anything else fetch() stringifies (a URL object).
+          url = typeof input === "string" ? input : (input && input.url) || String(input);
           if (ANTH.test(url)) {
             var base = init || {};
             var srcH = base.headers || (typeof input !== "string" && input && input.headers) || {};
@@ -9679,22 +9947,16 @@ var __C2S_DEBUG__ = false;
           }
         } catch (e) {}
         var willProxy = shouldProxy(url);
-        // A Request's body is disturbed synchronously by the first fetch, so clone it
+        // A Request's body is disturbed synchronously by the first fetch, so hold it
         // BEFORE calling _fetch — a clone taken afterward throws "body already used".
-        var bodyClone = null;
-        if (willProxy && typeof input !== "string" && input && typeof input.clone === "function" && !(init && "body" in init)) {
-          try { bodyClone = input.clone(); } catch (e) {}
-        }
+        var readBody = willProxy ? holdBody(input, init) : null;
         var self_ = this;
         var attempt = _fetch.call(self_, input, init);
         dbg("[c2s] fetch", url, "proxyEnabled=" + proxyEnabled, "willProxy=" + willProxy, "ctx=" + (isBackground ? "bg" : "page"));
         if (!willProxy) return attempt;
         // Capture request shape once for a possible proxy retry. Headers and body can
         // live on EITHER the init bag OR a Request input — read both, init winning per
-        // the fetch spec. A Request's body (and a non-string init.body) is only
-        // recoverable by reading it async; the first fetch already consumed `input`'s
-        // body, so clone it BEFORE that read. We resolve the body to a string promise
-        // so a 401/403 proxy retry resends the real payload instead of dropping it.
+        // the fetch spec.
         var reqMethod = (init && init.method) || (typeof input !== "string" && input && input.method) || "GET";
         var reqHeaders = headersToObj(
           (init && init.headers) ? new Headers(init.headers)
@@ -9702,22 +9964,25 @@ var __C2S_DEBUG__ = false;
             : null
         );
         if (fwdHeaders) for (var fh in fwdHeaders) reqHeaders[fh] = fwdHeaders[fh];
-        var reqBodyP = (function () {
-          try {
-            if (init && typeof init.body === "string") return Promise.resolve(init.body);
-            if (init && init.body && typeof init.body.toString === "function" && (typeof URLSearchParams !== "undefined" && init.body instanceof URLSearchParams)) return Promise.resolve(init.body.toString());
-            // Read the clone captured before the first fetch (see above).
-            if (bodyClone) return bodyClone.text().catch(function () { return null; });
-          } catch (e) {}
-          return Promise.resolve(null);
-        })();
-        var viaProxy = function () {
+        var sig = (init && init.signal !== undefined) ? init.signal : (typeof input !== "string" && input && input.signal);
+        // The host can't be interrupted, but the caller can: once it aborts, the retry
+        // rejects the way the platform fetch would, whatever `orElse` (the outcome that
+        // led to the retry) was. A request aborted before it reached the host is not sent.
+        var viaProxy = function (orElse) {
           dbg("[c2s] PROXY retry ->", url);
-          return reqBodyP.then(function (reqBody) {
-          return proxyFetch(url, reqMethod, reqHeaders, reqBody).then(
+          var aborted = function () { return sig.reason !== undefined ? sig.reason : new DOMException("The operation was aborted.", "AbortError"); };
+          var retry = readBody().then(function (payload) {
+            return proxyFetch(url, reqMethod, reqHeaders, payload, sig);
+          }).then(
             function (r) { dbg("[c2s] PROXY result", url, "status=" + r.status); return r; },
-            function (err) { dbg("[c2s] PROXY failed", url, String((err && err.message) || err)); throw err; }
+            function (err) { dbg("[c2s] PROXY failed", url, String((err && err.message) || err)); return orElse(); }
           );
+          if (!sig || typeof sig.addEventListener !== "function") return retry;
+          return new Promise(function (resolve, reject) {
+            var onAbort = function () { reject(aborted()); };
+            if (sig.aborted) onAbort(); else sig.addEventListener("abort", onAbort);
+            var done = function (settle) { return function (v) { sig.removeEventListener("abort", onAbort); settle(v); }; };
+            retry.then(done(resolve), done(reject));
           });
         };
         // A blocked cross-origin request surfaces as a rejected fetch (TypeError),
@@ -9726,14 +9991,13 @@ var __C2S_DEBUG__ = false;
         return attempt.then(
           function (resp) {
             dbg("[c2s] fetch resolved", url, "status=" + (resp && resp.status));
-            return (resp && (resp.status === 401 || resp.status === 403)) ? viaProxy().catch(function () { return resp; }) : resp;
+            return (resp && (resp.status === 401 || resp.status === 403)) ? viaProxy(function () { return resp; }) : resp;
           },
           function (netErr) {
             dbg("[c2s] fetch rejected", url, String((netErr && netErr.message) || netErr));
             // The caller cancelled it; a retry would send the request it took back.
-            var sig = (init && init.signal) || (typeof input !== "string" && input && input.signal);
             if (sig && sig.aborted) throw netErr;
-            return viaProxy().catch(function () { throw netErr; });
+            return viaProxy(function () { throw netErr; });
           }
         );
       };
@@ -9745,7 +10009,20 @@ var __C2S_DEBUG__ = false;
       var _setRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
       var _getResponseHeader = XMLHttpRequest.prototype.getResponseHeader;
       var _getAllResponseHeaders = XMLHttpRequest.prototype.getAllResponseHeaders;
-      var _abort = XMLHttpRequest.prototype.abort;
+      // open() starts a new request on the same object. End the emulated one the last
+      // send() may have left on it: cancel it if it is still running, and take its
+      // members off so the native ones answer again. A member the page has replaced
+      // since is the page's.
+      var dropEmulation = function (xhr) {
+        var own = xhr.__c2sEmulated;
+        if (!own) return;
+        xhr.__c2sEmulated = null;
+        own.cancel();
+        for (var name in own.members) {
+          var d = Object.getOwnPropertyDescriptor(xhr, name);
+          if (d && (d.get || d.value) === own.members[name]) delete xhr[name];
+        }
+      };
       // XHR is stateful: open() names the target, setRequestHeader() accumulates
       // headers, send() carries the body. Capture all three so a proxy host can be
       // replayed out-of-process exactly like the fetch wrapper above — same reason
@@ -9753,6 +10030,7 @@ var __C2S_DEBUG__ = false;
       // strips the site's cookies as third-party). Extensions that speak only XHR
       // (e.g. Salesforce Inspector's sfConn.rest/soap) get the identical rescue.
       XMLHttpRequest.prototype.open = function (m, u) {
+        try { dropEmulation(this); } catch (e) {}
         try {
           this.__c2sAnthropic = ANTH.test(String(u));
           this.__c2sMethod = String(m || "GET");
@@ -9760,28 +10038,37 @@ var __C2S_DEBUG__ = false;
           // Only fully-async proxy targets can be rescued: proxyFetch is Promise-based
           // and can't drive a synchronous xhr.send(). arguments[2] === false → sync.
           this.__c2sProxyTarget = (arguments.length < 3 || arguments[2] !== false) && shouldProxy(String(u));
-          this.__c2sHeaders = {};
+          this.__c2sHeaders = Object.create(null); // lower-cased name -> value, joined the way XHR joins repeats
+          this.__c2sOpenArgs = arguments;
         } catch (e) {}
         return _open.apply(this, arguments);
       };
       XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
-        try { if (this.__c2sProxyTarget) this.__c2sHeaders[name] = value; } catch (e) {}
-        return _setRequestHeader.apply(this, arguments);
+        var r = _setRequestHeader.apply(this, arguments);
+        try {
+          var h = this.__c2sHeaders, k = String(name).toLowerCase();
+          h[k] = k in h ? h[k] + ", " + value : String(value);
+        } catch (e) {}
+        return r;
       };
       XMLHttpRequest.prototype.send = function (body) {
-        try { if (this.__c2sAnthropic) this.setRequestHeader(HDR, "true"); } catch (e) {}
+        try { if (this.__c2sAnthropic && !(HDR in this.__c2sHeaders)) this.setRequestHeader(HDR, "true"); } catch (e) {}
         var xhr = this;
         var proxyTarget = false;
         try { proxyTarget = !!xhr.__c2sProxyTarget && !!g && typeof g.fetch === "function"; } catch (e) {}
         if (!proxyTarget) {
-          // Own DNR header rules on a direct XHR: settable headers only (XHR has no
-          // remove, and forbidden ones need the proxy, which this request skips).
+          // Own DNR header rules on a direct XHR: settable headers only (forbidden
+          // ones need the proxy, which this request skips). XHR can add to a header but
+          // not replace or remove one the caller set, so then open it again, which
+          // starts with no headers, keeps every other setting and fires nothing.
           try {
             var xops = dnrHeaderOpsFor(xhr.__c2sUrl, xhr.__c2sMethod);
             if (xops) {
-              var xh = {};
+              var had = xhr.__c2sHeaders, xh = Object.assign({}, had), reopen = false;
               dnrApplyHeaderOps(xops, xh);
-              for (var xk in xh) { try { _setRequestHeader.call(xhr, xk, xh[xk]); } catch (e) {} }
+              for (var hk in had) if (xh[hk] !== had[hk]) reopen = true;
+              if (reopen) _open.apply(xhr, xhr.__c2sOpenArgs);
+              for (var xk in xh) { if (reopen || !(xk in had)) { try { _setRequestHeader.call(xhr, xk, xh[xk]); } catch (e) {} } }
             }
           } catch (e) {}
           return _send.apply(this, arguments);
@@ -9803,7 +10090,8 @@ var __C2S_DEBUG__ = false;
         // so the caller observes the proxied result. Populated once the Response
         // is decoded; before that they mirror the pre-send state.
         var state = { readyState: 1, status: 0, statusText: "", responseText: "", response: rtype === "json" ? null : (rtype === "text" || rtype === "" ? "" : null), headers: {} };
-        function def(name, get) { try { Object.defineProperty(xhr, name, { configurable: true, get: get }); } catch (e) {} }
+        var own = xhr.__c2sEmulated = { members: {}, cancel: cancel };
+        function def(name, get) { try { Object.defineProperty(xhr, name, { configurable: true, get: get }); own.members[name] = get; } catch (e) {} }
         def("readyState", function () { return state.readyState; });
         def("status", function () { return state.status; });
         def("statusText", function () { return state.statusText; });
@@ -9813,15 +10101,33 @@ var __C2S_DEBUG__ = false;
           return state.responseText;
         });
         def("response", function () { return state.response; });
+        def("responseXML", function () {
+          if (rtype === "document") return state.response;
+          if (rtype !== "") { throw new Error("responseXML is only available when responseType is '' or 'document'"); }
+          if (state.readyState !== 4 || !state.responseText) return null;
+          if (state.xml === undefined) {
+            // Parsed on first read, and only a reply that says it is XML (or says
+            // nothing), as on a real XHR. A malformed one has no document.
+            state.xml = null;
+            try {
+              var type = state.headers["content-type"];
+              if (!type || /^[^;]*[\/+]xml\s*(;|$)/i.test(type)) {
+                var doc = new DOMParser().parseFromString(state.responseText, "application/xml");
+                if (!doc.getElementsByTagName("parsererror").length) state.xml = doc;
+              }
+            } catch (e) {}
+          }
+          return state.xml;
+        });
         def("responseURL", function () { return xhr.__c2sUrl || ""; });
         try {
-          xhr.getResponseHeader = function (name) {
+          own.members.getResponseHeader = xhr.getResponseHeader = function (name) {
             if (state.readyState < 2) return _getResponseHeader ? _getResponseHeader.apply(xhr, arguments) : null;
             var want = String(name).toLowerCase(), src = state.headers || {};
             for (var k in src) { if (Object.prototype.hasOwnProperty.call(src, k) && k.toLowerCase() === want) return src[k]; }
             return null;
           };
-          xhr.getAllResponseHeaders = function () {
+          own.members.getAllResponseHeaders = xhr.getAllResponseHeaders = function () {
             if (state.readyState < 2) return _getAllResponseHeaders ? _getAllResponseHeaders.apply(xhr, arguments) : "";
             var out = "", src = state.headers || {};
             for (var k in src) { if (Object.prototype.hasOwnProperty.call(src, k)) out += k.toLowerCase() + ": " + src[k] + "\r\n"; }
@@ -9869,19 +10175,23 @@ var __C2S_DEBUG__ = false;
         // fires nothing; the fetch result would then still arrive as a load. Abort
         // the emulated request the way the spec aborts a real one: cancel the fetch,
         // DONE with a network error, readystatechange, abort, loadend, then UNSENT.
-        var nativeSent = false, ctrl = null;
+        var ctrl = null;
         try { if (typeof AbortController === "function") { ctrl = new AbortController(); init.signal = ctrl.signal; } } catch (e) {}
+        // Stop the request without telling the caller. True when it was still running.
+        function cancel() {
+          if (settled) return false;
+          settled = true;
+          if (timer) { try { clearTimeout(timer); } catch (e) {} }
+          if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+          return true;
+        }
         function networkError() {
-          state.status = 0; state.statusText = ""; state.headers = {}; state.responseText = "";
+          state.status = 0; state.statusText = ""; state.headers = {}; state.responseText = ""; state.xml = null;
           state.response = (rtype === "" || rtype === "text") ? "" : null;
         }
         try {
-          xhr.abort = function () {
-            if (nativeSent) return _abort ? _abort.apply(xhr, arguments) : undefined;
-            if (!settled) {
-              settled = true;
-              if (timer) { try { clearTimeout(timer); } catch (e) {} }
-              if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+          own.members.abort = xhr.abort = function () {
+            if (cancel()) {
               networkError();
               state.readyState = 4;
               fire("readystatechange");
@@ -9938,9 +10248,8 @@ var __C2S_DEBUG__ = false;
         } catch (e) {
           // Synchronous throw building/dispatching the fetch: don't hang, don't
           // swallow — fall back to a native send (best effort for a direct hit).
-          if (timer) { try { clearTimeout(timer); } catch (e2) {} }
-          nativeSent = true;
-          try { return _send.apply(xhr, arguments); } catch (e2) { fail(e); }
+          dropEmulation(xhr);
+          return _send.apply(xhr, arguments);
         }
       };
       XMLHttpRequest.prototype.__c2sPatched = true;

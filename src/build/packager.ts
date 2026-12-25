@@ -485,7 +485,14 @@ class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling, URLSessio
             req.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
         req.httpShouldHandleCookies = false
-        if let body = dict["body"] as? String { req.httpBody = body.data(using: .utf8) }
+        // Text arrives as is, bytes as base64. Never send the request without a body it had.
+        if let b64 = dict["bodyB64"] {
+            guard let s = b64 as? String, let data = Data(base64Encoded: s) else {
+                self.reply(context, ["error": "proxy: bad request body"])
+                return
+            }
+            req.httpBody = data
+        } else if let body = dict["body"] as? String { req.httpBody = body.data(using: .utf8) }
 
         let cfg = URLSessionConfiguration.default
         cfg.httpShouldSetCookies = false
@@ -766,11 +773,14 @@ final class NMWS: NSObject, URLSessionWebSocketDelegate {
     var code = 0
     var lastSeen = Date()
     var clientId = ""
+    // The subprotocol the server picked, "" for none.
+    var proto = ""
     let lock = NSLock()
-    func connect(_ urlStr: String, _ origin: String) {
+    func connect(_ urlStr: String, _ origin: String, _ protocols: [String]) {
         guard let u = URL(string: urlStr) else { finish(1006); return }
         var req = URLRequest(url: u)
         if !origin.isEmpty { req.setValue(origin, forHTTPHeaderField: "Origin") }
+        if !protocols.isEmpty { req.setValue(protocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol") }
         let s = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
         session = s
         let t = s.webSocketTask(with: req)
@@ -825,7 +835,7 @@ final class NMWS: NSObject, URLSessionWebSocketDelegate {
         }
     }
     func urlSession(_ s: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol proto: String?) {
-        lock.lock(); open = true; lock.unlock()
+        lock.lock(); open = true; self.proto = proto ?? ""; lock.unlock()
         NMBroker.shared.blog("WS-OPEN cid=" + clientId)
     }
     func urlSession(_ s: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith c: URLSessionWebSocketTask.CloseCode, reason: Data?) {
@@ -1092,7 +1102,7 @@ final class NMBroker {
             }
             wsConns[wsId] = w
             lock.unlock()
-            w.connect(url, origin)
+            w.connect(url, origin, dict["protocols"] as? [String] ?? [])
             blog("wsopen cid=" + cid + " url=" + url)
             return ["ok": true]
         case "wssend":
@@ -1122,7 +1132,7 @@ final class NMBroker {
                 if !msgs.isEmpty && used + sz > 200_000 { break }
                 msgs.append(rec); pconn.inbox.removeFirst(); used += sz
             }
-            let isOpen = pconn.open; let isClosed = pconn.closed; let ccode = pconn.code
+            let isOpen = pconn.open; let isClosed = pconn.closed; let ccode = pconn.code; let proto = pconn.proto
             pconn.lock.unlock()
             blog("wspoll msgs=" + String(msgs.count) + (isClosed ? " CLOSED" : ""))
             if isClosed && msgs.isEmpty {
@@ -1130,7 +1140,7 @@ final class NMBroker {
                 lock.lock(); wsConns.removeValue(forKey: pid); lock.unlock()
                 return ["closed": true, "messages": [], "code": ccode]
             }
-            return ["messages": msgs, "open": isOpen, "closed": false]
+            return ["messages": msgs, "open": isOpen, "protocol": proto, "closed": false]
         case "wsclose":
             let xid = dict["wsId"] as? String ?? ""
             lock.lock(); let cw = wsConns.removeValue(forKey: xid); lock.unlock()
