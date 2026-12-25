@@ -35,7 +35,7 @@ import {
 } from "./build/packager.js";
 import { xcodeMajorVersion, sourceIconFor, glyphStats, invertsInDark, writeAppearanceAwareIcon } from "./build/appicon.js";
 import { writeICloudSyncEntitlements, kvstoreIdentifier, KVSTORE_ENTITLEMENT, grantNativeMessaging, rewriteStorageSyncAccess } from "./build/icloud-sync.js";
-import { setAsidePreviousProject, hadNativeHooks, finishProject, settlePreviousProject, cleanOutputDir, type PreviousProject } from "./build/developer-files.js";
+import { projectSources, setAsidePreviousProject, hadNativeHooks, finishProject, settlePreviousProject, cleanOutputDir, type PreviousProject } from "./build/developer-files.js";
 import { archiveAndExport } from "./build/archive.js";
 import { printIssues, countBlocking, writeReportFile } from "./analyze/report.js";
 import { info, ok, warn, fail, moveBundle, run, stopChildren, FORWARDED_SIGNALS } from "./util.js";
@@ -471,7 +471,8 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       return result;
     }
 
-    previous = setAsidePreviousProject(outputDir, appName);
+    const sources = projectSources(realOrSelf(opts.input), chromeId);
+    previous = setAsidePreviousProject(outputDir, appName, sources);
     info("Running safari-web-extension-packager …");
     const xcodeproj = runPackager({
       stagedDir: stageDir,
@@ -563,7 +564,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         warn("Native messaging needs the companion app's native host installed. The extension starts its container app (which hosts the broker) when it needs it, and the app quits with Safari.");
       }
     }
-    finishProject(previous, xcodeproj);
+    finishProject(previous, xcodeproj, sources);
 
     if (opts.openXcode) {
       const o = run("/usr/bin/open", ["-a", "Xcode", xcodeproj]);

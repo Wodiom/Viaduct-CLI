@@ -1,7 +1,7 @@
 import { readdirSync, existsSync, readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir, homedir } from "node:os";
-import { join, basename, dirname } from "node:path";
+import { join, basename, dirname, relative } from "node:path";
 import { run, runKillable, removeOnExit, moveBundle, info, warn, type RunResult } from "../util.js";
 import { readProjectFile, writeProjectFile, editSettingsBlocks, getSetting, setSetting, isExtensionBlock } from "./xcproj.js";
 import { SYNC_DISPATCH_SWIFT, syncHandlerSwift } from "./icloud-sync.js";
@@ -76,7 +76,8 @@ export function runPackager(opts: PackageOptions): string | null {
   // be the one patched.
   const expected = join(opts.outputDir, opts.appName, `${opts.appName}.xcodeproj`);
   if (existsSync(expected)) return expected;
-  const projects = findFiles(opts.outputDir, (n) => n.endsWith(".xcodeproj"), 4);
+  const projects = findFiles(opts.outputDir, (n) => n.endsWith(".xcodeproj"), 4)
+    .filter((p) => !/^\.[^/]+\.previous\//.test(relative(opts.outputDir, p)));
   // Prefer the project we just generated; a stale .xcodeproj from a prior run in a
   // reused outputDir can otherwise be picked (readdir order is not guaranteed).
   return projects.find((p) => sameName(basename(p), `${opts.appName}.xcodeproj`)) ?? projects[0] ?? null;
