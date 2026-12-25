@@ -8359,11 +8359,47 @@ var __C2S_DEBUG__ = false;
     };
     wrapDnrGet("getDynamicRules", "dynamic");
     wrapDnrGet("getSessionRules", "session");
-    // Follow the extension's own ruleset toggles so a carried static header rule
-    // stops (or starts) applying with its ruleset. The call itself goes through
-    // untouched; afterwards Safari is asked what is on, or, if it can't say, the
-    // toggle is taken at its word.
+    // Safari refuses two calls here that Chrome takes (measured in WebKit 27.3), and an ad
+    // blocker syncing its lists at startup makes both. Until its first rule compile is done,
+    // some 100 ms after an install or a launch, it can't switch the last rulesets off
+    // ("Failed to apply rules."), so try again shortly. And a ruleset to disable that isn't
+    // enabled fails the whole call ("The number of enabled static rulesets exceeds the
+    // limit"), so leave it out. Calls apply one at a time: each looks at what is on.
     var origToggle = dnrNs.updateEnabledRulesets;
+    if (typeof origToggle === "function" && !origToggle.__c2sWrapped && typeof dnrNs.getEnabledRulesets === "function") {
+      var dnrNativeToggle = origToggle, dnrNativeEnabled = dnrNs.getEnabledRulesets, dnrToggles = Promise.resolve();
+      var dnrRulesetIds = [], DNR_TOGGLE_WAITS = [100, 300, 1000, 3000, 9000];
+      try { dnrRulesetIds = chrome.runtime.getManifest().declarative_net_request.rule_resources.map(function (r) { return r.id; }); } catch (e) {}
+      var dnrApplyToggle = function (opts, waits) {
+        return new Promise(function (resolve) { resolve(dnrNativeToggle.call(dnrNs, opts)); }).catch(function (e) {
+          if (!waits.length || !/failed to apply rules/i.test(String((e && e.message) || e))) throw e;
+          return new Promise(function (resolve) { setTimeout(resolve, waits[0]); }).then(function () { return dnrApplyToggle(opts, waits.slice(1)); });
+        });
+      };
+      var dnrToggle = function (opts) {
+        if (!Array.isArray(opts.disableRulesetIds) || !opts.disableRulesetIds.length) return dnrApplyToggle(opts, DNR_TOGGLE_WAITS);
+        return Promise.resolve(dnrNativeEnabled.call(dnrNs)).then(function (on) {
+          var off = opts.disableRulesetIds.filter(function (id) { return on.indexOf(id) >= 0 || dnrRulesetIds.indexOf(id) < 0; });
+          if (!off.length && !(opts.enableRulesetIds && opts.enableRulesetIds.length)) return undefined;
+          return dnrApplyToggle(Object.assign({}, opts, { disableRulesetIds: off }), DNR_TOGGLE_WAITS);
+        });
+      };
+      origToggle = function (opts, cb) {
+        if (!opts || typeof opts !== "object") return dnrNativeToggle.apply(dnrNs, arguments);
+        var applied = dnrToggles.then(function () { return dnrToggle(opts); });
+        dnrToggles = applied.catch(function (e) { dbg("[c2s] DNR ruleset toggle failed:", String((e && e.message) || e)); });
+        // The first compile of an ad blocker's lists took 30 s here, and Adblock Plus answers
+        // no popup until this call is done. Past a few seconds the change goes on behind it.
+        var p = Promise.race([applied, new Promise(function (resolve) { setTimeout(resolve, 3000); })]);
+        if (typeof cb !== "function") return p;
+        p.then(function () { cb(); }, function (e) { callbackWithError(String((e && e.message) || e), cb); });
+        return undefined;
+      };
+      if (installOverride(dnrNs, "updateEnabledRulesets", origToggle) && !dnrStaticRulesets.length) origToggle.__c2sWrapped = true;
+    }
+    // Follow the extension's own ruleset toggles so a carried static header rule
+    // stops (or starts) applying with its ruleset. Afterwards Safari is asked what is on,
+    // or, if it can't say, the toggle is taken at its word.
     if (dnrStaticRulesets.length && typeof origToggle === "function" && !origToggle.__c2sWrapped) {
       var dnrToggled = function (opts) {
         dnrReadStaticEnabled().then(function (ids) {
