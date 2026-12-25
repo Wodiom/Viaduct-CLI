@@ -1,6 +1,7 @@
 import { readFileSync, existsSync, writeFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Manifest, Issue } from "../types.js";
+import { readActionClick } from "../runtime/action-click.js";
 
 /**
  * Parse JSON that may carry // and /* *\/ comments or trailing commas — both are
@@ -935,40 +936,6 @@ export function addSelfToConnectSrc<T extends string | Record<string, string> | 
   return out as T;
 }
 
-// True when a background script registers action.onClicked — i.e. the toolbar button's
-// behavior lives in code, not in a popup page. Same heuristic (and same signal) as the
-// shim's own detector in runtime/shim.ts; kept as a local copy here because shim.ts
-// already imports from this module, and reversing that edge to share one function would
-// create an import cycle. Both read the staged background source; neither owns the other.
-function backgroundRegistersActionOnClicked(manifest: Manifest, extPath: string): boolean {
-  const files: string[] = [];
-  const sw = manifest.background?.service_worker;
-  if (typeof sw === "string") files.push(sw);
-  for (const s of manifest.background?.scripts ?? []) if (typeof s === "string") files.push(s);
-  // Collective scan over all background files (not a per-file short-circuit): a non-empty
-  // setPopup ANYWHERE makes the button popup-driven, which wins over an onClicked
-  // registration in another file. Mirrors the shim's detector (runtime/shim.ts).
-  // Empty setPopup({popup:""}) clears the popup and doesn't count. The click is matched on
-  // the action's own event: contextMenus.onClicked and notifications.onClicked share the
-  // name, and a bundle using one of those does not drive its toolbar button from code. An
-  // aliased receiver (`t.onClicked.addListener`, t being chrome.action) counts when the
-  // file reads the action namespace off chrome/browser.
-  let sawOnClicked = false;
-  for (const rel of files) {
-    const p = join(extPath, rel.replace(/^\.?\//, ""));
-    if (!existsSync(p)) continue;
-    let src: string;
-    try { src = readFileSync(p, "utf-8"); } catch { continue; }
-    if (/setPopup\s*\(\s*\{[^}]*\bpopup\s*:\s*(["'`])(?!\1)[^"'`]/.test(src)) return false;
-    const readsAction = /\b(?:chrome|browser)\s*\??\.\s*(?:action|browserAction|pageAction)\b/.test(src);
-    for (const m of src.matchAll(/([\w$]+)\s*\??\.\s*onClicked\s*\??\.\s*addListener\s*\(/g)) {
-      if (m[1] === "contextMenus" || m[1] === "menus" || m[1] === "notifications") continue;
-      if (m[1] === "action" || m[1] === "browserAction" || m[1] === "pageAction" || readsAction) sawOnClicked = true;
-    }
-  }
-  return sawOnClicked;
-}
-
 /** Produce the Safari-ready manifest. Pure: does not write to disk. */
 export function transformManifest(
   m: Manifest,
@@ -1217,7 +1184,8 @@ export function transformManifest(
     );
     if (panelPath && existsSync(join(extPath, panelPath))) {
       action.default_popup = panelPath;
-    } else if (declaredAction && !backgroundRegistersActionOnClicked(out, extPath)) {
+    } else if (declaredAction) {
+      const click = readActionClick(extPath, out, [opts.shimFile, opts.polyfillFile]);
       // Only guess a popup page when the toolbar button has no other behavior. If the
       // background registers action.onClicked, the button is code-driven (it toggles
       // in-page UI, opens a tab, etc.), and the extension's own popup.html is usually a
@@ -1225,12 +1193,15 @@ export function transformManifest(
       // wiring it here hijacks the click into an orphan popover that never initializes
       // (Salesforce Inspector Reloaded: empty gray box). Leave default_popup unset so
       // wireActionClickBridge replays the real onClicked instead.
-      for (const candidate of ["popup.html", "sidepanel.html", "panel.html", "index.html"]) {
-        if (existsSync(join(extPath, candidate))) {
-          action.default_popup = candidate;
-          break;
-        }
-      }
+      //
+      // A click that opens a side panel is the exception: that page IS the button's UI,
+      // whether the manifest declares it (above) or the background sets its path at
+      // runtime (Claude in Chrome: `sidePanel.setOptions({path: "sidepanel.html?…"})`).
+      const guesses = click.codeDriven
+        ? [click.sidePanelPage]
+        : ["popup.html", "sidepanel.html", "panel.html", "index.html"];
+      const page = guesses.find((p) => p && existsSync(join(extPath, p)));
+      if (page) action.default_popup = page;
     }
   }
   // Don't inject an empty action onto extensions that never had a toolbar button.

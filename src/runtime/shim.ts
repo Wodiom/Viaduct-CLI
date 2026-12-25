@@ -7,7 +7,8 @@ import { TEMPLATE_DIR, RUNTIME_DIR } from "../paths.js";
 import { resolveI18nString } from "../manifest/manifest.js";
 import { walkScripts } from "../input/stage.js";
 import { importScriptsCalls, resolveScriptRef } from "./background-files.js";
-import { isWordChar, matchBalancedParen, matchesInCode, walkCode } from "./js-source.js";
+import { readActionClick } from "./action-click.js";
+import { matchBalancedParen, matchesInCode, memberChainStart, walkCode } from "./js-source.js";
 import { warn } from "../util.js";
 
 export const SHIM_FILENAME = "safari-compat-shim.js";
@@ -34,6 +35,17 @@ export const DEBUG_RPC_FILENAME = "debug-rpc.js";
 export const ICLOUD_SYNC_FILENAME = "icloud-sync.js";
 /** Where convert() leaves a --debug build's RPC token: next to CONVERSION_REPORT.md. */
 export const DEBUG_RPC_TOKEN_FILENAME = "debug-rpc.token";
+
+/** Scripts viaduct stages itself; a scan of the extension's own code passes over them. */
+const OWN_FILES = [
+  SHIM_FILENAME,
+  POLYFILL_FILENAME,
+  POLYFILL_ALT_FILENAME,
+  SW_LIFECYCLE_FILENAME,
+  ACTION_HOTKEY_FILENAME,
+  USERSCRIPTS_CS_FILENAME,
+  PAGE_SCRIPT_FILENAME,
+];
 
 /**
  * Resolve a path the extension supplied (a manifest field, an importScripts literal)
@@ -728,68 +740,6 @@ function actionSlot(manifest: Manifest): "action" | "browser_action" | "page_act
   return (manifest.manifest_version ?? 2) === 3 ? "action" : "browser_action";
 }
 
-// True when a background source calls (browser|page)Action.setPopup with a non-empty
-// popup string — i.e. the toolbar button opens a popup wired at runtime. An empty popup
-// (`setPopup({popup:""})`) disables the popup and doesn't count. Loose regex to survive
-// minification: `setPopup(` … `popup:` "<non-empty>" within the same call.
-function setsNonEmptyPopup(src: string): boolean {
-  return /setPopup\s*\(\s*\{[^}]*\bpopup\s*:\s*(["'`])(?!\1)[^"'`]/.test(src);
-}
-
-/**
- * Where the source registers a toolbar-button click: the index of the `(` opening each
- * `<receiver>.onClicked.addListener(` whose receiver is the action. Other events share
- * the name (contextMenus.onClicked, notifications.onClicked), and a bundle that uses one
- * of those while mentioning `msg.action` somewhere is not registering a toolbar click.
- * A receiver that is neither kind is an alias (Momentum:
- * `(t=self.isServiceWorker?chrome.action:chrome.browserAction)||t.onClicked.addListener`),
- * which counts when the file reads the action namespace off chrome/browser. Minifiers
- * keep property names and the chrome/browser globals, so this holds on bundles.
- */
-function actionOnClickedRegistrations(src: string): number[] {
-  const re = /([\w$]+)\s*\??\.\s*onClicked\s*\??\.\s*addListener\s*\(/g;
-  const readsAction = /\b(?:chrome|browser)\s*\??\.\s*(?:action|browserAction|pageAction)\b/.test(src);
-  const at: number[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(src)) !== null) {
-    const receiver = m[1];
-    if (receiver === "contextMenus" || receiver === "menus" || receiver === "notifications") continue;
-    if (receiver === "action" || receiver === "browserAction" || receiver === "pageAction" || readsAction) {
-      at.push(m.index + m[0].length - 1);
-    }
-  }
-  return at;
-}
-
-/** The background files, read from the stage. A path that climbs out of it is skipped. */
-function readBackgroundSources(dir: string, manifest: Manifest): string[] {
-  const files: string[] = [];
-  const sw = manifest.background?.service_worker;
-  if (typeof sw === "string") files.push(sw);
-  for (const s of manifest.background?.scripts ?? []) if (typeof s === "string") files.push(s);
-  const sources: string[] = [];
-  for (const rel of files) {
-    const p = stagePath(dir, rel.replace(/^\.\//, ""));
-    if (!p) continue;
-    try { sources.push(readFileSync(p, "utf-8")); } catch { /* missing → nothing to scan */ }
-  }
-  return sources;
-}
-
-/** Heuristic: do the manifest's background scripts register an action click handler? */
-function backgroundRegistersActionOnClicked(dir: string, manifest: Manifest): boolean {
-  // Scan ALL background files before deciding, not a per-file short-circuit. A non-empty
-  // setPopup ANYWHERE means the button is popup-driven (Safari honors setPopup), so the
-  // bridge must not hijack it — that wins over an onClicked registration in another file.
-  // Empty setPopup({popup:""}) clears the popup and does not count. (TWP sets popup/popup.html.)
-  let sawOnClicked = false;
-  for (const src of readBackgroundSources(dir, manifest)) {
-    if (setsNonEmptyPopup(src)) return false;
-    if (actionOnClickedRegistrations(src).length > 0) sawOnClicked = true;
-  }
-  return sawOnClicked;
-}
-
 /**
  * Safari never dispatches `action.onClicked` to a converted background context, so a
  * toolbar button with no popup is inert — an extension that toggles in-page UI from
@@ -807,7 +757,7 @@ export function wireActionClickBridge(dir: string, manifest: Manifest): boolean 
   const current = manifest[slot];
   // A real popup already handles the click (and suppresses onClicked anyway).
   if (current?.default_popup) return false;
-  if (!backgroundRegistersActionOnClicked(dir, manifest)) return false;
+  if (!readActionClick(dir, manifest, OWN_FILES).codeDriven) return false;
 
   // Transparent so the popover shows no white/colored fill. (Safari enforces a minimum
   // popover size and draws its own gray chrome, so the popover can't be hidden or shrunk
@@ -859,135 +809,6 @@ export function wireActionClickBridge(dir: string, manifest: Manifest): boolean 
   return true;
 }
 
-/**
- * Read a JS value at `src[at]` that is a literal all the way down: strings, numbers,
- * booleans, null, and objects/arrays of the same (terser's `!0`/`!1` included).
- * Returns the value and the index just past it, or null on anything else: an
- * identifier, a member access, a call, a template with substitutions, a spread, a
- * shorthand or computed key. Each of those reads a variable of the code it came from.
- */
-function readLiteral(src: string, at: number): { value: unknown; end: number } | null {
-  let i = at;
-  const ws = () => { while (i < src.length && /\s/.test(src[i])) i++; };
-  const str = (): string | null => {
-    const q = src[i];
-    let out = "";
-    for (i++; i < src.length; i++) {
-      const c = src[i];
-      if (c === q) { i++; return out; }
-      if (q === "`" && c === "$" && src[i + 1] === "{") return null;
-      if (c !== "\\") { out += c; continue; }
-      const e = src[++i];
-      if (e === "\n") continue;
-      if (e === "x" || e === "u") {
-        const hex = e === "x" ? src.slice(i + 1, i + 3) : src[i + 1] === "{" ? src.slice(i + 2, src.indexOf("}", i)) : src.slice(i + 1, i + 5);
-        if (!/^[0-9a-f]+$/i.test(hex)) return null;
-        out += String.fromCodePoint(parseInt(hex, 16));
-        i += e === "u" && src[i + 1] === "{" ? hex.length + 2 : hex.length;
-        continue;
-      }
-      out += ({ n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", 0: "\0" } as Record<string, string>)[e] ?? e;
-    }
-    return null;
-  };
-  const value = (): { v: unknown } | null => {
-    ws();
-    const c = src[i];
-    if (c === '"' || c === "'" || c === "`") { const s = str(); return s === null ? null : { v: s }; }
-    if (c === "{") {
-      const obj: Record<string, unknown> = Object.create(null);
-      i++;
-      for (;;) {
-        ws();
-        if (src[i] === "}") { i++; return { v: obj }; }
-        let key: string | null;
-        if (src[i] === '"' || src[i] === "'") key = str();
-        else {
-          const m = /^(?:[A-Za-z_$][\w$]*|\d+)/.exec(src.slice(i, i + 256));
-          key = m ? m[0] : null;
-          if (m) i += m[0].length;
-        }
-        if (key === null) return null;
-        ws();
-        if (src[i] !== ":") return null;
-        i++;
-        const v = value();
-        if (!v) return null;
-        obj[key] = v.v;
-        ws();
-        if (src[i] === ",") i++;
-        else if (src[i] !== "}") return null;
-      }
-    }
-    if (c === "[") {
-      const arr: unknown[] = [];
-      i++;
-      for (;;) {
-        ws();
-        if (src[i] === "]") { i++; return { v: arr }; }
-        const v = value();
-        if (!v) return null;
-        arr.push(v.v);
-        ws();
-        if (src[i] === ",") i++;
-        else if (src[i] !== "]") return null;
-      }
-    }
-    const m = /^(?:!0|!1|true\b|false\b|null\b|-?(?:0[xX][0-9a-fA-F]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(?![\w$.]))/.exec(src.slice(i, i + 64));
-    if (!m) return null;
-    i += m[0].length;
-    const t = m[0];
-    if (t === "!0" || t === "true") return { v: true };
-    if (t === "!1" || t === "false") return { v: false };
-    if (t === "null") return { v: null };
-    return { v: t.startsWith("-") ? -Number(t.slice(1)) : Number(t) };
-  };
-  const v = value();
-  return v ? { value: v.v, end: i } : null;
-}
-
-/**
- * Extract the message the background's action.onClicked handler sends to the tab via
- * tabs.sendMessage. That message (e.g. {type:"TOGGLE_SHELL"}) is what actually toggles
- * the in-page UI, so an in-page hotkey can replay it to the content-script listeners the
- * shim captured — no toolbar, no popover. Returns the message as JSON source, or null
- * when it can't be determined statically: no sendMessage inside the handler, or a
- * message that reads anything of the handler's own scope (`{type:o.TOGGLE}`,
- * `{tabId:e.id}`, the norm in minified code). Pasted into the hotkey script, such a
- * message throws a ReferenceError the listener loop swallows, and the hotkey is dead;
- * null lets the click bridge replay the real listener instead.
- */
-function extractActionMessage(dir: string, manifest: Manifest): string | null {
-  for (const src of readBackgroundSources(dir, manifest)) {
-    // The handler is the argument list of the first action.onClicked.addListener call.
-    const open = actionOnClickedRegistrations(src)[0];
-    if (open === undefined) continue;
-    const close = matchBalancedParen(src, open);
-    if (close < 0) continue;
-    const handler = src.slice(open, close);
-    // tabs.sendMessage(tabId, message): runtime.sendMessage goes to the extension's own
-    // pages, never the tab's content scripts.
-    const call = /(?<!runtime\s*\.\s*)\bsendMessage\s*\(/.exec(handler);
-    if (!call) continue;
-    const callOpen = call.index + call[0].length - 1;
-    // Skip the first argument (the tab id) to its top-level comma.
-    let depth = 0;
-    const comma = walkCode(handler, callOpen, (c) => {
-      if (c === "(" || c === "[" || c === "{") depth++;
-      else if (c === ")" || c === "]" || c === "}") return --depth === 0;
-      return c === "," && depth === 1;
-    });
-    if (comma < 0 || handler[comma] !== ",") continue;
-    const lit = readLiteral(handler, comma + 1);
-    if (!lit || typeof lit.value !== "object" || lit.value === null || Array.isArray(lit.value)) continue;
-    // The literal must be the whole argument, not the start of `{…}.x` or `{…}||y`.
-    const after = /^\s*([,)])/.exec(handler.slice(lit.end));
-    if (!after) continue;
-    return JSON.stringify(lit.value);
-  }
-  return null;
-}
-
 interface HotkeyCombo { meta: boolean; ctrl: boolean; shift: boolean; alt: boolean; key: string; label: string; }
 
 // WebExtensions command key tokens whose DOM KeyboardEvent.key differs from the token
@@ -1034,7 +855,7 @@ function parseCombo(key: unknown): HotkeyCombo | null {
 /**
  * Safari's only popover-free way to trigger an in-page toggle: a page-level keydown. The
  * shim captures the content script's runtime.onMessage listeners; this wires a generated
- * content script that, on a shortcut, replays the action message (from extractActionMessage)
+ * content script that, on a shortcut, replays the action's message (see readActionClick)
  * to them — reproducing the onClicked toggle with NO toolbar popover. Reuses a declared
  * command's shortcut when present (Safari never fires commands.onCommand, so that key is
  * otherwise dead) and removes that now-inert command. Returns the human shortcut label, or
@@ -1047,9 +868,8 @@ function parseCombo(key: unknown): HotkeyCombo | null {
  */
 export function wireActionHotkey(dir: string, manifest: Manifest): string | null {
   if (manifest[actionSlot(manifest)]?.default_popup) return null;
-  if (!backgroundRegistersActionOnClicked(dir, manifest)) return null;
   if (!Array.isArray(manifest.content_scripts) || manifest.content_scripts.length === 0) return null;
-  const msg = extractActionMessage(dir, manifest);
+  const msg = readActionClick(dir, manifest, OWN_FILES).message;
   if (!msg) return null;
 
   // Pick the shortcut. Prefer the extension's own action command so the binding matches
@@ -1272,19 +1092,10 @@ export function wireUserScriptsContentScript(
 
 export function wirePageWorldMainInjection(dir: string, manifest: Manifest): string[] {
   if (!Array.isArray(manifest.content_scripts)) manifest.content_scripts = [];
-  // Never scan or re-wire viaduct's own injected files.
-  const ownFiles: Record<string, true> = {
-    [SHIM_FILENAME]: true,
-    [POLYFILL_FILENAME]: true,
-    [POLYFILL_ALT_FILENAME]: true,
-    [SW_LIFECYCLE_FILENAME]: true,
-    [ACTION_HOTKEY_FILENAME]: true,
-    [USERSCRIPTS_CS_FILENAME]: true,
-  };
   // target → the files (staged-relative) that inject it
   const targets = new Map<string, Set<string>>();
   for (const file of walkScripts(dir)) {
-    if (ownFiles[basename(file)]) continue;
+    if (OWN_FILES.includes(basename(file))) continue;
     let src: string;
     try { src = readFileSync(file, "utf-8"); } catch { continue; }
     if (src.indexOf(".getURL") === -1) continue;
@@ -1321,7 +1132,7 @@ export function wirePageWorldMainInjection(dir: string, manifest: Manifest): str
 
   const wired: string[] = [];
   for (const [target, injectors] of targets) {
-    if (ownFiles[basename(target)]) continue;
+    if (OWN_FILES.includes(basename(target))) continue;
     // Must be a real file we can run as a content script.
     if (!existsSync(join(dir, target))) continue;
     // Idempotent: skip if already a MAIN-world entry (re-convert, or the OAuth
@@ -1443,27 +1254,6 @@ function webpackChunkWait(src: string, callAt: number): string | null {
   return `${promises}.push(new Promise(function (ok, fail) { var waited = 0; (function check() { ` +
     `if (${map}[${id}]) ok(); else if (++waited > 400) fail(new Error("Loading chunk " + ${id} + " failed: it isn't pre-registered in background.html")); ` +
     `else setTimeout(check, 25); })(); })) /* importScripts hoisted to background.html; waits for the pre-registered chunk */`;
-}
-
-/**
- * Start of the member chain (`a.b?.c[0].`) whose last name starts at `at`: `at` itself
- * for a bare name, or null when what precedes the dot isn't a plain chain.
- */
-function memberChainStart(src: string, at: number): number | null {
-  const skipSpace = (i: number) => { while (i > 0 && /\s/.test(src[i - 1])) i--; return i; };
-  let start = at;
-  for (;;) {
-    let i = skipSpace(start);
-    if (src[i - 1] !== ".") return start;
-    i--;
-    if (src[i - 1] === "?") i--;
-    i = skipSpace(i);
-    while (src[i - 1] === "]") i = skipSpace(Math.max(0, src.lastIndexOf("[", i - 1)));
-    const end = i;
-    while (isWordChar(src[i - 1])) i--;
-    if (i === end) return null;
-    start = i;
-  }
 }
 
 /**
