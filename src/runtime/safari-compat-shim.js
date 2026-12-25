@@ -8679,12 +8679,12 @@ var __C2S_DEBUG__ = false;
         // hold reads until the restore settles; it is one storage.local round trip.
         if (nat.get) {
           installOverride(area, "get", function (arg, cb) {
-            var run = function () {
-              var p = nat.get(arg, typeof cb === "function" ? cb : undefined);
-              return p;
-            };
+            // As given: get(callback) has no keys, and an added undefined would make the
+            // callback read as the keys.
+            var args = arguments;
+            var run = function () { return nat.get.apply(null, args); };
             if (restored) return run();
-            if (typeof cb === "function") { waiting.push(function () { run(); }); return undefined; }
+            if (typeof args[args.length - 1] === "function") { waiting.push(run); return undefined; }
             return new Promise(function (resolve) {
               waiting.push(function () {
                 var r = nat.get(arg, function (o) { resolve(o); });
