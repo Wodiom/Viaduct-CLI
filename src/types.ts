@@ -74,6 +74,9 @@ export type Platforms = "all" | "macos" | "ios";
 export interface ConvertOptions {
   input: string;
   output?: string;
+  /** The output dirs a batch has written so far, by device and inode, with the input
+   *  each one holds. Two extensions of one name would otherwise share a folder. */
+  batchOutputs?: Map<string, string>;
   bundleId?: string;
   appName?: string;
   platforms: Platforms;
@@ -166,6 +169,10 @@ export interface ConvertResult {
   manifestVersion: number;
   issues: Issue[];
   stagedPath?: string;
+  /** The values derived from the extension's files that the Xcode project carries
+   *  itself, instead of referencing the staged file: its name and the native proxy's
+   *  hosts. --watch regenerates the project when an edit changes it. */
+  projectInputs?: string;
   zipPath?: string;
   xcodeProject?: string;
   appPath?: string;
