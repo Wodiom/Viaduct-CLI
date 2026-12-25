@@ -8269,15 +8269,27 @@ var __C2S_DEBUG__ = false;
           var o = {}; o[RSP + rec.id] = { from: SELF, has: resp !== undefined, resp: resp, t: Date.now() };
           try { store.local.set(o); } catch (e) {}
         };
-        var willAnswer = false;
+        // A promise counts as an answer only once it has a value. An `async` listener that
+        // returns early for somebody else's message resolves undefined, which Chrome
+        // ignores; taking it for the reply would beat the listener that has one.
+        var claimed = false, promises = 0;
+        var passed = function () {
+          promises--;
+          if (responded || claimed || promises) return;
+          if (beat) { clearInterval(beat); beat = null; }
+          responded = true;
+          conclude(rec, true);
+        };
+        var kept = function (v) { if (v === undefined) passed(); else sr(v); };
         for (var i = 0; i < listeners.length; i++) {
           if (!reachesListener(listeners[i], rec.msg)) continue;
           try {
             var ret = listeners[i](rec.msg, rec.sender || {}, sr);
-            if (ret === true) willAnswer = true;
-            else if (ret && typeof ret.then === "function") { willAnswer = true; ret.then(function (v) { sr(v); }, function () { sr(undefined); }); }
+            if (ret === true) claimed = true;
+            else if (ret && typeof ret.then === "function") { promises++; ret.then(kept, passed); }
           } catch (e) {}
         }
+        var willAnswer = claimed || promises > 0;
         if (!willAnswer && !responded) conclude(rec, true);
         // A listener that answers later can take as long as it likes in Chrome; Web
         // Scraper's `scrape` resolves only when its scraper window closes, minutes on.
