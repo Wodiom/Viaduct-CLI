@@ -20,6 +20,9 @@ const EXCLUDE_EXACT = new Set([
   "tsconfig.json",
 ]);
 
+// Suffixes and doc names describe files. A directory that carries one ("changelog/" with
+// the release-notes pages the background opens, "license/", "parser.ts/") is the
+// extension's own and ships.
 const EXCLUDE_SUFFIX = [".map", ".ts", ".tsx", ".md", ".log"];
 // Doc/config files: bare name or name + extension only (e.g. "LICENSE",
 // "LICENSE.txt"), never a prefix match — that would drop legit runtime files
@@ -30,15 +33,15 @@ const EXCLUDE_SUFFIX = [".map", ".ts", ".tsx", ".md", ".log"];
 const EXCLUDE_DOC_RE = /^(README|CHANGELOG|LICENSE)(\.(txt|md|markdown|rst|adoc))?$/i;
 const EXCLUDE_DOTFILE = [".eslint", ".prettier"];
 
-function shouldExclude(name: string): boolean {
+function shouldExclude(name: string, isDirectory: boolean): boolean {
   if (EXCLUDE_EXACT.has(name)) return true;
-  if (EXCLUDE_SUFFIX.some((s) => name.endsWith(s))) return true;
-  if (EXCLUDE_DOC_RE.test(name)) return true;
   if (EXCLUDE_DOTFILE.some((p) => name.startsWith(p))) return true;
-  return false;
+  if (isDirectory) return false;
+  return EXCLUDE_SUFFIX.some((s) => name.endsWith(s)) || EXCLUDE_DOC_RE.test(name);
 }
 
-const isExcludedPath = (rel: string): boolean => rel.split("/").some(shouldExclude);
+const isExcludedPath = (rel: string, isDirectory = false): boolean =>
+  rel.split("/").some((name, i, parts) => shouldExclude(name, isDirectory || i < parts.length - 1));
 
 // The exclusion list goes by name, but an unbundled extension can load files under
 // those names at runtime: popup.html with
@@ -103,7 +106,7 @@ function referencedExcludedPaths(root: string, keep: Set<string>): string[] {
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
-      if (entry.isSymbolicLink() || shouldExclude(entry.name)) continue;
+      if (entry.isSymbolicLink() || shouldExclude(entry.name, entry.isDirectory())) continue;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
       if (entry.isDirectory()) walk(join(dir, entry.name), rel);
       else if (entry.isFile() && scanned(rel)) queue.push(rel);
@@ -174,7 +177,7 @@ export function stageExtension(sourceDir: string, stageDir: string, manifestKeep
       // Excluded if its own name OR any ancestor segment is excluded — this stops a
       // file like _metadata/junk.js (parent excluded) from riding in just because
       // its own basename is clean.
-      if (isExcludedPath(rel)) {
+      if (isExcludedPath(rel, st.isDirectory())) {
         // Still allow an excluded directory to be entered when a kept path lives
         // inside it; cpSync won't recurse otherwise and the kept child is lost.
         const asDir = rel + "/";
