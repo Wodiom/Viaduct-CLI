@@ -9330,6 +9330,24 @@ var __C2S_DEBUG__ = false;
           return state.responseText;
         });
         def("response", function () { return state.response; });
+        def("responseXML", function () {
+          if (rtype === "document") return state.response;
+          if (rtype !== "") { throw new Error("responseXML is only available when responseType is '' or 'document'"); }
+          if (state.readyState !== 4 || !state.responseText) return null;
+          if (state.xml === undefined) {
+            // Parsed on first read, and only a reply that says it is XML (or says
+            // nothing), as on a real XHR. A malformed one has no document.
+            state.xml = null;
+            try {
+              var type = state.headers["content-type"];
+              if (!type || /^[^;]*[\/+]xml\s*(;|$)/i.test(type)) {
+                var doc = new DOMParser().parseFromString(state.responseText, "application/xml");
+                if (!doc.getElementsByTagName("parsererror").length) state.xml = doc;
+              }
+            } catch (e) {}
+          }
+          return state.xml;
+        });
         def("responseURL", function () { return xhr.__c2sUrl || ""; });
         try {
           own.members.getResponseHeader = xhr.getResponseHeader = function (name) {
@@ -9397,7 +9415,7 @@ var __C2S_DEBUG__ = false;
           return true;
         }
         function networkError() {
-          state.status = 0; state.statusText = ""; state.headers = {}; state.responseText = "";
+          state.status = 0; state.statusText = ""; state.headers = {}; state.responseText = ""; state.xml = null;
           state.response = (rtype === "" || rtype === "text") ? "" : null;
         }
         try {
