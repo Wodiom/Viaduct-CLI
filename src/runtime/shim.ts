@@ -1527,13 +1527,34 @@ function isFile(path: string): boolean {
   }
 }
 
-// A pure webpack async chunk is a single statement:
-//   (globalThis.webpackChunkNAME = globalThis.webpackChunkNAME || []).push([[ids], {modules}]);
-// optionally preceded by a license banner / "use strict" and followed only by a
-// sourcemap pragma. Anything else before/after is real top-level code — that's an
-// entry script, not a registration, and must not be loaded into the background page.
-const CHUNK_PREFIX_RE = /^(?:\uFEFF|\s|;|["']use strict["'];?|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*$/;
-const CHUNK_SUFFIX_RE = /^(?:\s|;|\/\/[#@][^\n]*(?:\n|$)|\/\*[#@][\s\S]*?\*\/)*$/;
+const SKIPPED_RE = /[\s;\uFEFF]+|["']use strict["']|\/\/[^\n]*/y;
+
+/**
+ * Is src[from, to) free of statements: whitespace, `;`, comments and "use strict"?
+ * A pure webpack async chunk is a single statement:
+ *   (globalThis.webpackChunkNAME = globalThis.webpackChunkNAME || []).push([[ids], {modules}]);
+ * optionally behind a license banner or "use strict" and ahead of a sourcemap pragma.
+ * Real top-level code around it means an entry script, not a registration, which must
+ * not be loaded into the background page. A scan rather than one regex over the lot:
+ * a lazy block-comment pattern runs on to any later comment end, code between them
+ * included, and tries every grouping of a file with many banners.
+ */
+function hasNoStatements(src: string, from: number, to: number): boolean {
+  let i = from;
+  while (i < to) {
+    if (src.startsWith("/*", i)) {
+      const close = src.indexOf("*/", i + 2);
+      if (close < 0) return false;
+      i = close + 2;
+      continue;
+    }
+    SKIPPED_RE.lastIndex = i;
+    if (!SKIPPED_RE.test(src)) return false;
+    i = SKIPPED_RE.lastIndex;
+  }
+  // Past the end: the range stopped inside a comment, so what follows isn't code.
+  return i === to;
+}
 
 // The chunk-loading global, dot or bracket form: globalThis.webpackChunkfoo = ...
 const WEBPACK_CHUNK_GLOBAL_RE = /(?:globalThis|self|window)\s*(?:\.\s*(webpackChunk[$\w]*)|\[\s*["'](webpackChunk[^"'\\]*)["']\s*\])\s*=(?!=)/g;
@@ -1582,15 +1603,15 @@ function collectWebpackChunks(dir: string, loaded: string[]): string[] {
     // top-level statement, but a third-party-license banner can run to many KB and
     // shove it well past any fixed offset (LicenseWebpackPlugin headers routinely
     // exceed 4KB), so a windowed search silently drops the chunk. The push must
-    // still be the FIRST real statement — CHUNK_PREFIX_RE below rejects a match
+    // still be the FIRST real statement — hasNoStatements rejects a match
     // with any real code before it, so a mid-file coincidental push never qualifies.
     const m = pushRe.exec(src);
-    if (!m || !CHUNK_PREFIX_RE.test(src.slice(0, m.index))) continue;
+    if (!m || !hasNoStatements(src, 0, m.index)) continue;
     const open = m.index + m[0].length - 1; // the push's "("
     const end = matchBalancedParen(src, open);
     if (end < 0) continue;
     if (pushArrayElementCount(src.slice(open + 1, end - 1)) !== 2) continue;
-    if (!CHUNK_SUFFIX_RE.test(src.slice(end))) continue;
+    if (!hasNoStatements(src, end, src.length)) continue;
     chunks.push(rel);
   }
   return chunks.sort();
