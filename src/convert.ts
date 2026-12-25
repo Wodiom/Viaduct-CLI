@@ -328,10 +328,9 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       ok(`Test build: ${w.marked} content script(s) marked, a probe on every page${w.background === "added" ? ", a background added (the extension has none)" : ""}`);
     }
 
-    // Safari re-evaluates a document_end/idle content-script group a second time into the
-    // same isolated world (about:blank/srcdoc subframes on all_frames pages), which throws
-    // on any top-level const/let and kills the group. Demote those to var so the second
-    // eval is a no-op (TWP: twpI18n / startMark duplicate-variable crash).
+    // Safari evaluates a content-script group again into a blank frame the page writes into,
+    // same window and all, which throws on any top-level const/let and loses the file there.
+    // Demote those to var (TWP: twpI18n / startMark duplicate-variable crash).
     const idempotent = idempotentContentScriptGlobals(stageDir, transformed);
     if (idempotent > 0) ok(`Made top-level content-script globals re-injection-safe in ${idempotent} script(s)`);
 

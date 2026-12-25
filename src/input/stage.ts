@@ -2,6 +2,7 @@ import { cpSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, write
 import { basename, join, dirname, resolve, relative, sep, posix } from "node:path";
 import { cleanExtendedAttributes, makeWritable } from "./extract.js";
 import { parseJsonc } from "../manifest/manifest.js";
+import { walkCode } from "../runtime/js-source.js";
 import type { Manifest } from "../types.js";
 
 /** Names/globs excluded from the clean staged extension. */
@@ -762,33 +763,92 @@ export function rewriteExtensionOriginFromRuntimeId(stageDir: string): number {
   return modified;
 }
 
-// Safari re-evaluates a content-script group a SECOND time into a world that already
-// ran it. It happens for the document_end / document_idle groups on all_frames pages:
-// an about:blank / about:srcdoc subframe (and some same-origin navigations) shares the
-// parent frame's isolated world, and Safari fires the injection for it again — so every
-// file in the group is evaluated twice in one world. Chrome gives each such frame its own
-// world and never does this.
+// Safari runs a content-script group a second time into a global that already ran it when a
+// page writes into a blank frame: `iframe.contentDocument.open(); .write(…); .close()`
+// keeps the frame's window and document, and with match_about_blank every file in the group
+// is evaluated again there. The rerun guard below doesn't stop that one, and shouldn't: it
+// is a later task, and the written page has none of what the first run set up.
 //
 // The second evaluation is fatal only where a file has a top-level `const`/`let`/`class`:
-// re-declaring a lexical binding throws "Can't create duplicate variable" and aborts the
-// rest of the group, so the extension's content side dies (TWP: `const twpI18n` in i18n.js
+// re-declaring a lexical binding throws "Can't create duplicate variable" before the file's
+// first statement, so the file is missing in that frame (TWP: `const twpI18n` in i18n.js
 // then `const startMark` in pageTranslator.js — the exact two errors reported). Viaduct's
 // own shim/polyfill survive the same double-eval purely because they declare with `var`,
 // whose re-declaration is a silent no-op.
 //
-// Do the same for the extension: demote each COLUMN-0 (top-level) `const`/`let` to `var`.
-// These are module-scoped singletons assigned once; `var` keeps them global — which they
-// MUST stay, since TWP's files share `twpI18n` / `startMark` across the group — and makes
-// the redeclaration harmless. Nothing changes on the normal single-eval path. Scoped to
-// files referenced by an isolated-world content_scripts entry (the only realm that
-// double-injects); background/popup/library files and world:"MAIN" scripts are untouched.
+// Do the same for the extension: demote each top-level `const`/`let` to `var`. These are
+// module-scoped singletons assigned once; `var` keeps them global — which they MUST stay,
+// since TWP's files share `twpI18n` / `startMark` across the group — and makes the
+// redeclaration harmless. Scoped to files referenced by an isolated-world content_scripts
+// entry; background/popup/library files and world:"MAIN" scripts are untouched.
 //
-// Literal, line-anchored substitution, not a JS parser: only column-0 declarations match,
-// so block-scoped `const`/`let` inside functions/loops are left alone, and minified
-// bundles (everything on one line, already IIFE-wrapped) are naturally skipped. Top-level
-// `class` is left as-is — no real content-script bundle declares one bare at top level; if
-// one ever does, `var C = class {…}` needs AST work, add then.
-const TOPLEVEL_LEXICAL_RE = /^(const|let)([ \t]+[$A-Za-z_])/gm;
+// Only declarations that start a line outside every bracket count. Column 0 alone isn't
+// top level: minifiers wrap long lines anywhere, and demoting a `let` inside a function
+// put a `var` next to an outer `let` of the same name, a SyntaxError that lost the whole
+// file (Tampermonkey's bundles are wrapped like that). Top-level `class` is left as-is — no
+// real content-script bundle declares one bare at top level; if one ever does,
+// `var C = class {…}` needs AST work, add then.
+const TOPLEVEL_LEXICAL_RE = /(?:const|let)[ \t]+([$\w]+)/y;
+const NEXT_DECLARATOR_RE = /,\s*([$\w]+)/y;
+
+// Names window already has. `let status = false` makes a variable of its own, but
+// `var status = false` assigns window.status, which stores the string "false"; `history`
+// ignores the assignment, and `const open = () => window.open(u)` would call itself. A
+// declaration with one of these stays lexical. The own property names of a WebKit window
+// (Safari 27) that start in lower case, without webkit*, the language's
+// builtins and chrome/browser, which are plain slots, and on*, which ON_HANDLER_RE covers.
+const WINDOW_NAMES = new Set(
+  (
+    "alert atob blur btoa caches cancelAnimationFrame captureEvents clearInterval clearTimeout clientInformation " +
+    "close closed confirm console cookieStore createImageBitmap crossOriginIsolated crypto customElements " +
+    "devicePixelRatio document event fetch find focus frameElement frames getComputedStyle " +
+    "getMatchedCSSRules getSelection history indexedDB innerHeight innerWidth isSecureContext length localStorage " +
+    "location locationbar matchMedia menubar moveBy moveTo name navigation navigator offscreenBuffering open " +
+    "openDatabase opener origin originAgentCluster outerHeight outerWidth pageXOffset pageYOffset parent " +
+    "performance personalbar postMessage print prompt pushManager queueMicrotask releaseEvents reportError " +
+    "requestAnimationFrame resizeBy resizeTo screen screenLeft screenTop " +
+    "screenX screenY scroll scrollBy scrollTo scrollX scrollY scrollbars self sessionStorage setInterval " +
+    "setTimeout speechSynthesis status statusbar stop structuredClone styleMedia toolbar top trustedTypes " +
+    "visualViewport window"
+  ).split(" "),
+);
+const ON_HANDLER_RE = /^on[a-z]+$/;
+const isWindowName = (name: string): boolean => WINDOW_NAMES.has(name) || ON_HANDLER_RE.test(name);
+
+/** `src` with its top-level `const`/`let` declarations turned into `var`. */
+function demoteTopLevelLexicals(src: string): string {
+  const demoted: number[] = [];
+  let depth = 0;
+  let open = false; // inside a declaration that is the last entry of `demoted`
+  walkCode(src, 0, (c, i) => {
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (depth !== 0) return false;
+    else if (c === ";") open = false;
+    else if (c === "," && open) {
+      NEXT_DECLARATOR_RE.lastIndex = i;
+      const next = NEXT_DECLARATOR_RE.exec(src);
+      if (next && isWindowName(next[1])) {
+        demoted.pop();
+        open = false;
+      }
+    } else if ((c === "c" || c === "l") && (i === 0 || src[i - 1] === "\n")) {
+      TOPLEVEL_LEXICAL_RE.lastIndex = i;
+      const m = TOPLEVEL_LEXICAL_RE.exec(src);
+      if (!m) return false;
+      open = !isWindowName(m[1]);
+      if (open) demoted.push(i);
+    }
+    return false;
+  });
+  let out = "";
+  let last = 0;
+  for (const at of demoted) {
+    out += src.slice(last, at) + "var";
+    last = at + (src[at] === "c" ? "const" : "let").length;
+  }
+  return last === 0 ? src : out + src.slice(last);
+}
 
 export function idempotentContentScriptGlobals(
   stageDir: string,
@@ -813,9 +873,10 @@ export function idempotentContentScriptGlobals(
     } catch {
       continue;
     }
-    if (!TOPLEVEL_LEXICAL_RE.test(content)) continue;
-    TOPLEVEL_LEXICAL_RE.lastIndex = 0;
-    writeFileSync(file, content.replace(TOPLEVEL_LEXICAL_RE, "var$2"), "utf-8");
+    if (!/^(?:const|let)[ \t]/m.test(content)) continue; // spare most bundles the walk
+    const next = demoteTopLevelLexicals(content);
+    if (next === content) continue;
+    writeFileSync(file, next, "utf-8");
     modified++;
   }
   return modified;
