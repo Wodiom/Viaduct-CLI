@@ -4449,28 +4449,79 @@ var __C2S_DEBUG__ = false;
       onInputEntered: event(), onInputCancelled: event(), onDeleteSuggestion: event(),
     });
 
-    // chrome.tts — route callers to Web Speech API when present, else no-op.
+    // chrome.tts — route callers to the Web Speech API when present, else no-op.
     chrome.tts = chrome.tts || {};
-    fill(chrome.tts, {
-      speak: function (text, opts, cb) {
-        if (typeof opts === "function") { cb = opts; opts = {}; }
-        try {
-          if (typeof speechSynthesis !== "undefined" && text) {
-            var u = new SpeechSynthesisUtterance(String(text));
-            if (opts) { if (opts.rate) u.rate = opts.rate; if (opts.pitch) u.pitch = opts.pitch; if (opts.volume != null) u.volume = opts.volume; if (opts.lang) u.lang = opts.lang; }
-            speechSynthesis.speak(u);
-          }
-        } catch (e) {}
-        if (typeof cb === "function") { cb(); return; }
-        return Promise.resolve();
-      },
-      stop: function () { try { if (typeof speechSynthesis !== "undefined") speechSynthesis.cancel(); } catch (e) {} },
-      pause: function () { try { if (typeof speechSynthesis !== "undefined") speechSynthesis.pause(); } catch (e) {} },
-      resume: function () { try { if (typeof speechSynthesis !== "undefined") speechSynthesis.resume(); } catch (e) {} },
-      isSpeaking: function (cb) { var s = (typeof speechSynthesis !== "undefined") && speechSynthesis.speaking; if (typeof cb === "function") { cb(s); return; } return Promise.resolve(s); },
-      getVoices: resolveEmpty([]),
-      onEvent: event(),
-    });
+    (function () {
+      var synth = typeof speechSynthesis !== "undefined" ? speechSynthesis : null;
+      var EVENTS = ["start", "end", "word", "sentence", "marker", "interrupted", "cancelled", "error", "pause", "resume"];
+      var active = []; // utterances not finished yet, in speaking order
+      var voices = function () { try { return Array.prototype.slice.call(synth.getVoices()); } catch (e) { return []; } };
+      // Chrome names what cut an utterance short: "interrupted" while speaking, "cancelled"
+      // while still queued. The browser's own event for it doesn't say, and comes late.
+      var flush = function () {
+        var cut = active;
+        active = [];
+        for (var i = 0; i < cut.length; i++) cut[i].emit(cut[i].started ? "interrupted" : "cancelled", {});
+        try { if (cut.length || synth.speaking || synth.pending) synth.cancel(); } catch (e) {}
+      };
+      var speak = function (text, opts) {
+        var want = Array.isArray(opts.desiredEventTypes) ? opts.desiredEventTypes : [];
+        var item = { started: false, emit: function (type, native) {
+          if (typeof opts.onEvent !== "function" || (want.length && want.indexOf(type) < 0)) return;
+          var ev = { type: type };
+          var at = type === "end" ? text.length : type === "start" ? 0 : native.charIndex;
+          if (typeof at === "number") ev.charIndex = at;
+          if (typeof native.charLength === "number" && type === "word") ev.length = native.charLength;
+          if (type === "error") ev.errorMessage = String(native.error || "Speech synthesis failed.");
+          try { opts.onEvent(ev); } catch (e) {}
+        } };
+        if (!opts.enqueue) flush();
+        if (!synth || typeof SpeechSynthesisUtterance === "undefined") {
+          setTimeout(function () { item.emit("error", { error: "Speech synthesis is unavailable." }); }, 0);
+          return;
+        }
+        var u = item.utterance = new SpeechSynthesisUtterance(text);
+        var voice = voices().filter(function (v) { return opts.voiceName && v.name === opts.voiceName; })[0];
+        if (voice) { u.voice = voice; u.lang = voice.lang; }
+        if (opts.lang) u.lang = opts.lang;
+        if (opts.rate) u.rate = opts.rate;
+        if (opts.pitch) u.pitch = opts.pitch;
+        if (opts.volume != null) u.volume = opts.volume;
+        var relay = function (type, last) {
+          return function (native) {
+            var i = active.indexOf(item);
+            if (i < 0) return; // already reported as cut short
+            if (last) active.splice(i, 1);
+            if (type === "start") item.started = true;
+            item.emit(type === "boundary" ? (native.name === "sentence" ? "sentence" : "word") : type, native || {});
+          };
+        };
+        u.onstart = relay("start"); u.onend = relay("end", true); u.onerror = relay("error", true);
+        u.onpause = relay("pause"); u.onresume = relay("resume");
+        u.onboundary = relay("boundary"); u.onmark = relay("marker");
+        active.push(item);
+        try { synth.speak(u); } catch (e) { u.onerror({ error: e.message }); }
+      };
+      fill(chrome.tts, {
+        speak: function (text, opts, cb) {
+          if (typeof opts === "function") { cb = opts; opts = {}; }
+          speak(String(text == null ? "" : text), opts || {});
+          if (typeof cb === "function") { cb(); return; }
+          return Promise.resolve();
+        },
+        // Chrome's stop also lifts a pause, so the next speak() is heard.
+        stop: function () { flush(); try { if (synth.paused) synth.resume(); } catch (e) {} },
+        pause: function () { try { synth.pause(); } catch (e) {} },
+        resume: function () { try { synth.resume(); } catch (e) {} },
+        isSpeaking: function (cb) { var s = !!synth && synth.speaking; if (typeof cb === "function") { cb(s); return; } return Promise.resolve(s); },
+        getVoices: function (cb) {
+          return settleCall(Promise.resolve(voices().map(function (v) {
+            return { voiceName: v.name, lang: v.lang, remote: !v.localService, eventTypes: EVENTS.slice() };
+          })), cb);
+        },
+        onEvent: event(),
+      });
+    })();
 
     // chrome.proxy — settings object so .set()/.get() and .onProxyError don't throw.
     chrome.proxy = chrome.proxy || {};
