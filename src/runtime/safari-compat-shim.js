@@ -6664,42 +6664,56 @@ var __C2S_DEBUG__ = false;
       var scripts = {}; // id -> RegisteredUserScript
       fill(chrome.userScripts, {
         register: function (list, cb) {
-          var arr = Array.isArray(list) ? list : [];
-          for (var i = 0; i < arr.length; i++) {
-            var s = arr[i]; if (!s || !s.id) return rejectOrCb(new Error("Invalid script id."), cb);
-            if (scripts[s.id]) return rejectOrCb(new Error("Duplicate script id: " + s.id), cb);
-          }
-          for (var j = 0; j < arr.length; j++) scripts[arr[j].id] = shallowCopy(arr[j]);
-          publish();
-          return dual(undefined, cb);
+          var arr = cloneValue(Array.isArray(list) ? list : []);
+          return op(function () {
+            for (var i = 0; i < arr.length; i++) {
+              var s = arr[i]; if (!s || !s.id) throw new Error("Invalid script id.");
+              if (scripts[s.id] && !restored[s.id]) throw new Error("Duplicate script id: " + s.id);
+            }
+            for (var j = 0; j < arr.length; j++) { scripts[arr[j].id] = arr[j]; delete restored[arr[j].id]; }
+            publish();
+          }, cb);
         },
         unregister: function (filter, cb) {
           if (typeof filter === "function") { cb = filter; filter = null; }
           var ids = filter && filter.ids;
-          if (ids) { for (var i = 0; i < ids.length; i++) delete scripts[ids[i]]; }
-          else scripts = {};
-          publish();
-          return dual(undefined, cb);
+          return op(function () {
+            if (ids) { for (var i = 0; i < ids.length; i++) delete scripts[ids[i]]; }
+            else scripts = {};
+            publish();
+          }, cb);
         },
         update: function (list, cb) {
-          var arr = Array.isArray(list) ? list : [];
-          for (var i = 0; i < arr.length; i++) { var s = arr[i]; if (!s || !scripts[s.id]) return rejectOrCb(new Error("No script with id: " + (s && s.id)), cb); }
-          for (var j = 0; j < arr.length; j++) { var u = arr[j]; var cur = scripts[u.id]; for (var k in u) cur[k] = u[k]; }
-          publish();
-          return dual(undefined, cb);
+          var arr = cloneValue(Array.isArray(list) ? list : []);
+          return op(function () {
+            for (var i = 0; i < arr.length; i++) { var s = arr[i]; if (!s || !scripts[s.id]) throw new Error("No script with id: " + (s && s.id)); }
+            for (var j = 0; j < arr.length; j++) { var u = arr[j]; var cur = scripts[u.id]; for (var k in u) cur[k] = u[k]; }
+            publish();
+          }, cb);
         },
         getScripts: function (filter, cb) {
           if (typeof filter === "function") { cb = filter; filter = null; }
           var ids = filter && filter.ids;
-          var out = [];
-          for (var id in scripts) { if (!ids || ids.indexOf(id) >= 0) out.push(shallowCopy(scripts[id])); }
-          return dual(out, cb);
+          return op(function () {
+            var out = [];
+            for (var id in scripts) { if (!ids || ids.indexOf(id) >= 0) out.push(cloneValue(scripts[id])); }
+            return out;
+          }, cb);
         },
         configureWorld: function (p, cb) { return dual(undefined, cb); },
         resetWorldConfiguration: function (p, cb) { if (typeof p === "function") { cb = p; } return dual(undefined, cb); },
       });
-      function shallowCopy(o) { var r = {}; for (var k in o) r[k] = o[k]; return r; }
-      function rejectOrCb(err, cb) { if (typeof cb === "function") { setLastErr({ message: err.message }); try { cb(); } finally { setLastErr(null); } return undefined; } return Promise.reject(err); }
+      // Every call works on the loaded registry, in call order.
+      function op(run, cb) {
+        var p = load().then(run);
+        if (typeof cb !== "function") return p;
+        p.then(function (v) { dual(v, cb); }, function (err) {
+          setLastErr({ message: err.message });
+          try { cb(); } catch (e) {}
+          setLastErr(null);
+        });
+        return undefined;
+      }
 
       // ── publishing the registry ─────────────────────────────────────────────
       // The page side reads this out of storage rather than asking for it over
@@ -6710,6 +6724,40 @@ var __C2S_DEBUG__ = false;
       // survives the background being torn down, so a content script that runs before
       // the background has finished waking still finds the scripts.
       var STORE_KEY = "__viaductUserScripts";
+      var version;
+      try { version = chrome.runtime.getManifest().version; } catch (e) {}
+
+      // The same record brings the registry back when Safari has torn this page down:
+      // Chrome keeps registered scripts until the extension updates. An extension that
+      // registers from onInstalled does so again when Safari re-delivers that event on a
+      // relaunch of the containing app, so registering over a script restored here
+      // replaces it instead of failing as a duplicate.
+      var restored = Object.create(null); // id -> true
+      var loaded = null;
+      function load() {
+        return loaded || (loaded = new Promise(function (resolve) {
+          var done = function (res) {
+            if (!resolve) return;
+            var r = resolve; resolve = null;
+            var list = res && res[STORE_KEY], stale = false;
+            for (var i = 0; Array.isArray(list) && i < list.length; i++) {
+              var entry = list[i];
+              if (!entry || !entry.id) continue;
+              if ("version" in entry && entry.version !== version) { stale = true; continue; }
+              var rec = { id: entry.id };
+              for (var k in entry) if (k !== "code" && k !== "version" && k !== "files") rec[k] = entry[k];
+              if (!rec.js) rec.js = [{ code: entry.code }];
+              scripts[rec.id] = rec; restored[rec.id] = true;
+            }
+            if (stale) publish();
+            r();
+          };
+          try {
+            var p = chrome.storage.local.get(STORE_KEY, done);
+            if (p && typeof p.then === "function") p.then(done, function () { done(); });
+          } catch (e) { done(); }
+        }));
+      }
       // A publish that waits on file reads can finish after a later one that had none
       // to wait for. Only the newest snapshot may reach the store, or an unregistered
       // script comes back for the page injector.
@@ -6739,14 +6787,12 @@ var __C2S_DEBUG__ = false;
           if (waits.length) pending.push(Promise.all(waits).then(join)); else join();
         };
         for (var id in scripts) {
-          var rec = scripts[id];
-          if (!rec) continue;
-          var entry = {
-            id: id, runAt: rec.runAt, allFrames: !!rec.allFrames,
-            matches: rec.matches || [], excludeMatches: rec.excludeMatches || [],
-            includeGlobs: rec.includeGlobs || [], excludeGlobs: rec.excludeGlobs || [],
-          };
-          assemble(entry, Array.isArray(rec.js) ? rec.js : []);
+          var rec = scripts[id], js = Array.isArray(rec.js) ? rec.js : [], entry = {};
+          for (var k in rec) if (k !== "js") entry[k] = rec[k];
+          entry.version = version;
+          // The entries as given, for the restore above. A lone inline one is `code`.
+          if (js.length !== 1 || !js[0] || js[0].file) entry.js = js;
+          assemble(entry, js);
           out.push(entry);
         }
         var write = function () {
@@ -6762,6 +6808,14 @@ var __C2S_DEBUG__ = false;
         if (pending.length) Promise.all(pending).then(write, write); else write();
       }
       function usLog(msg) { try { console.log("[viaduct:userScripts] " + msg); } catch (e) {} }
+
+      // A page runs what is published whether or not the background ever touches the API,
+      // so an update has to clear the old version's scripts at startup.
+      try {
+        if (c2sIsBackgroundDoc() && (chrome.runtime.getManifest().content_scripts || []).some(function (cs) {
+          return cs.js && cs.js.indexOf("__viaduct-userscripts.js") >= 0;
+        })) load();
+      } catch (e) {}
     })();
 
     // chrome.scripting DYNAMIC content-script registration (registerContentScripts /
