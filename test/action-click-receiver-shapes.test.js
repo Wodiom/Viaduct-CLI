@@ -85,10 +85,26 @@ test("a listener in a file the background loads counts", () => {
 });
 
 test("a click that opens the side panel page the background sets keeps that page as the popup", () => {
-  // Claude in Chrome: no side_panel in the manifest, a loader worker, the path at runtime.
-  const open = "async t=>{chrome.sidePanel.setOptions({tabId:t.id,path:`sidepanel.html?tabId=${encodeURIComponent(t.id)}`,enabled:!0}),chrome.sidePanel.open({tabId:t.id})}";
-  const files = { "bg.js": 'import "./assets/x.js";', "assets/x.js": `chrome.action.onClicked.addListener(${open});`, "sidepanel.html": "<!doctype html>" };
+  // Claude in Chrome: no side_panel in the manifest, a loader worker, the path at runtime,
+  // and two functions between the listener and the call.
+  const files = {
+    "bg.js": 'import "./assets/x.js";',
+    "assets/x.js":
+      "chrome.action.onClicked.addListener(z);async function K(e){chrome.sidePanel.setOptions({tabId:e,path:`sidepanel.html?tabId=${encodeURIComponent(e)}`,enabled:!0}),chrome.sidePanel.open({tabId:e})}" +
+      "function z(e){const t=e.id;t&&K(t)}",
+    "sidepanel.html": "<!doctype html>",
+  };
   assert.equal(button(files), "sidepanel.html");
+});
+
+test("a panel opened for another reason doesn't take over the button", () => {
+  // Language Reactor: the button opens its website, a message from the page the panel.
+  assert.equal(button({
+    "bg.js":
+      "chrome.action.onClicked.addListener(function(t){chrome.tabs.create({url:'https://site.test'})});" +
+      "chrome.runtime.onMessage.addListener((m,s)=>{chrome.sidePanel.setOptions({tabId:s.tab.id,path:'side_panel.html'});chrome.sidePanel.open({tabId:s.tab.id})});",
+    "side_panel.html": "<!doctype html>",
+  }), "bridge");
 });
 
 test("a worker holding a megabyte of inlined data is read in linear time", () => {

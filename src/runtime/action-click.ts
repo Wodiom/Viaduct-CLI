@@ -19,7 +19,7 @@ export interface ActionClick {
   codeDriven: boolean;
   /** The message the listener sends to the tab, as JSON, when a click does that and nothing else. */
   message: string | null;
-  /** The page the background shows with chrome.sidePanel.open(), when it names one. */
+  /** The side panel page a click opens (chrome.sidePanel.open), when the background names it. */
   sidePanelPage: string | null;
 }
 
@@ -39,10 +39,13 @@ export function readActionClick(dir: string, manifest: Manifest, ownFiles: Array
       // Missing → nothing to scan.
     }
   }
-  const sidePanelPage = openedSidePanelPage(sources);
-  if (sources.some(setsNonEmptyPopup)) return { codeDriven: false, message: null, sidePanelPage };
+  if (sources.some(setsNonEmptyPopup)) return { codeDriven: false, message: null, sidePanelPage: null };
   const clicks = sources.map((src) => ({ src, ...clickRegistrations(src) }));
-  return { codeDriven: clicks.some((c) => c.registered), message: clickMessage(clicks), sidePanelPage };
+  return {
+    codeDriven: clicks.some((c) => c.registered),
+    message: clickMessage(clicks),
+    sidePanelPage: clicks.some(opensSidePanel) ? setSidePanelPage(sources) : null,
+  };
 }
 
 // True when a background source calls (browser|page)Action.setPopup with a non-empty
@@ -56,13 +59,56 @@ function setsNonEmptyPopup(src: string): boolean {
 // `chrome.sidePanel.setOptions({tabId, path: `sidepanel.html?tabId=${id}`})`
 const SIDE_PANEL_PATH_RE = /(?<![\w$])sidePanel\s*\??\.\s*setOptions\s*\(\s*\{[^{}]*?\bpath\s*:\s*["'`]\/?([^"'`?#$]+)/g;
 
-function openedSidePanelPage(sources: string[]): string | null {
-  if (!sources.some((src) => matchesInCode(src, /(?<![\w$])sidePanel\s*\??\.\s*open\s*(?:\?\.\s*)?\(/g).length > 0)) return null;
+function setSidePanelPage(sources: string[]): string | null {
   for (const src of sources) {
     const [m] = matchesInCode(src, SIDE_PANEL_PATH_RE);
     if (m) return m[1];
   }
   return null;
+}
+
+/**
+ * Does a click listener open the side panel, itself or through functions of the same
+ * file (Claude in Chrome: `addListener(z)`, z calls K, K opens it)? A background can
+ * open its panel for other reasons: Language Reactor does on a message from the page,
+ * and its button opens the website.
+ */
+function opensSidePanel({ src, opens }: ClickRegistrations & { src: string }): boolean {
+  if (!src.includes("sidePanel")) return false;
+  const visited = new Set<string>();
+  const queue = opens.map((open) => {
+    const close = matchBalancedParen(src, open);
+    return close < 0 ? "" : src.slice(open, close);
+  });
+  for (let code = queue.pop(); code !== undefined && visited.size < 200; code = queue.pop()) {
+    if (matchesInCode(code, /(?<![\w$])sidePanel\s*\??\.\s*open\s*(?:\?\.\s*)?\(/g).length > 0) return true;
+    // Called here, or handed over by name as the listener is.
+    for (const [, name] of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?=\(|\)$)/g)) {
+      if (visited.has(name)) continue;
+      visited.add(name);
+      const body = functionSource(src, name);
+      if (body) queue.push(body);
+    }
+  }
+  return false;
+}
+
+/** The source of the function `name` declared or assigned in this file, or "". */
+function functionSource(src: string, name: string): string {
+  const n = escapeName(name);
+  const def = new RegExp(`(?<![\\w$.])(?:(function\\s*\\*?\\s*)${n}\\s*(?=\\()|${n}\\s*=\\s*(?=(?:async\\b\\s*)?(?:function\\b|\\(|[\\w$]+\\s*=>)))`, "g");
+  const m = def.exec(src);
+  if (!m) return "";
+  const from = m.index + m[0].length;
+  const text = src.slice(from, from + 20_000);
+  let depth = 0;
+  const end = walkCode(text, 0, (c) => {
+    if (c === "(" || c === "[" || c === "{") depth++;
+    // A declaration ends with its body, an assigned function with its expression.
+    else if (c === ")" || c === "]" || c === "}") return --depth < 0 || (depth === 0 && c === "}" && !!m[1]);
+    return depth === 0 && (c === ";" || c === ",");
+  });
+  return end < 0 ? text : text.slice(0, end);
 }
 
 /** What an `onClicked` is read from. Several events share the name. */
