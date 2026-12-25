@@ -9083,8 +9083,9 @@ var __C2S_DEBUG__ = false;
     }
     // Resolve to a real Response built from the host's reply, or reject so the
     // caller sees a normal failure. Body is base64 to survive JSON transport.
-    function proxyFetch(url, method, headers, payload) {
+    function proxyFetch(url, method, headers, payload, signal) {
       return gatherCookieHeader(url).then(function (cookie) {
+      if (signal && signal.aborted) throw new Error("aborted");
       var msg = { __c2sProxy: true, url: url, method: method || "GET", headers: headers || {}, body: payload.body || null, cookie: cookie || "" };
       if (payload.bodyB64) {
         msg.bodyB64 = payload.bodyB64;
@@ -9192,12 +9193,26 @@ var __C2S_DEBUG__ = false;
             : null
         );
         if (fwdHeaders) for (var fh in fwdHeaders) reqHeaders[fh] = fwdHeaders[fh];
-        var viaProxy = function () {
+        var sig = (init && init.signal !== undefined) ? init.signal : (typeof input !== "string" && input && input.signal);
+        // The host can't be interrupted, but the caller can: once it aborts, the retry
+        // rejects the way the platform fetch would, whatever `orElse` (the outcome that
+        // led to the retry) was. A request aborted before it reached the host is not sent.
+        var viaProxy = function (orElse) {
           dbg("[c2s] PROXY retry ->", url);
-          return readBody().then(function (payload) { return proxyFetch(url, reqMethod, reqHeaders, payload); }).then(
+          var aborted = function () { return sig.reason !== undefined ? sig.reason : new DOMException("The operation was aborted.", "AbortError"); };
+          var retry = readBody().then(function (payload) {
+            return proxyFetch(url, reqMethod, reqHeaders, payload, sig);
+          }).then(
             function (r) { dbg("[c2s] PROXY result", url, "status=" + r.status); return r; },
-            function (err) { dbg("[c2s] PROXY failed", url, String((err && err.message) || err)); throw err; }
+            function (err) { dbg("[c2s] PROXY failed", url, String((err && err.message) || err)); return orElse(); }
           );
+          if (!sig || typeof sig.addEventListener !== "function") return retry;
+          return new Promise(function (resolve, reject) {
+            var onAbort = function () { reject(aborted()); };
+            if (sig.aborted) onAbort(); else sig.addEventListener("abort", onAbort);
+            var done = function (settle) { return function (v) { sig.removeEventListener("abort", onAbort); settle(v); }; };
+            retry.then(done(resolve), done(reject));
+          });
         };
         // A blocked cross-origin request surfaces as a rejected fetch (TypeError),
         // which is the real "Origin rejected" signal. A 401/403 is ALSO retried
@@ -9205,14 +9220,13 @@ var __C2S_DEBUG__ = false;
         return attempt.then(
           function (resp) {
             dbg("[c2s] fetch resolved", url, "status=" + (resp && resp.status));
-            return (resp && (resp.status === 401 || resp.status === 403)) ? viaProxy().catch(function () { return resp; }) : resp;
+            return (resp && (resp.status === 401 || resp.status === 403)) ? viaProxy(function () { return resp; }) : resp;
           },
           function (netErr) {
             dbg("[c2s] fetch rejected", url, String((netErr && netErr.message) || netErr));
             // The caller cancelled it; a retry would send the request it took back.
-            var sig = (init && init.signal) || (typeof input !== "string" && input && input.signal);
             if (sig && sig.aborted) throw netErr;
-            return viaProxy().catch(function () { throw netErr; });
+            return viaProxy(function () { throw netErr; });
           }
         );
       };
