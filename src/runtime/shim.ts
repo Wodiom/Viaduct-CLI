@@ -138,6 +138,9 @@ export interface ShimConfig {
    *  background page cannot serve, so the navigator.serviceWorker emulation then
    *  leaves `controller` null and the bundle takes its no-worker path. */
   backgroundHandlesFetch?: boolean;
+  /** The bundle takes the globals away once it has booted (scuttlesGlobals), so the shim
+   *  pins the ones Safari itself needs. */
+  scuttlesGlobals?: boolean;
   /** Static-ruleset `modifyHeaders` rules that can apply to the extension's own
    *  requests (collectStaticHeaderRules). applyDnr drops them from the rule files
    *  Safari loads, so the shim applies them itself, per ruleset enabled state. */
@@ -146,6 +149,19 @@ export interface ShimConfig {
    *  in storage.local that the background page reconciles with iCloud key-value
    *  storage through the native handler. Off → the emitted shim is unchanged. */
   icloudSync?: boolean;
+}
+
+/**
+ * Does any script carry LavaMoat's runtime with scuttling switched on
+ * (`scuttleGlobalThis:{enabled:!0,…}`)? It replaces the properties of globalThis with
+ * accessors that throw.
+ */
+export function scuttlesGlobals(dir: string): boolean {
+  for (const file of walkScripts(dir)) {
+    const src = readFileSync(file);
+    if (src.includes("scuttleGlobalThis") && /["']?scuttleGlobalThis["']?\s*:\s*(?:!0|true|\{\s*["']?enabled["']?\s*:\s*(?:!0|true))/.test(src.toString("utf-8"))) return true;
+  }
+  return false;
 }
 
 export function shimSource(config: ShimConfig = {}): string {
@@ -165,6 +181,7 @@ export function shimSource(config: ShimConfig = {}): string {
     panelQuery: config.panelQuery || "",
     swFetch: config.backgroundHandlesFetch === true,
     dnrStatic: config.staticHeaderRules || [],
+    scuttled: config.scuttlesGlobals === true,
   }).replace(/[\u2028\u2029]/g, (c) => c === "\u2028" ? "\\u2028" : "\\u2029");
   let runtime = readFileSync(join(RUNTIME_DIR, SHIM_FILENAME), "utf-8");
   // --debug emit: flip the compiled-in trace gate and splice the ring-buffer

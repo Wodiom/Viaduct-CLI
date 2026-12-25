@@ -8,7 +8,7 @@ import { loadManifest, analyzeManifest, transformManifest, writeManifest, resolv
 import { scanExtension } from "./analyze/analyze.js";
 import { usesNativeMessaging as needsNativeMessaging, usesDownloads as needsDownloads } from "./analyze/host-app.js";
 import { stageExtension, stripDanglingSourcemaps, inlineImmutableEnums, rewriteRuntimeIdUrlMatchers, rewriteExtensionOriginFromRuntimeId, rewriteChromeSchemeLiterals, rewriteNativeMessagingCalls, rewriteExtensionIdPlaceholderUrls, guardAncestorOriginsAccess, guardGeckoSettingsAccess, rewriteSelfPageExtensionUrls, rewriteBackgroundContextChecks, idempotentContentScriptGlobals, guardContentScriptReruns, guardLocaleTailMessage } from "./input/stage.js";
-import { writeShim, writePolyfill, injectShimIntoHtmlPages, injectPageScript, findPageScript, pageScriptsDir, injectPopupSizing, convertServiceWorkerToBackgroundPage, wireActionClickBridge, wireActionHotkey, wirePageWorldMainInjection, wireUserScriptsContentScript, wireCdpKeepalive, deriveProxyHosts, derivePanelWindowQuery, backgroundHandlesFetch, DEBUG_RPC_TOKEN_FILENAME } from "./runtime/shim.js";
+import { writeShim, writePolyfill, injectShimIntoHtmlPages, injectPageScript, findPageScript, pageScriptsDir, injectPopupSizing, convertServiceWorkerToBackgroundPage, wireActionClickBridge, wireActionHotkey, wirePageWorldMainInjection, wireUserScriptsContentScript, wireCdpKeepalive, deriveProxyHosts, derivePanelWindowQuery, backgroundHandlesFetch, scuttlesGlobals, DEBUG_RPC_TOKEN_FILENAME } from "./runtime/shim.js";
 import { backgroundFilesWithoutShim } from "./runtime/background-files.js";
 import { applyOAuthBridge, deriveChromeId } from "./runtime/oauth-bridge.js";
 import { applyDnr, collectStaticHeaderRules } from "./manifest/dnr.js";
@@ -310,6 +310,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         chromeOrigin: chromeId ? `chrome-extension://${chromeId}` : "",
         proxyHosts,
         cdp: needsCdpShim,
+        scuttlesGlobals: scuttlesGlobals(stageDir),
         debug: opts.debug === true,
         debugRpcToken,
         panelQuery,

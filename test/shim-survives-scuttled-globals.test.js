@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import { shimSource } from "../dist/runtime/shim.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { scuttlesGlobals, shimSource } from "../dist/runtime/shim.js";
 
 // LavaMoat (MetaMask) "scuttles" its realm once it has booted: every property of
 // globalThis becomes an accessor that throws. The shim's timers and listeners looked up
@@ -21,7 +24,7 @@ function fakeEvent() {
   };
 }
 
-function boot(path, disk, changed, debug) {
+function boot(path, disk, changed, debug, config) {
   const url = new URL(ORIGIN + path);
   const area = {
     get: (k, cb) => {
@@ -58,7 +61,7 @@ function boot(path, disk, changed, debug) {
   };
   g.window = g.self = g.top = g;
   const ctx = vm.createContext(g);
-  vm.runInContext(shimSource({ debug, debugRpcToken: debug ? "t" : undefined }), ctx);
+  vm.runInContext(shimSource({ ...config, debug, debugRpcToken: debug ? "t" : undefined }), ctx);
   return { chrome: g.chrome, ctx };
 }
 
@@ -87,3 +90,22 @@ for (const debug of [false, true]) {
     assert.deepEqual(JSON.parse(JSON.stringify(answer)), { pong: 7 });
   });
 }
+
+test("chrome and browser stay on the global of a bundle that scuttles", () => {
+  // WebKit reads one of them for every event it delivers to the page.
+  const { ctx } = boot("/background.html", {}, fakeEvent(), false, { scuttlesGlobals: true });
+  scuttle(ctx);
+  assert.throws(() => vm.runInContext("setTimeout", ctx));
+  assert.equal(vm.runInContext("typeof chrome.runtime.sendMessage + typeof browser.runtime.sendMessage", ctx), "functionfunction");
+  vm.runInContext("globalThis.browser = { mine: true }", ctx);
+  assert.equal(vm.runInContext("browser.mine", ctx), true, "a polyfill can still assign it");
+});
+
+test("scuttling is read from LavaMoat's own options", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "viaduct-scuttle-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "a.js"), 'e.options={scuttleGlobalThis:{enabled:!1,exceptions:["chrome"]}}');
+  assert.equal(scuttlesGlobals(dir), false);
+  writeFileSync(join(dir, "b.js"), 'e.options={scuttleGlobalThis:{enabled:!0,exceptions:["browser"]}}');
+  assert.equal(scuttlesGlobals(dir), true);
+});

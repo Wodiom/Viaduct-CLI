@@ -10851,6 +10851,24 @@ var __C2S_DEBUG__ = false;
 
   // __C2S_DEBUG_RPC__
 
+  // A bundle that scuttles its globals (see the shim's parameters) takes chrome and browser
+  // too. Chrome doesn't mind, but WebKit looks one of them up on the page's global for every
+  // event it delivers (E15): MetaMask's background got no message, port or tab event at all.
+  // LavaMoat passes over an accessor that can't be configured, and a plain assignment still
+  // works on this one. The shim's own marks on the global are read later, so they go along.
+  if (__C2S_PROXY_CONFIG__ && __C2S_PROXY_CONFIG__.scuttled) {
+    Object.getOwnPropertyNames(self).filter(function (n) { return /^__(c2s|viaduct)/i.test(n); }).concat("chrome", "browser").forEach(function (name) {
+      try {
+        var value = self[name], own = Object.getOwnPropertyDescriptor(self, name);
+        if (value === undefined || (own && !own.configurable)) return;
+        Object.defineProperty(self, name, {
+          get: function () { return value; }, set: function (v) { value = v; },
+          enumerable: !own || own.enumerable, configurable: false,
+        });
+      } catch (e) {}
+    });
+  }
+
   } catch (__shimErr) {
     // A block threw despite its own guards (almost always a write to a frozen
     // Safari native). Swallow so the prepended host script still runs; surface in
