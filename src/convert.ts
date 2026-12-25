@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, existsSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, existsSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve, basename, dirname, sep } from "node:path";
@@ -14,7 +14,7 @@ import { applyDnr, collectStaticHeaderRules } from "./manifest/dnr.js";
 import { synthesizePlaceholderIcons } from "./input/icons.js";
 import { writeTempLoadInstructions } from "./build/tempload.js";
 import { wireSmokeTest, testBundleId } from "./build/smoke.js";
-import { installToSafari } from "./build/installer.js";
+import { installToSafari, expandHome } from "./build/installer.js";
 import { installOnDevice } from "./build/ios-device.js";
 import {
   runPackager,
@@ -35,10 +35,10 @@ import {
 } from "./build/packager.js";
 import { xcodeMajorVersion, sourceIconFor, glyphStats, invertsInDark, writeAppearanceAwareIcon } from "./build/appicon.js";
 import { writeICloudSyncEntitlements, kvstoreIdentifier, KVSTORE_ENTITLEMENT, grantNativeMessaging, rewriteStorageSyncAccess } from "./build/icloud-sync.js";
-import { setAsidePreviousProject, hadNativeHooks, finishProject, settlePreviousProject, cleanOutputDir, type PreviousProject } from "./build/developer-files.js";
+import { projectSources, setAsidePreviousProject, hadNativeHooks, finishProject, settlePreviousProject, cleanOutputDir, type PreviousProject } from "./build/developer-files.js";
 import { archiveAndExport } from "./build/archive.js";
 import { printIssues, countBlocking, writeReportFile } from "./analyze/report.js";
-import { info, ok, warn, fail, moveBundle, run, stopChildren, FORWARDED_SIGNALS } from "./util.js";
+import { info, ok, warn, fail, moveBundle, run, stopChildren, checkpoint, FORWARDED_SIGNALS } from "./util.js";
 
 export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
   const result: ConvertResult = {
@@ -54,7 +54,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
   // The project an earlier run left in the output dir, moved out of the packager's way.
   let previous: PreviousProject | null = null;
   const cleanup = () => {
-    settlePreviousProject(previous);
+    settlePreviousProject(previous, result.xcodeProject);
     if (existsSync(scratch)) rmSync(scratch, { recursive: true, force: true });
     if (derivedDir && existsSync(derivedDir)) rmSync(derivedDir, { recursive: true, force: true });
   };
@@ -71,6 +71,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
   try {
     info(`Extracting ${basename(opts.input)} …`);
     const extPath = extractExtension(resolve(opts.input), scratch);
+    await checkpoint();
 
     const manifest = loadManifest(extPath);
     result.extensionName = resolveI18nString(manifest.name, extPath, manifest.default_locale) ?? manifest.name ?? "Unknown";
@@ -90,6 +91,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       : analyzedManifestIssues;
     const issues: Issue[] = [...manifestIssues, ...scanExtension(extPath, manifest, opts.platforms)];
     result.issues = issues;
+    await checkpoint();
 
     // Safari gates every website match pattern behind a per-user grant defaulting
     // to "Ask": until the user allows website access, content scripts never inject
@@ -119,7 +121,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const bundleId = opts.bundleId ?? (opts.smokeTest ? testBundleId(appName) : defaultBundleId(appName));
     result.resolvedBundleId = bundleId;
 
-    const outputDir = resolve(opts.output ?? join(process.cwd(), `${appName}_Safari`));
+    const outputDir = resolve(opts.output !== undefined ? expandHome(opts.output) : `${appName}_Safari`);
 
     // Refuse overlapping input/output BEFORE anything destructive. Re-converting a
     // previous run's staged_extension with the same output dir would rmSync the
@@ -153,6 +155,14 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       return result;
     }
 
+    // Compared by inode: a case-insensitive volume has one folder for "App" and "app".
+    const dirId = () => { const st = statSync(outputDir); return `${st.dev}:${st.ino}`; };
+    const holder = existsSync(outputDir) ? opts.batchOutputs?.get(dirId()) : undefined;
+    if (holder !== undefined) {
+      fail(`${opts.input} would overwrite ${outputDir}, where this run already converted ${holder}. Convert it by itself with -o <dir>.`);
+      return result;
+    }
+
     if (opts.clean && existsSync(outputDir)) {
       const refusal = cleanOutputDir(outputDir, appName);
       if (refusal) {
@@ -162,6 +172,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       ok(`Cleaned output dir → ${outputDir}`);
     }
     mkdirSync(outputDir, { recursive: true });
+    opts.batchOutputs?.set(dirId(), opts.input);
 
     // Persistent staged dir (NOT in scratch) so dev-mode symlinks survive cleanup.
     const stageDir = join(outputDir, "staged_extension");
@@ -265,6 +276,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     // the native proxy, so their hosts join both allowlists.
     const staticHeaders = opts.generateShim ? collectStaticHeaderRules(stageDir, manifest) : { rulesets: [], proxyHosts: [] };
     const proxyHosts = [...new Set([...deriveProxyHosts(manifest), ...staticHeaders.proxyHosts])];
+    result.projectInputs = JSON.stringify([appName, proxyHosts]);
 
     let shimFile: string | undefined;
     let polyfillFile: string | undefined;
@@ -429,6 +441,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     }
     result.stagedPath = stageDir;
     ok(`Staged → ${stageDir}`);
+    await checkpoint();
 
     const reportPath = writeReportFile(
       outputDir,
@@ -472,9 +485,10 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       return result;
     }
 
-    previous = setAsidePreviousProject(outputDir, appName);
+    const sources = projectSources(realOrSelf(opts.input), chromeId);
+    previous = setAsidePreviousProject(outputDir, appName, sources);
     info("Running safari-web-extension-packager …");
-    const xcodeproj = runPackager({
+    const xcodeproj = await runPackager({
       stagedDir: stageDir,
       outputDir,
       bundleId,
@@ -564,7 +578,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         warn("Native messaging needs the companion app's native host installed. The extension starts its container app (which hosts the broker) when it needs it, and the app quits with Safari.");
       }
     }
-    finishProject(previous, xcodeproj);
+    finishProject(previous, xcodeproj, sources);
 
     if (opts.openXcode) {
       const o = run("/usr/bin/open", ["-a", "Xcode", xcodeproj]);

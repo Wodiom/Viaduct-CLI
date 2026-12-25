@@ -1041,9 +1041,9 @@ export function wireUserScriptsContentScript(
   }
   function appliesTo(rec, url, isTop) {
     if (!isTop && !rec.allFrames) return false;
-    if (!anyMatch(rec.matches, url, patternToRe)) return false;
+    // includeGlobs adds pages to matches here; only a manifest content script needs both.
+    if (!anyMatch(rec.matches, url, patternToRe) && !anyMatch(rec.includeGlobs, url, globToRe)) return false;
     if (anyMatch(rec.excludeMatches, url, patternToRe)) return false;
-    if (rec.includeGlobs && rec.includeGlobs.length && !anyMatch(rec.includeGlobs, url, globToRe)) return false;
     if (anyMatch(rec.excludeGlobs, url, globToRe)) return false;
     return true;
   }
