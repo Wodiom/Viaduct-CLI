@@ -638,7 +638,9 @@ export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Mani
   // through the runtime's wrapped webpackChunk.push and marks itself loaded before
   // DOMContentLoaded — by the time the SW's install handler asks for a chunk, the
   // runtime sees it registered and the neutralized importScripts is never reached.
-  const chunkFiles = hoist.dynamic ? collectWebpackChunks(dir, sw, hoist.hoisted) : [];
+  // The runtime can sit in a file the worker imports rather than in the worker.
+  const swRel = resolveScriptRef(sw, "");
+  const chunkFiles = hoist.dynamic ? collectWebpackChunks(dir, [swRel, ...hoist.hoisted]) : [];
   const chunkTags = chunkFiles.length
     ? chunkFiles.map((rel) => `<script defer src="${srcAttr(rel)}"></script>`).join("\n") + "\n"
     : "";
@@ -678,7 +680,9 @@ export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Mani
   // background, so the click bridge finds no listeners and the toolbar button stays
   // dead. (Also avoids the module-background "silent popup failure" the README notes.)
   // Keep module only for bundles that truly need it (own import/export, import.meta)
-  // or that depend on deferred webpack chunk <script> ordering. A background.type
+  // or that hold the webpack runtime whose chunks are deferred <script>s. A worker that
+  // only imports that runtime stays classic: it is a loader, and module scope would
+  // cut its globals off from the files it loads. A background.type
   // "module" that survived the manifest transform (--keep-module) is the user saying
   // so explicitly, and wins over the guess.
   let swSrc = existsSync(swPath) ? readFileSync(swPath, "utf-8") : "";
@@ -687,7 +691,7 @@ export function convertServiceWorkerToBackgroundPage(dir: string, manifest: Mani
   // — identity-polyfill.js already loads as a classic <script> above. Strip it so the
   // bundle can load classic; keep it (and module) when the SW has other ESM syntax.
   const swWithoutInjected = swSrc.replace(/^import\s+["'][^"']*identity-polyfill\.js["'];\s*\n?/, "");
-  const useModule = manifest.background?.type === "module" || chunkFiles.length > 0 || swNeedsModule(swWithoutInjected);
+  const useModule = manifest.background?.type === "module" || (chunkFiles.length > 0 && webpackChunkGlobals(swSrc).length > 0) || swNeedsModule(swWithoutInjected);
   if (!useModule && swSrc !== swWithoutInjected) {
     swSrc = swWithoutInjected;
     writeFileSync(swPath, swSrc, "utf-8");
@@ -1531,35 +1535,43 @@ function isFile(path: string): boolean {
 const CHUNK_PREFIX_RE = /^(?:\uFEFF|\s|;|["']use strict["'];?|\/\/[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*$/;
 const CHUNK_SUFFIX_RE = /^(?:\s|;|\/\/[#@][^\n]*(?:\n|$)|\/\*[#@][\s\S]*?\*\/)*$/;
 
+// The chunk-loading global, dot or bracket form: globalThis.webpackChunkfoo = ...
+const WEBPACK_CHUNK_GLOBAL_RE = /(?:globalThis|self|window)\s*(?:\.\s*(webpackChunk[$\w]*)|\[\s*["'](webpackChunk[^"'\\]*)["']\s*\])\s*=(?!=)/g;
+
+function webpackChunkGlobals(src: string): string[] {
+  return [...src.matchAll(WEBPACK_CHUNK_GLOBAL_RE)].map((m) => m[1] ?? m[2]);
+}
+
 /**
- * Find every webpack async chunk belonging to the SW's bundle: the SW declares a
- * `webpackChunk*` loading global, and each chunk file starts with a push into that
- * SAME global (different bundles in the extension use different globals or none).
+ * Find every webpack async chunk belonging to the worker's bundle: the worker, or a
+ * file it imports, declares a `webpackChunk*` loading global, and each chunk file
+ * starts with a push into that SAME global (different bundles in the extension use
+ * different globals or none).
  * Only 2-element pushes ([chunkIds, modules]) qualify — a 3rd element is webpack's
  * runtime/startup callback, which the wrapped push EXECUTES, so loading such a
  * file would boot a foreign entry point inside the background page. Registration
  * pushes only define modules; nothing runs until the SW require()s them.
- * Returns root-relative paths, sorted for a deterministic background.html.
+ * `loaded` lists the root-relative files background.html already runs. Returns
+ * root-relative paths, sorted for a deterministic background.html.
  */
-function collectWebpackChunks(dir: string, swPath: string, hoisted: Set<string>): string[] {
-  let swSrc: string;
-  try {
-    swSrc = readFileSync(join(dir, swPath), "utf-8");
-  } catch {
-    return [];
+function collectWebpackChunks(dir: string, loaded: string[]): string[] {
+  const names = new Set<string>();
+  for (const rel of loaded) {
+    try {
+      for (const name of webpackChunkGlobals(readFileSync(join(dir, rel), "utf-8"))) names.add(name);
+    } catch {
+      // Not there: background.html names it, and the load error says so.
+    }
   }
-  // The chunk-loading global, dot or bracket form: globalThis.webpackChunkfoo = ...
-  const gm = /(?:globalThis|self|window)\s*(?:\.\s*(webpackChunk[$\w]*)|\[\s*["'](webpackChunk[^"'\\]*)["']\s*\])\s*=(?!=)/.exec(swSrc);
-  const name = gm && (gm[1] || gm[2]);
-  if (!name) return [];
-  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const ref = `(?:globalThis|self|window)\\s*(?:\\.\\s*${esc}|\\[\\s*["']${esc}["']\\s*\\])`;
+  if (names.size === 0) return [];
+  const anyName = [...names].map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const ref = `(?:globalThis|self|window)\\s*(?:\\.\\s*(?:${anyName})(?![$\\w])|\\[\\s*["'](?:${anyName})["']\\s*\\])`;
   const pushRe = new RegExp(`\\(\\s*${ref}\\s*=\\s*${ref}\\s*\\|\\|\\s*\\[\\s*\\]\\s*\\)\\s*\\.push\\s*\\(`);
 
   const chunks: string[] = [];
   for (const abs of walkScripts(dir)) {
     const rel = relative(dir, abs).split("\\").join("/");
-    if (rel === swPath || hoisted.has(rel)) continue;
+    if (loaded.includes(rel)) continue;
     let src: string;
     try {
       src = readFileSync(abs, "utf-8");
