@@ -28,13 +28,14 @@ test("a broadcast nobody receives rejects, and is not delivered to a page opened
   const { clk, stored, open } = extension();
   const bg = open("/background.html");
   const p = track(clk, bg.chrome.runtime.sendMessage({ progress: 1 }));
-  let called = 0;
-  bg.chrome.runtime.sendMessage({ progress: 2 }, () => { called++; });
+  const errors = [];
+  bg.chrome.runtime.sendMessage({ progress: 2 }, () => { errors.push(bg.chrome.runtime.lastError && bg.chrome.runtime.lastError.message); });
   await clk.advance(1000);
   assert.equal(p.state, "rejected");
   assert.match(p.error, NO_RECEIVER);
   assert.ok(p.ms < 500, `took ${p.ms} ms`);
-  assert.equal(called, 1);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], NO_RECEIVER);
   const popup = open("/popup.html"), got = [];
   popup.chrome.runtime.onMessage.addListener((m) => { got.push(m); });
   await clk.advance(5000);

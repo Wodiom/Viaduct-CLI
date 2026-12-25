@@ -8740,9 +8740,7 @@ var __C2S_DEBUG__ = false;
         });
         if (cb) {
           p.then(function (v) { try { cb(v); } catch (e) {} }, function (err) {
-            setLastErr({ message: err.message });
-            try { cb(); } catch (e) {}
-            setLastErr(null);
+            callbackWithError(String((err && err.message) || err), cb);
           });
           return;
         }
