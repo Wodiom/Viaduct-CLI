@@ -3658,6 +3658,7 @@ var __C2S_DEBUG__ = false;
     var __offscreenFrame = null;
     var __offscreenUrl = "";
     var __offscreenAbsUrl = "";
+    var __offscreenPorts = []; // the offscreen document's end of every port open to it
     chrome.offscreen = {
       Reason: { AUDIO_PLAYBACK: "AUDIO_PLAYBACK", BLOBS: "BLOBS", CLIPBOARD: "CLIPBOARD", DOM_PARSER: "DOM_PARSER", DOM_SCRAPING: "DOM_SCRAPING", IFRAME_SCRIPTING: "IFRAME_SCRIPTING", TESTING: "TESTING", USER_MEDIA: "USER_MEDIA", WORKERS: "WORKERS", DISPLAY_MEDIA: "DISPLAY_MEDIA", GEOLOCATION: "GEOLOCATION", LOCAL_STORAGE: "LOCAL_STORAGE", BATTERY_STATUS: "BATTERY_STATUS", MATCH_MEDIA: "MATCH_MEDIA", WEB_RTC: "WEB_RTC" },
       createDocument: function (opts, cb) {
@@ -3709,6 +3710,10 @@ var __C2S_DEBUG__ = false;
         return done();
       },
       closeDocument: function (cb) {
+        // A port ends when its document does; the frame's end can't say so once it is gone.
+        var ports = __offscreenPorts;
+        __offscreenPorts = [];
+        for (var pi = 0; pi < ports.length; pi++) ports[pi].disconnect();
         try { if (__offscreenFrame && __offscreenFrame.parentNode) __offscreenFrame.parentNode.removeChild(__offscreenFrame); } catch (e) {}
         __offscreenFrame = null; __offscreenUrl = ""; __offscreenAbsUrl = "";
         if (typeof cb === "function") { try { cb(); } catch (e) {} return undefined; }
@@ -3934,6 +3939,10 @@ var __C2S_DEBUG__ = false;
     // JSON, as runtime ports carry them, parsed in the receiving realm, and arrive on
     // a later task. Only the iframe gets the port when it listens; another page this
     // background connects to by then would be missed.
+    //
+    // It goes the other way too: a port the offscreen document opens (Tampermonkey's
+    // offscreen page does) never reached the background it is embedded in. The frame
+    // hands its connect() to the hosting page, which gives it one end of a pair.
     var __localConnFns = [];
     try {
       var __ocEv = chrome.runtime && chrome.runtime.onConnect;
@@ -3977,6 +3986,7 @@ var __C2S_DEBUG__ = false;
         p.disconnect = function () {
           if (!open) return;
           open = false;
+          __offscreenPorts = __offscreenPorts.filter(function (o) { return o !== p && o !== peer; });
           var target = peer;
           setTimeout(function () { if (target) target.__c2sPeerGone(); }, 0);
         };
@@ -4001,26 +4011,52 @@ var __C2S_DEBUG__ = false;
       return [a, b];
     };
     try {
+      // Called by the offscreen frame. The pair is made here so its timers outlive the
+      // frame. Null when `from` isn't that frame or nothing here listens; it then
+      // connects natively.
+      window.__c2sOffscreenConnect = function (name, from) {
+        if (!__offscreenFrame || !from || from !== __offscreenFrame.contentWindow) return null;
+        if (!window.__c2sDeliverLocalConnect) return null;
+        var pair = __localPortPair(name, from.JSON || JSON, JSON, senderWithFixedUrl({
+          id: chrome.runtime.id, url: from.location.href, origin: from.location.origin,
+        }, canonicalOrigin(chrome.runtime)));
+        __offscreenPorts.push(pair[0]);
+        if (window.__c2sDeliverLocalConnect(pair[1])) return pair[0];
+        __offscreenPorts.pop();
+        return null;
+      };
+    } catch (e) {}
+    try {
       var __rtConnectLocal = chrome.runtime && chrome.runtime.connect;
       if (typeof __rtConnectLocal === "function") {
         installOverride(chrome.runtime, "connect", function () {
           var args = Array.prototype.slice.call(arguments);
           var w = __offscreenFrame && __offscreenFrame.contentWindow;
           var deliver = (w && typeof w.__c2sDeliverLocalConnect === "function") ? w.__c2sDeliverLocalConnect : null;
+          // A site embedding this page is cross-origin: reading its window throws.
+          var host = null;
+          try { if (window.parent && window.parent !== window) host = window.parent.__c2sOffscreenConnect; } catch (e) {}
           // connect() | connect(info) | connect(extensionId, info)
           var extId = typeof args[0] === "string" ? args[0] : null;
           var info = extId !== null ? args[1] : args[0];
           var name = (info && typeof info.name === "string") ? info.name : "";
-          if (!deliver || (extId !== null && extId !== chrome.runtime.id) || /^__(c2s|viaduct)/.test(name)) {
+          if ((!deliver && typeof host !== "function") || (extId !== null && extId !== chrome.runtime.id) || /^__(c2s|viaduct)/.test(name)) {
             return __rtConnectLocal.apply(chrome.runtime, args);
+          }
+          if (!deliver) {
+            var port = null;
+            try { port = host(name, window); } catch (e) {}
+            return port || __rtConnectLocal.apply(chrome.runtime, args);
           }
           var pair = __localPortPair(name, JSON, w.JSON || JSON, {
             id: chrome.runtime.id,
             url: (typeof location !== "undefined" ? location.href : ""),
             origin: (typeof location !== "undefined" ? location.origin : ""),
           });
-          if (!deliver(pair[1])) return __rtConnectLocal.apply(chrome.runtime, args);
-          return pair[0];
+          __offscreenPorts.push(pair[1]);
+          if (deliver(pair[1])) return pair[0];
+          __offscreenPorts.pop();
+          return __rtConnectLocal.apply(chrome.runtime, args);
         });
       }
     } catch (e) {}
