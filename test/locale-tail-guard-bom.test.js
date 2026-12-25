@@ -32,17 +32,3 @@ test("a catalog with a BOM is guarded and keeps its BOM and bytes", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
-
-test("a catalog with a trailing comma is still left alone", () => {
-  const dir = mkdtempSync(join(tmpdir(), "viaduct-loc-bom-"));
-  try {
-    mkdirSync(join(dir, "_locales", "en"), { recursive: true });
-    const file = join(dir, "_locales", "en", "messages.json");
-    const body = '\ufeff{"a":{"message":"x"},}';
-    writeFileSync(file, body);
-    assert.equal(guardLocaleTailMessage(dir), 0);
-    assert.equal(readFileSync(file, "utf-8"), body);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});

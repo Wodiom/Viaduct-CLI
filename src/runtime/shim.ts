@@ -6,6 +6,8 @@ import type { StaticHeaderRuleset } from "../manifest/dnr-header-rules.js";
 import { TEMPLATE_DIR, RUNTIME_DIR } from "../paths.js";
 import { resolveI18nString } from "../manifest/manifest.js";
 import { walkScripts } from "../input/stage.js";
+import { importScriptsCalls } from "./background-files.js";
+import { isWordChar, matchBalancedParen, walkCode } from "./js-source.js";
 import { warn } from "../util.js";
 
 export const SHIM_FILENAME = "safari-compat-shim.js";
@@ -1344,143 +1346,6 @@ export function wirePageWorldMainInjection(dir: string, manifest: Manifest): str
  * the emitted src is relative to the extension root (where background.html lives).
  * Returns "" when there are no resolvable importScripts calls.
  */
-/**
- * Lexing walk shared by matchBalancedParen and pushArrayElementCount so the two
- * can never disagree about what is code. Invokes onCode(c, i) for every character
- * outside string/template/comment/regex content. Template literals get full
- * `${…}` handling: interpolations re-enter code mode, nested templates included —
- * the old "skip to the next backtick" approach turned everything after an inner
- * template into mislexed noise (MetaMask's 1MB chunk 6078 nests templates two
- * deep and was wrongly rejected by the chunk collector because of it).
- * Returns the index where onCode returned true, else -1 (end of input reached,
- * or an unterminated construct).
- */
-function walkCode(src: string, start: number, onCode: (c: string, i: number) => boolean): number {
-  // Context stack: "T" = inside template-literal text; a number = inside a `${}`
-  // interpolation, holding its open-brace count so the matching "}" hands control
-  // back to the surrounding template text instead of being reported as code.
-  const stack: Array<"T" | number> = [];
-  for (let i = start; i < src.length; i++) {
-    const c = src[i];
-    const top = stack.length ? stack[stack.length - 1] : undefined;
-    if (top === "T") {
-      if (c === "\\") { i++; continue; }
-      if (c === "`") { stack.pop(); continue; }
-      if (c === "$" && src[i + 1] === "{") { stack.push(0); i++; continue; }
-      continue;
-    }
-    if (c === "`") { stack.push("T"); continue; }
-    if (typeof top === "number") {
-      if (c === "}") {
-        if (top === 0) { stack.pop(); continue; } // closes the ${ — resume template text
-        stack[stack.length - 1] = top - 1;
-      } else if (c === "{") {
-        stack[stack.length - 1] = top + 1;
-      }
-    }
-    if (c === '"' || c === "'") {
-      // skip the string literal
-      i++;
-      while (i < src.length) {
-        if (src[i] === "\\") { i += 2; continue; }
-        if (src[i] === c) break;
-        i++;
-      }
-      continue;
-    }
-    if (c === "/" && (src[i + 1] === "/" || src[i + 1] === "*")) {
-      // Always a comment: a regex literal's first body char can never be `/` or `*`
-      // (RegularExpressionFirstChar excludes both — even /[/*]/ starts with `[`), so
-      // `//` and `/*` are unconditionally comments regardless of expression position.
-      if (src[i + 1] === "/") {
-        const nl = src.indexOf("\n", i);
-        if (nl < 0) return -1;
-        i = nl;
-      } else {
-        const close = src.indexOf("*/", i + 2);
-        if (close < 0) return -1;
-        i = close + 1;
-      }
-      continue;
-    }
-    if (c === "/" && startsRegexAt(src, i, start)) {
-      // A regex literal whose body doesn't start with `/`/`*` (e.g. /\//, /a-z/).
-      i = skipRegex(src, i);
-      if (i < 0) return -1;
-      continue;
-    }
-    if (onCode(c, i)) return i;
-  }
-  return -1;
-}
-
-/**
- * Given the index of an opening "(" in `src`, return the index just PAST its
- * matching ")", honoring nested parens and skipping string/template/comment/regex
- * content (see walkCode). Returns -1 if no balanced close is found. A ")" inside
- * a template interpolation still counts — interpolations are code.
- */
-export function matchBalancedParen(src: string, open: number): number {
-  let depth = 0;
-  const at = walkCode(src, open, (c) => {
-    if (c === "(") depth++;
-    else if (c === ")") {
-      depth--;
-      if (depth === 0) return true;
-    }
-    return false;
-  });
-  return at < 0 ? -1 : at + 1;
-}
-
-// Keywords a regex literal can directly follow (`return/,/.test(x)` is how terser
-// emits it). An identifier ending just before the `/` that ISN'T one of these means
-// division (`n / 2`).
-const REGEX_PRECEDING_KEYWORDS = new Set([
-  "return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw",
-  "case", "do", "else", "yield", "await",
-]);
-
-// Does the `/` at src[slashIdx] begin a regex literal (vs division)? Looks back at
-// the previous significant char: operators/openers/commas can't end a value, so a
-// regex follows; an identifier char means division UNLESS the whole word is a
-// keyword like `return`. Conservative: when unsure, treats `/` as division.
-function startsRegexAt(src: string, slashIdx: number, floor: number): boolean {
-  let j = slashIdx - 1;
-  while (j >= floor && (src[j] === " " || src[j] === "\t" || src[j] === "\n" || src[j] === "\r")) j--;
-  if (j < floor) return true; // expression start
-  const c = src[j];
-  if ("(,=:[!&|?{};+-*%^~<>".indexOf(c) >= 0) return true;
-  if (/[A-Za-z0-9_$]/.test(c)) {
-    let k = j;
-    while (k >= floor && /[A-Za-z0-9_$]/.test(src[k])) k--;
-    // A word matching a keyword is only the keyword when it's NOT a member name:
-    // `o.return / 2` is division (property `return`), not `return /regex/`. Look
-    // past whitespace before the word — a `.` (dot or `?.`) means member access.
-    let d = k;
-    while (d >= floor && (src[d] === " " || src[d] === "\t" || src[d] === "\n" || src[d] === "\r")) d--;
-    if (src[d] === ".") return false;
-    return REGEX_PRECEDING_KEYWORDS.has(src.slice(k + 1, j + 1));
-  }
-  return false;
-}
-
-// Given index `start` at the opening `/` of a regex literal, return the index of its
-// closing `/`, honoring `\` escapes and `[...]` character classes (where `/` is not a
-// delimiter). Returns -1 if unterminated.
-function skipRegex(src: string, start: number): number {
-  let inClass = false;
-  for (let i = start + 1; i < src.length; i++) {
-    const ch = src[i];
-    if (ch === "\\") { i++; continue; }
-    if (ch === "[") inClass = true;
-    else if (ch === "]") inClass = false;
-    else if (ch === "/" && !inClass) return i;
-    else if (ch === "\n") return -1;
-  }
-  return -1;
-}
-
 interface HoistResult {
   /** <script> tags for the resolved string-literal targets, "" when none. */
   tags: string;
@@ -1527,21 +1392,6 @@ function hoistImportScripts(dir: string, swPath: string): HoistResult {
   return { tags: tags.length ? tags.join("\n") + "\n" : "", hoisted: seen, dynamic };
 }
 
-// `importScripts(chrome.runtime.getURL("js/a.js"))` (Wappalyzer) names a file as surely
-// as a bare literal does, but relative to the extension ROOT, not the worker's dir.
-// Rewrite each such call to the root-absolute literal "/js/a.js" before the argument
-// list is classified, so it is hoisted like any static target instead of being
-// neutralized as "dynamic" with its code lost. Shared with the analyzer.
-const GETURL_LITERAL_RE = /(?:[A-Za-z_$][\w$]*\s*\.\s*)*runtime\s*\.\s*getURL\s*\(\s*(["'`])([^"'`$\\]+)\1\s*\)/g;
-export function rootLiteralsFromGetURL(argList: string): string {
-  return argList.replace(GETURL_LITERAL_RE, (_m, _q, lit: string) => JSON.stringify("/" + lit.replace(/^\/+/, "")));
-}
-
-/**
- * Replace every importScripts(...) call in ONE file with a void-0 no-op and
- * return the resolvable string-literal targets (root-relative, existing on disk)
- * plus whether any call had a runtime-computed argument.
- */
 // webpack's worker chunk loader, minified or not:
 //   r.f.i=(t,n)=>{e[t]||importScripts(r.p+r.u(t))}
 //   __webpack_require__.f.i = (chunkId, promises) => { if(!installedChunks[chunkId]) { … importScripts(…) } }
@@ -1585,6 +1435,32 @@ function webpackChunkWait(src: string, callAt: number): string | null {
     `else setTimeout(check, 25); })(); })) /* importScripts hoisted to background.html; waits for the pre-registered chunk */`;
 }
 
+/**
+ * Start of the member chain (`a.b?.c[0].`) whose last name starts at `at`: `at` itself
+ * for a bare name, or null when what precedes the dot isn't a plain chain.
+ */
+function memberChainStart(src: string, at: number): number | null {
+  const skipSpace = (i: number) => { while (i > 0 && /\s/.test(src[i - 1])) i--; return i; };
+  let start = at;
+  for (;;) {
+    let i = skipSpace(start);
+    if (src[i - 1] !== ".") return start;
+    i--;
+    if (src[i - 1] === "?") i--;
+    i = skipSpace(i);
+    while (src[i - 1] === "]") i = skipSpace(Math.max(0, src.lastIndexOf("[", i - 1)));
+    const end = i;
+    while (isWordChar(src[i - 1])) i--;
+    if (i === end) return null;
+    start = i;
+  }
+}
+
+/**
+ * Replace every importScripts(...) call in ONE file with a void-0 no-op and
+ * return the resolvable string-literal targets (root-relative, existing on disk)
+ * plus whether any call had a runtime-computed argument.
+ */
 function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: string): { targets: string[]; dynamic: boolean } {
   const filePath = stagePath(dir, rootRel);
   if (!filePath) return { targets: [], dynamic: false };
@@ -1594,39 +1470,14 @@ function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: strin
   } catch {
     return { targets: [], dynamic: false };
   }
-  if (!/\bimportScripts\s*\(/.test(src)) return { targets: [], dynamic: false };
 
   const targets: string[] = [];
   let dynamic = false;
-  // Find each importScripts( ... ) call and its argument list. A regex with
-  // [^)]* truncates at the FIRST ")", which is wrong when an argument itself
-  // contains parens — e.g. webpack's `importScripts(o.p+o.u(t))`. That left the
-  // outer ")" dangling after the no-op replacement and broke the bundle with a
-  // SyntaxError. Scan for the balanced closing paren instead (string-literal and
-  // comment aware), so the WHOLE call is replaced regardless of nesting.
-  // Also consume an optional `<receiver>.` prefix so the whole member-call
-  // `self.importScripts(...)` — the idiomatic Workbox / TS-WebWorker form — is
-  // replaced as one span. Matching only `importScripts(` (\b sits between the "."
-  // and "i") would leave the receiver behind and emit the syntax error
-  // `self.void 0`, breaking the entire background module. The receiver isn't just
-  // the well-known globals: bundlers alias them (`var g=self; g.importScripts(…)`),
-  // so consume ANY member chain ending in `.importScripts(` — a leading identifier
-  // plus zero+ `.name` / `?.name` / `[...]` steps. A bare `importScripts(` (no
-  // receiver) still matches via the leading `\b`.
-  const callOpenRe = /(?:[A-Za-z_$][\w$]*(?:\s*(?:\?\.\s*[\w$]+|\.\s*[\w$]+|\[[^\]]*\]))*\s*(?:\?\.|\.)\s*)?\bimportScripts\s*\(/g;
-  let neutralized = 0;
   let out = "";
   let last = 0;
-  let mm: RegExpExecArray | null;
-  while ((mm = callOpenRe.exec(src))) {
-    const openParen = mm.index + mm[0].length - 1; // index of the "(" itself
-    const end = matchBalancedParen(src, openParen); // index just past the ")"
-    if (end < 0) continue; // unbalanced (shouldn't happen in valid JS) → leave as-is
-    const argList = rootLiteralsFromGetURL(src.slice(openParen + 1, end - 1));
-    const classified = importScriptsTargets(src, mm.index, argList);
-    if (classified.dynamic) dynamic = true;
-    const literals = classified.literals;
-    for (const literal of literals) {
+  for (const call of importScriptsCalls(src)) {
+    if (call.dynamic) dynamic = true;
+    for (const literal of call.literals) {
       // importScripts resolves each URL against the worker's location, so a leading
       // "/" is root-absolute — the extension root — while everything else is relative
       // to the worker's own dir. join() collapses the two: join("src",
@@ -1649,49 +1500,21 @@ function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: strin
       // Unresolved, or not a file → skip the tag; the no-op replacement still applies.
       if (isFile(target)) targets.push(fromRoot);
     }
-    out += src.slice(last, mm.index) + (webpackChunkWait(src, mm.index) ?? "void 0 /* importScripts hoisted to background.html */");
-    last = end;
-    neutralized++;
-    callOpenRe.lastIndex = end; // continue scanning after the full call
+    // The receiver goes with the call: `self.importScripts(...)` is the idiomatic
+    // Workbox / TS-WebWorker form, bundlers alias it (`var g=self; g.importScripts(…)`),
+    // and `self.void 0` is a syntax error. A receiver that isn't a plain member chain
+    // (`(self||x).importScripts(…)`) stays, with a harmless member call after it.
+    const start = memberChainStart(src, call.at);
+    out += src.slice(last, start ?? call.at) + (start === null
+      ? "valueOf()"
+      : webpackChunkWait(src, start) ?? "void 0 /* importScripts hoisted to background.html */");
+    last = call.end;
   }
-  out += src.slice(last);
 
   // Write whenever ANY call was neutralized — even an unresolved target must be
   // de-fanged (it would throw on the undefined global), not just hoisted ones.
-  if (neutralized > 0) writeFileSync(filePath, out, "utf-8");
+  if (last > 0) writeFileSync(filePath, out + src.slice(last), "utf-8");
   return { targets, dynamic };
-}
-
-/**
- * Classify one importScripts call's arguments (getURL literals already rewritten):
- * the file names it statically imports, and whether any argument is computed at
- * runtime. A whole string literal names a file. A literal that is only part of an
- * expression names nothing: Zotero's `importScripts('./' + script)` used to yield
- * the target "./", the worker's own directory, which exists, so background.html got
- * `<script src="./">` and none of the scripts the loop imports. That loop over a
- * literal list is resolved instead. Shared with the analyzer.
- */
-export function importScriptsTargets(src: string, callAt: number, argList: string): { literals: string[]; dynamic: boolean } {
-  const literals: string[] = [];
-  let dynamic = false;
-  // "…" | '…' | an interpolation-free template (a `${…}` one is runtime-computed).
-  const WHOLE_LITERAL = /^"([^"\\]*)"$|^'([^'\\]*)'$|^`((?:[^`$\\]|\$(?!\{))*)`$/;
-  for (const raw of splitTopLevelArgs(argList)) {
-    let arg = raw.trim();
-    let whole = WHOLE_LITERAL.exec(arg);
-    // Only drop comments when the argument isn't already one literal, so a URL's
-    // "//" survives while `"a.js" /*x*/` still reads as static.
-    if (!whole) {
-      arg = arg.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "").trim();
-      if (!arg) continue;
-      whole = WHOLE_LITERAL.exec(arg);
-    }
-    if (whole) { literals.push(whole[1] ?? whole[2] ?? whole[3]); continue; }
-    const fromLoop = importsFromLiteralList(src, callAt, arg);
-    if (fromLoop) literals.push(...fromLoop);
-    else dynamic = true;
-  }
-  return { literals, dynamic };
 }
 
 function isFile(path: string): boolean {
@@ -1700,63 +1523,6 @@ function isFile(path: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** Split a call's argument text at its top-level commas (strings, brackets aware). */
-function splitTopLevelArgs(argList: string): string[] {
-  const out: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < argList.length; i++) {
-    const c = argList[i];
-    if (c === '"' || c === "'" || c === "`") {
-      const close = argList.indexOf(c, i + 1);
-      if (close < 0) break;
-      i = close;
-    } else if (c === "(" || c === "[" || c === "{") depth++;
-    else if (c === ")" || c === "]" || c === "}") depth--;
-    else if (c === "," && depth === 0) {
-      out.push(argList.slice(start, i));
-      start = i + 1;
-    }
-  }
-  out.push(argList.slice(start));
-  return out;
-}
-
-/**
- * The worker entry point that imports a list: `for (const s of SCRIPTS)
- * importScripts(s)`, or with a prefix/suffix (`'./' + s`), where SCRIPTS is an array
- * of string literals in the same file or inline in the loop (Zotero's
- * background-worker.js). Returns the names in order, or null when the argument or
- * the list is anything else.
- */
-function importsFromLiteralList(src: string, callAt: number, arg: string): string[] | null {
-  const shape = /^(?:(["'`])([^"'`\\$]*)\1\s*\+\s*)?([A-Za-z_$][\w$]*)(?:\s*\+\s*(["'`])([^"'`\\$]*)\4)?$/.exec(arg);
-  if (!shape) return null;
-  const prefix = shape[2] ?? "", name = shape[3], suffix = shape[5] ?? "";
-  const loopRe = new RegExp(`\\bfor\\s*\\(\\s*(?:let|const|var)\\s+${name.replace(/\$/g, "\\$")}\\s+of\\s+`, "g");
-  let loopAt = -1, loopEnd = -1;
-  for (let m: RegExpExecArray | null; (m = loopRe.exec(src)) && m.index < callAt; ) { loopAt = m.index; loopEnd = m.index + m[0].length; }
-  if (loopAt < 0) return null;
-  let listText: string | null = null;
-  if (src[loopEnd] === "[") {
-    const close = src.indexOf("]", loopEnd);
-    if (close > 0) listText = src.slice(loopEnd + 1, close);
-  } else {
-    const ident = /^([A-Za-z_$][\w$]*)\s*\)/.exec(src.slice(loopEnd));
-    if (!ident) return null;
-    const decl = new RegExp(`\\b(?:var|let|const)\\s+${ident[1].replace(/\$/g, "\\$")}\\s*=\\s*\\[`).exec(src);
-    if (!decl) return null;
-    const open = decl.index + decl[0].length;
-    const close = src.indexOf("]", open);
-    if (close > 0) listText = src.slice(open, close);
-  }
-  if (listText === null) return null;
-  const body = listText.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
-  if (!/^\s*(?:(["'`])[^"'`\\$]*\1\s*(?:,\s*|$))*$/.test(body)) return null;
-  const items = [...body.matchAll(/(["'`])([^"'`\\$]*)\1/g)].map((m) => prefix + m[2] + suffix);
-  return items.length ? items : null;
 }
 
 // A pure webpack async chunk is a single statement:

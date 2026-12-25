@@ -61,7 +61,7 @@ test("demotes top-level const/let to var in isolated-world content scripts", () 
 test("leaves indented (block-scoped) const/let alone", () => {
   const dir = stage({
     "cs.js":
-      'const top = 1;\n' +
+      'const outer = 1;\n' +
       'function f() {\n' +
       '  const inner = 2;\n' +
       '  let loop = 3;\n' +
@@ -75,7 +75,7 @@ test("leaves indented (block-scoped) const/let alone", () => {
   try {
     idempotentContentScriptGlobals(dir, manifest);
     const out = read(dir, "cs.js");
-    assert.match(out, /^var top = 1;/m); // top-level demoted
+    assert.match(out, /^var outer = 1;/m); // top-level demoted
     assert.match(out, /^ {2}const inner = 2;/m); // indented const preserved
     assert.match(out, /^ {2}let loop = 3;/m); // indented let preserved
   } finally {

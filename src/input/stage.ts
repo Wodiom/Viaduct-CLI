@@ -1,6 +1,8 @@
 import { cpSync, mkdirSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync, lstatSync, statSync, realpathSync, copyFileSync } from "node:fs";
 import { basename, join, dirname, resolve, relative, sep, posix } from "node:path";
-import { cleanExtendedAttributes } from "./extract.js";
+import { cleanExtendedAttributes, makeWritable } from "./extract.js";
+import { parseJsonc } from "../manifest/manifest.js";
+import { walkCode } from "../runtime/js-source.js";
 import type { Manifest } from "../types.js";
 
 /** Names/globs excluded from the clean staged extension. */
@@ -20,6 +22,9 @@ const EXCLUDE_EXACT = new Set([
   "tsconfig.json",
 ]);
 
+// Suffixes and doc names describe files. A directory that carries one ("changelog/" with
+// the release-notes pages the background opens, "license/", "parser.ts/") is the
+// extension's own and ships.
 const EXCLUDE_SUFFIX = [".map", ".ts", ".tsx", ".md", ".log"];
 // Doc/config files: bare name or name + extension only (e.g. "LICENSE",
 // "LICENSE.txt"), never a prefix match — that would drop legit runtime files
@@ -30,15 +35,15 @@ const EXCLUDE_SUFFIX = [".map", ".ts", ".tsx", ".md", ".log"];
 const EXCLUDE_DOC_RE = /^(README|CHANGELOG|LICENSE)(\.(txt|md|markdown|rst|adoc))?$/i;
 const EXCLUDE_DOTFILE = [".eslint", ".prettier"];
 
-function shouldExclude(name: string): boolean {
+function shouldExclude(name: string, isDirectory: boolean): boolean {
   if (EXCLUDE_EXACT.has(name)) return true;
-  if (EXCLUDE_SUFFIX.some((s) => name.endsWith(s))) return true;
-  if (EXCLUDE_DOC_RE.test(name)) return true;
   if (EXCLUDE_DOTFILE.some((p) => name.startsWith(p))) return true;
-  return false;
+  if (isDirectory) return false;
+  return EXCLUDE_SUFFIX.some((s) => name.endsWith(s)) || EXCLUDE_DOC_RE.test(name);
 }
 
-const isExcludedPath = (rel: string): boolean => rel.split("/").some(shouldExclude);
+const isExcludedPath = (rel: string, isDirectory = false): boolean =>
+  rel.split("/").some((name, i, parts) => shouldExclude(name, isDirectory || i < parts.length - 1));
 
 // The exclusion list goes by name, but an unbundled extension can load files under
 // those names at runtime: popup.html with
@@ -49,6 +54,9 @@ const isExcludedPath = (rel: string): boolean => rel.split("/").some(shouldExclu
 // pages, scripts and stylesheets are scanned for literal references, and an excluded
 // file they name is kept. Files kept this way are scanned too, so a kept ES module's
 // own imports come along.
+//
+// Symlinks are the other thing staging leaves out, whatever their name, and a file only
+// reachable through one goes the same way: it is kept if the extension names it.
 //
 // Literal matching, not a parser: HTML src/href, string-literal importScripts,
 // import/export specifiers, getURL/fetch/import() with a literal argument, CSS url()
@@ -95,7 +103,11 @@ function refCandidates(fromRel: string, ref: string): string[] {
   return out;
 }
 
-/** Excluded-by-name files that the extension's own pages, scripts or stylesheets reference. */
+/**
+ * Files staging leaves out, by name or because a symlink leads to them, that the
+ * extension's own pages, scripts or stylesheets reference. Includes a symlink whose
+ * target is gone, for the caller to report. `root` must be a real path.
+ */
 function referencedExcludedPaths(root: string, keep: Set<string>): string[] {
   const scanned = (rel: string) => SCANNED_EXTS.includes(posix.extname(rel).toLowerCase());
   const queue: string[] = [];
@@ -103,7 +115,7 @@ function referencedExcludedPaths(root: string, keep: Set<string>): string[] {
     let entries;
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
-      if (entry.isSymbolicLink() || shouldExclude(entry.name)) continue;
+      if (entry.isSymbolicLink() || shouldExclude(entry.name, entry.isDirectory())) continue;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
       if (entry.isDirectory()) walk(join(dir, entry.name), rel);
       else if (entry.isFile() && scanned(rel)) queue.push(rel);
@@ -118,8 +130,14 @@ function referencedExcludedPaths(root: string, keep: Set<string>): string[] {
     try { text = readFileSync(join(root, rel), "utf-8"); } catch { continue; }
     for (const ref of literalRefs(text, posix.extname(rel).toLowerCase())) {
       for (const c of refCandidates(rel, ref)) {
-        if (found.has(c) || keep.has(c) || !isExcludedPath(c)) continue;
-        try { if (!statSync(join(root, c)).isFile()) continue; } catch { continue; }
+        if (found.has(c) || keep.has(c)) continue;
+        const file = join(root, c);
+        try {
+          if (!statSync(file).isFile()) continue;
+          if (!isExcludedPath(c) && realpathSync(file) === file) continue;
+        } catch {
+          try { if (!lstatSync(file).isSymbolicLink()) continue; } catch { continue; }
+        }
         found.add(c);
         if (scanned(c)) queue.push(c);
       }
@@ -174,7 +192,7 @@ export function stageExtension(sourceDir: string, stageDir: string, manifestKeep
       // Excluded if its own name OR any ancestor segment is excluded — this stops a
       // file like _metadata/junk.js (parent excluded) from riding in just because
       // its own basename is clean.
-      if (isExcludedPath(rel)) {
+      if (isExcludedPath(rel, st.isDirectory())) {
         // Still allow an excluded directory to be entered when a kept path lives
         // inside it; cpSync won't recurse otherwise and the kept child is lost.
         const asDir = rel + "/";
@@ -212,6 +230,7 @@ export function stageExtension(sourceDir: string, stageDir: string, manifestKeep
     catch { dropped.push(rel); }
   }
 
+  makeWritable(stageDir);
   cleanExtendedAttributes(stageDir);
   return dropped;
 }
@@ -241,6 +260,7 @@ export function guardLocaleTailMessage(stageDir: string): number {
     const file = join(localesDir, entry.name, "messages.json");
     if (!existsSync(file)) continue;
     let raw: string;
+    let rewritten = false;
     try {
       raw = readFileSync(file, "utf-8");
     } catch {
@@ -249,24 +269,30 @@ export function guardLocaleTailMessage(stageDir: string): number {
     // Only touch a catalog we can confirm is a non-empty JSON object — a broken or
     // empty one has no last message to lose, and rewriting it could only make things
     // worse. A leading BOM is fine (Chrome accepts it, and many catalogs ship one), and
-    // the textual insert below keeps it. Otherwise strict: after a trailing comma the
-    // insert would produce `,,`.
+    // the textual insert below keeps it.
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
     } catch {
-      continue;
+      // Chrome also accepts comments in a catalog. Safari doesn't: it drops the whole
+      // file, so every getMessage is "" and a __MSG_ name leaves the manifest without
+      // one. Write those back as plain JSON (a trailing comma goes the same way).
+      try {
+        parsed = parseJsonc(raw);
+      } catch {
+        continue;
+      }
+      raw = JSON.stringify(parsed, null, 2);
+      rewritten = true;
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
     const keys = Object.keys(parsed as Record<string, unknown>);
-    if (keys.length === 0 || keys[keys.length - 1] === LOCALE_TAIL_GUARD) continue;
-    const close = raw.lastIndexOf("}");
-    if (close < 0) continue;
-    const next =
-      raw.slice(0, close) +
-      `,"${LOCALE_TAIL_GUARD}":{"message":"viaduct"}` +
-      raw.slice(close);
-    writeFileSync(file, next, "utf-8");
+    if (keys.length === 0) continue;
+    if (keys[keys.length - 1] !== LOCALE_TAIL_GUARD) {
+      const close = raw.lastIndexOf("}");
+      raw = raw.slice(0, close) + `,"${LOCALE_TAIL_GUARD}":{"message":"viaduct"}` + raw.slice(close);
+    } else if (!rewritten) continue;
+    writeFileSync(file, raw, "utf-8");
     modified++;
   }
   return modified;
@@ -438,12 +464,17 @@ export function rewriteChromeSchemeLiterals(stageDir: string): number {
 // (`const r = chrome.runtime; r.connectNative()`) is missed and reaches the native
 // slot, which only costs the bridge; renaming every receiver breaks wrappers outright.
 // An optional call (`runtime.connectNative?.(…)`) is rewritten too.
+//
+// `skip` names the scripts that run without the shim (backgroundFilesWithoutShim): the
+// bridge doesn't exist there, so a rewritten call throws and takes the rest of the
+// background with it, while Safari's own slot at worst fails the one call.
 const NATIVE_MESSAGING_CALL_RE =
   /((?<![\w$])runtime\s*(?:\?\.|\.)\s*|\[\s*(["'])runtime\2\s*\]\s*(?:\?\.|\.)\s*)(connectNative|sendNativeMessage)(\s*(?:\?\.\s*)?\()/g;
 
-export function rewriteNativeMessagingCalls(stageDir: string): number {
+export function rewriteNativeMessagingCalls(stageDir: string, skip: ReadonlySet<string> = new Set()): number {
   let modified = 0;
   for (const file of walkScripts(stageDir)) {
+    if (skip.has(relative(stageDir, file).split(sep).join("/"))) continue;
     let content: string;
     try {
       content = readFileSync(file, "utf-8");
@@ -737,33 +768,92 @@ export function rewriteExtensionOriginFromRuntimeId(stageDir: string): number {
   return modified;
 }
 
-// Safari re-evaluates a content-script group a SECOND time into a world that already
-// ran it. It happens for the document_end / document_idle groups on all_frames pages:
-// an about:blank / about:srcdoc subframe (and some same-origin navigations) shares the
-// parent frame's isolated world, and Safari fires the injection for it again — so every
-// file in the group is evaluated twice in one world. Chrome gives each such frame its own
-// world and never does this.
+// Safari runs a content-script group a second time into a global that already ran it when a
+// page writes into a blank frame: `iframe.contentDocument.open(); .write(…); .close()`
+// keeps the frame's window and document, and with match_about_blank every file in the group
+// is evaluated again there. The rerun guard below doesn't stop that one, and shouldn't: it
+// is a later task, and the written page has none of what the first run set up.
 //
 // The second evaluation is fatal only where a file has a top-level `const`/`let`/`class`:
-// re-declaring a lexical binding throws "Can't create duplicate variable" and aborts the
-// rest of the group, so the extension's content side dies (TWP: `const twpI18n` in i18n.js
+// re-declaring a lexical binding throws "Can't create duplicate variable" before the file's
+// first statement, so the file is missing in that frame (TWP: `const twpI18n` in i18n.js
 // then `const startMark` in pageTranslator.js — the exact two errors reported). Viaduct's
 // own shim/polyfill survive the same double-eval purely because they declare with `var`,
 // whose re-declaration is a silent no-op.
 //
-// Do the same for the extension: demote each COLUMN-0 (top-level) `const`/`let` to `var`.
-// These are module-scoped singletons assigned once; `var` keeps them global — which they
-// MUST stay, since TWP's files share `twpI18n` / `startMark` across the group — and makes
-// the redeclaration harmless. Nothing changes on the normal single-eval path. Scoped to
-// files referenced by an isolated-world content_scripts entry (the only realm that
-// double-injects); background/popup/library files and world:"MAIN" scripts are untouched.
+// Do the same for the extension: demote each top-level `const`/`let` to `var`. These are
+// module-scoped singletons assigned once; `var` keeps them global — which they MUST stay,
+// since TWP's files share `twpI18n` / `startMark` across the group — and makes the
+// redeclaration harmless. Scoped to files referenced by an isolated-world content_scripts
+// entry; background/popup/library files and world:"MAIN" scripts are untouched.
 //
-// Literal, line-anchored substitution, not a JS parser: only column-0 declarations match,
-// so block-scoped `const`/`let` inside functions/loops are left alone, and minified
-// bundles (everything on one line, already IIFE-wrapped) are naturally skipped. Top-level
-// `class` is left as-is — no real content-script bundle declares one bare at top level; if
-// one ever does, `var C = class {…}` needs AST work, add then.
-const TOPLEVEL_LEXICAL_RE = /^(const|let)([ \t]+[$A-Za-z_])/gm;
+// Only declarations that start a line outside every bracket count. Column 0 alone isn't
+// top level: minifiers wrap long lines anywhere, and demoting a `let` inside a function
+// put a `var` next to an outer `let` of the same name, a SyntaxError that lost the whole
+// file (Tampermonkey's bundles are wrapped like that). Top-level `class` is left as-is — no
+// real content-script bundle declares one bare at top level; if one ever does,
+// `var C = class {…}` needs AST work, add then.
+const TOPLEVEL_LEXICAL_RE = /(?:const|let)[ \t]+([$\w]+)/y;
+const NEXT_DECLARATOR_RE = /,\s*([$\w]+)/y;
+
+// Names window already has. `let status = false` makes a variable of its own, but
+// `var status = false` assigns window.status, which stores the string "false"; `history`
+// ignores the assignment, and `const open = () => window.open(u)` would call itself. A
+// declaration with one of these stays lexical. The own property names of a WebKit window
+// (Safari 27) that start in lower case, without webkit*, the language's
+// builtins and chrome/browser, which are plain slots, and on*, which ON_HANDLER_RE covers.
+const WINDOW_NAMES = new Set(
+  (
+    "alert atob blur btoa caches cancelAnimationFrame captureEvents clearInterval clearTimeout clientInformation " +
+    "close closed confirm console cookieStore createImageBitmap crossOriginIsolated crypto customElements " +
+    "devicePixelRatio document event fetch find focus frameElement frames getComputedStyle " +
+    "getMatchedCSSRules getSelection history indexedDB innerHeight innerWidth isSecureContext length localStorage " +
+    "location locationbar matchMedia menubar moveBy moveTo name navigation navigator offscreenBuffering open " +
+    "openDatabase opener origin originAgentCluster outerHeight outerWidth pageXOffset pageYOffset parent " +
+    "performance personalbar postMessage print prompt pushManager queueMicrotask releaseEvents reportError " +
+    "requestAnimationFrame resizeBy resizeTo screen screenLeft screenTop " +
+    "screenX screenY scroll scrollBy scrollTo scrollX scrollY scrollbars self sessionStorage setInterval " +
+    "setTimeout speechSynthesis status statusbar stop structuredClone styleMedia toolbar top trustedTypes " +
+    "visualViewport window"
+  ).split(" "),
+);
+const ON_HANDLER_RE = /^on[a-z]+$/;
+const isWindowName = (name: string): boolean => WINDOW_NAMES.has(name) || ON_HANDLER_RE.test(name);
+
+/** `src` with its top-level `const`/`let` declarations turned into `var`. */
+function demoteTopLevelLexicals(src: string): string {
+  const demoted: number[] = [];
+  let depth = 0;
+  let open = false; // inside a declaration that is the last entry of `demoted`
+  walkCode(src, 0, (c, i) => {
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    else if (depth !== 0) return false;
+    else if (c === ";") open = false;
+    else if (c === "," && open) {
+      NEXT_DECLARATOR_RE.lastIndex = i;
+      const next = NEXT_DECLARATOR_RE.exec(src);
+      if (next && isWindowName(next[1])) {
+        demoted.pop();
+        open = false;
+      }
+    } else if ((c === "c" || c === "l") && (i === 0 || src[i - 1] === "\n")) {
+      TOPLEVEL_LEXICAL_RE.lastIndex = i;
+      const m = TOPLEVEL_LEXICAL_RE.exec(src);
+      if (!m) return false;
+      open = !isWindowName(m[1]);
+      if (open) demoted.push(i);
+    }
+    return false;
+  });
+  let out = "";
+  let last = 0;
+  for (const at of demoted) {
+    out += src.slice(last, at) + "var";
+    last = at + (src[at] === "c" ? "const" : "let").length;
+  }
+  return last === 0 ? src : out + src.slice(last);
+}
 
 export function idempotentContentScriptGlobals(
   stageDir: string,
@@ -788,9 +878,10 @@ export function idempotentContentScriptGlobals(
     } catch {
       continue;
     }
-    if (!TOPLEVEL_LEXICAL_RE.test(content)) continue;
-    TOPLEVEL_LEXICAL_RE.lastIndex = 0;
-    writeFileSync(file, content.replace(TOPLEVEL_LEXICAL_RE, "var$2"), "utf-8");
+    if (!/^(?:const|let)[ \t]/m.test(content)) continue; // spare most bundles the walk
+    const next = demoteTopLevelLexicals(content);
+    if (next === content) continue;
+    writeFileSync(file, next, "utf-8");
     modified++;
   }
   return modified;

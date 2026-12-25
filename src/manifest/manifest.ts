@@ -120,7 +120,7 @@ export function resolveI18nString(value: string | undefined, extPath: string, de
     }
     for (const msgs of catalogs) {
       const msg = msgs.get(key);
-      if (msg !== undefined) return msg;
+      if (msg) return msg; // a blank message makes no label; try the next locale
     }
     return undefined;
   });
@@ -145,7 +145,7 @@ function substituteMessages(value: string, lookup: (key: string) => string | und
   return unresolved ? undefined : out;
 }
 
-/** A messages.json as lowercased name → trimmed non-empty message, or null when unreadable. */
+/** A messages.json as lowercased name → trimmed message ("" when blank), or null when unreadable. */
 function readMessages(p: string): Map<string, string> | null {
   if (!existsSync(p)) return null;
   try {
@@ -154,7 +154,7 @@ function readMessages(p: string): Map<string, string> | null {
     for (const k of Object.keys(msgs)) {
       const msg = msgs[k]?.message;
       const key = k.toLowerCase();
-      if (typeof msg === "string" && msg.trim() && !out.has(key)) out.set(key, msg.trim());
+      if (typeof msg === "string" && !out.get(key)) out.set(key, msg.trim());
     }
     return out;
   } catch {
@@ -169,8 +169,8 @@ function readMessages(p: string): Map<string, string> | null {
  * from default_locale 'de' is NOT substituted: Chrome/Safari render the literal token.
  * resolveI18nString's broad cross-locale fallback would find the 'en' value and hide
  * that, so the analyzer must resolve against default_locale only. Returns the resolved
- * message, or undefined if the key is absent from the default locale (the real error
- * condition). The lenient resolveI18nString stays the right choice for deriving a
+ * message ("" for one declared blank, which Chrome accepts), or undefined if the key is
+ * absent from the default locale (the real error condition). The lenient resolveI18nString stays the right choice for deriving a
  * human label (a real name beats a literal token), but not for correctness checking.
  */
 export function resolveI18nStringStrict(value: string | undefined, extPath: string, defaultLocale?: string): string | undefined {
@@ -264,6 +264,26 @@ export interface ManifestAnalysis {
   needsCdpShim: boolean;
 }
 
+// Safari refuses a match pattern with a port ("the host "localhost:3000" is invalid"),
+// which leaves a content script with no matches and a permission with no host. A pattern
+// without one covers every port, so `:*` says nothing extra and a specific port can only
+// be widened.
+const PATTERN_PORT_RE = /^([a-z*]+:\/\/[^/]+):(\*|\d+)(?=\/)/i;
+
+const patternPort = (pattern: string): string | undefined => PATTERN_PORT_RE.exec(pattern)?.[2];
+const namesOnePort = (pattern: string): boolean => (patternPort(pattern) ?? "*") !== "*";
+
+/** The pattern without its port, the closest form Safari accepts. */
+function withoutPort(pattern: string): string {
+  return pattern.replace(PATTERN_PORT_RE, "$1");
+}
+
+/** `patterns` with ports removed and the duplicates that leaves dropped. */
+function withoutPorts<T>(patterns: T[]): T[] {
+  const mapped = patterns.map((p) => (typeof p === "string" ? (withoutPort(p) as T & string) : p));
+  return mapped.some((p, i) => p !== patterns[i]) ? [...new Set(mapped)] : patterns;
+}
+
 const MATCH_SCHEMES = new Set(["http", "https", "*", "file", "ftp"]);
 
 /**
@@ -290,7 +310,7 @@ export function matchPatternError(pattern: string): string | null {
 
   const slash = rest.indexOf("/");
   if (slash === -1) return "missing path (a match pattern must end with a path, e.g. '/*')";
-  const host = rest.slice(0, slash);
+  const host = withoutPort(pattern).slice(scheme.length + 3).split("/")[0];
   if (host === "") return "empty host";
   // '*' alone, or '*.' prefix, are the only legal wildcard host forms.
   if (host !== "*") {
@@ -428,6 +448,39 @@ export function analyzeManifest(m: Manifest): ManifestAnalysis {
         fix: "Provide an ISOLATED-world fallback, or feature-detect and degrade on older Safari.",
       });
     }
+  });
+
+  // Patterns with a port, wherever the manifest takes patterns. In an exclusion a specific
+  // port is left alone: widening it would switch the script off on ports it runs on.
+  const listed = (v: unknown): string[] => (Array.isArray(v) ? v.filter((p) => typeof p === "string") : []);
+  const ported = [
+    ...contentScripts.flatMap((cs) => listed(cs?.matches)),
+    ...listed(m.host_permissions),
+    ...listed(m.optional_host_permissions),
+    ...allPerms,
+    ...listed(m.externally_connectable?.matches),
+    ...(Array.isArray(m.web_accessible_resources) ? m.web_accessible_resources : []).flatMap((e) => listed(e?.matches)),
+  ].filter((p) => typeof p === "string" && namesOnePort(p));
+  if (ported.length > 0) {
+    issues.push({
+      severity: "info",
+      category: "manifest",
+      message: `Safari accepts no port in a match pattern; removing it, so these cover every port of the host: ${[...new Set(ported)].join(", ")}.`,
+      file: "manifest.json",
+      fix: "If the script must stay on one port, check location.port at its top.",
+      autoFixed: true,
+    });
+  }
+  contentScripts.forEach((cs, i) => {
+    const excluded = listed((cs as { exclude_matches?: unknown } | null)?.exclude_matches).filter(namesOnePort);
+    if (excluded.length === 0) return;
+    issues.push({
+      severity: "warning",
+      category: "content_scripts",
+      message: `content_scripts[${i}].exclude_matches names a port (${excluded.join(", ")}); Safari ignores such a pattern, so the script runs there too.`,
+      file: "manifest.json",
+      fix: "Check location.port at the top of the script and return early.",
+    });
   });
 
   // Same "Safari silently drops a malformed pattern" failure mode as content-script
@@ -678,7 +731,7 @@ export function analyzeManifest(m: Manifest): ManifestAnalysis {
     });
   }
 
-  if (mv === 3 && m.background?.type === "module") {
+  if (mv === 3 && m.background?.type === "module" && typeof m.background.service_worker === "string") {
     issues.push({
       severity: "warning",
       category: "background",
@@ -1044,6 +1097,23 @@ export function transformManifest(
     out.version = numeric.length ? numeric.join(".") : "1.0.0";
   }
 
+  // Safari takes no port in a match pattern; see PATTERN_PORT_RE.
+  for (const key of ["permissions", "optional_permissions", "host_permissions", "optional_host_permissions"] as const) {
+    if (Array.isArray(out[key])) out[key] = withoutPorts(out[key] as string[]);
+  }
+  for (const cs of (Array.isArray(out.content_scripts) ? out.content_scripts : []) as Array<{ matches?: unknown; exclude_matches?: unknown } | null>) {
+    if (Array.isArray(cs?.matches)) cs.matches = withoutPorts(cs.matches);
+    if (Array.isArray(cs?.exclude_matches)) {
+      cs.exclude_matches = cs.exclude_matches.map((p) => (typeof p === "string" && !namesOnePort(p) ? withoutPort(p) : p));
+    }
+  }
+  for (const entry of (Array.isArray(out.web_accessible_resources) ? out.web_accessible_resources : []) as Array<{ matches?: unknown } | null>) {
+    if (Array.isArray(entry?.matches)) entry.matches = withoutPorts(entry.matches);
+  }
+  if (Array.isArray(out.externally_connectable?.matches)) {
+    out.externally_connectable.matches = withoutPorts(out.externally_connectable.matches);
+  }
+
   const removeSet = new Set(permissionsToRemove);
   // A permissions entry that is a host match pattern with a scheme Safari can't
   // parse (chrome://favicon/, ws://…) is not just ignored like a stray https://
@@ -1110,7 +1180,10 @@ export function transformManifest(
   if (mv === 2 && out.background && typeof out.background === "object") {
     out.background.persistent = false;
   }
-  if (mv === 3 && out.background?.type === "module" && !opts.keepModuleBackground) {
+  // Only a worker is rebuilt as background.html, which picks module or classic from the
+  // source. A background.scripts list (Firefox-style MV3) reaches Safari as declared, and
+  // Safari loads it as modules only while the type is there.
+  if (mv === 3 && out.background?.type === "module" && typeof out.background.service_worker === "string" && !opts.keepModuleBackground) {
     delete out.background.type;
   }
 
@@ -1141,6 +1214,7 @@ export function transformManifest(
   // the wrong toolbar key below.
   const nonEmpty = (v: unknown): boolean =>
     typeof v === "object" && v !== null && Object.keys(v as object).length > 0;
+  // An action the source did declare is written back at the end, empty or not.
   if (out.action && !nonEmpty(out.action)) delete out.action;
   if (out.browser_action && !nonEmpty(out.browser_action)) delete out.browser_action;
 
@@ -1233,6 +1307,9 @@ export function transformManifest(
     delete out[wrongKey];
   }
   const action = (out[actionKey] as Manifest["action"]) ?? {};
+  const declaredAction = (["action", "browser_action", "page_action"] as const).some(
+    (k) => typeof m[k] === "object" && m[k] !== null,
+  );
   // Declare a panel the extension only sets from code, so everything that reads the
   // declaration (the popup wiring below, its sizing, the shim) treats the two alike.
   const codedPanel = mv === 3 && !out.side_panel?.default_path && [...(m.permissions ?? []), ...(m.optional_permissions ?? [])].includes("sidePanel")
@@ -1251,9 +1328,6 @@ export function transformManifest(
     // declared no action/browser_action/page_action never asked for one, and its
     // index.html is usually the new-tab or options page; wiring it would add a
     // Safari toolbar button that opens that whole page in a popover.
-    const declaredAction = (["action", "browser_action", "page_action"] as const).some(
-      (k) => typeof m[k] === "object" && m[k] !== null,
-    );
     // A coded panel doesn't take the button from an onClicked handler, which Chrome runs
     // unless the extension says the click opens the panel.
     const clickIsCode = !!codedPanel && !codedPanel.onActionClick && backgroundRegistersActionOnClicked(out, extPath);
@@ -1275,8 +1349,10 @@ export function transformManifest(
       }
     }
   }
-  // Don't inject an empty action onto extensions that never had a toolbar button.
-  if (Object.keys(action).length > 0) out[actionKey] = action;
+  // Don't inject an empty action onto extensions that never had a toolbar button. One
+  // that declared `"action": {}` does have it, and needs the key: without it the
+  // chrome.action namespace doesn't exist and a background calling it dies at load.
+  if (Object.keys(action).length > 0 || declaredAction) out[actionKey] = action;
 
   // Prepend the compat shim to every content script so sync/identity/sidePanel are
   // patched. Then prepend the polyfill so `browser` exists before the shim runs —

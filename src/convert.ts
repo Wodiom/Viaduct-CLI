@@ -9,6 +9,7 @@ import { scanExtension } from "./analyze/analyze.js";
 import { usesNativeMessaging as needsNativeMessaging, usesDownloads as needsDownloads } from "./analyze/host-app.js";
 import { stageExtension, stripDanglingSourcemaps, inlineImmutableEnums, rewriteRuntimeIdUrlMatchers, rewriteExtensionOriginFromRuntimeId, rewriteChromeSchemeLiterals, rewriteNativeMessagingCalls, rewriteExtensionIdPlaceholderUrls, guardAncestorOriginsAccess, guardGeckoSettingsAccess, rewriteSelfPageExtensionUrls, rewriteBackgroundContextChecks, idempotentContentScriptGlobals, guardContentScriptReruns, guardLocaleTailMessage } from "./input/stage.js";
 import { writeShim, writePolyfill, injectShimIntoHtmlPages, injectPageScript, findPageScript, pageScriptsDir, injectPopupSizing, convertServiceWorkerToBackgroundPage, wireActionClickBridge, wireActionHotkey, wirePageWorldMainInjection, wireUserScriptsContentScript, wireCdpKeepalive, deriveProxyHosts, derivePanelWindowQuery, backgroundHandlesFetch, DEBUG_RPC_TOKEN_FILENAME } from "./runtime/shim.js";
+import { backgroundFilesWithoutShim } from "./runtime/background-files.js";
 import { applyOAuthBridge, deriveChromeId } from "./runtime/oauth-bridge.js";
 import { applyDnr, collectStaticHeaderRules } from "./manifest/dnr.js";
 import { synthesizePlaceholderIcons } from "./input/icons.js";
@@ -34,7 +35,7 @@ import {
   deriveAppName,
 } from "./build/packager.js";
 import { xcodeMajorVersion, sourceIconFor, glyphStats, invertsInDark, writeAppearanceAwareIcon } from "./build/appicon.js";
-import { writeICloudSyncEntitlements, kvstoreIdentifier, KVSTORE_ENTITLEMENT, grantNativeMessaging, rewriteStorageSyncAccess } from "./build/icloud-sync.js";
+import { writeICloudSyncEntitlements, kvstoreIdentifier, KVSTORE_ENTITLEMENT, grantNativeMessaging, rewriteStorageSyncAccess, usesStorageSync } from "./build/icloud-sync.js";
 import { projectSources, setAsidePreviousProject, hadNativeHooks, finishProject, settlePreviousProject, cleanOutputDir, type PreviousProject } from "./build/developer-files.js";
 import { archiveAndExport } from "./build/archive.js";
 import { printIssues, countBlocking, writeReportFile } from "./analyze/report.js";
@@ -85,8 +86,14 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const chromeId = deriveChromeId(manifest);
 
     const { issues: analyzedManifestIssues, permissionsToRemove, needsCdpShim } = analyzeManifest(manifest);
+    // A background.scripts list runs without the shim, so it can't use the iCloud-backed
+    // area. If it reads storage.sync, leave the whole extension on Safari's own: moving only
+    // the pages would have the popup save settings the background never sees.
+    const noShim = backgroundFilesWithoutShim(extPath, manifest);
+    const syncStaysLocal = opts.icloudSync === true && usesStorageSync(extPath, noShim);
+    const icloudSync = opts.icloudSync === true && !syncStaysLocal;
     // With --icloud-sync, storage.sync does sync, so the "maps to local" note is wrong.
-    const manifestIssues = opts.icloudSync
+    const manifestIssues = icloudSync
       ? analyzedManifestIssues.filter((i) => !(i.category === "storage" && i.message.startsWith("storage.sync does NOT sync")))
       : analyzedManifestIssues;
     const issues: Issue[] = [...manifestIssues, ...scanExtension(extPath, manifest, opts.platforms)];
@@ -219,7 +226,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     // in JS and the global root must stay native for message dispatch, so the
     // shim's native-messaging bridge lives under runtime.__viaductConnectNative /
     // __viaductSendNativeMessage and the bundle's call sites are pointed at it.
-    const renatived = rewriteNativeMessagingCalls(stageDir);
+    const renatived = opts.generateShim ? rewriteNativeMessagingCalls(stageDir, noShim) : 0;
     if (renatived > 0) ok(`Routed native-messaging calls through the shim bridge in ${renatived} script(s)`);
 
     // The scheme rewrite above skips `chrome-extension://${id}/…` (could be an OAuth
@@ -284,8 +291,11 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     // minted per conversion and written next to the report, so only a page
     // that reads it off this machine can drive the extension.
     const debugRpcToken = opts.generateShim && opts.debug ? randomBytes(16).toString("hex") : undefined;
+    if (syncStaysLocal) {
+      warn("--icloud-sync has no effect: storage.sync stays local, because this extension's background scripts (background.scripts) run without viaduct's shim.");
+    }
     if (opts.generateShim) {
-      if (opts.icloudSync) {
+      if (icloudSync) {
         const resynced = rewriteStorageSyncAccess(stageDir);
         if (resynced > 0) ok(`Routed storage.sync through the iCloud-backed area in ${resynced} script(s)`);
       }
@@ -305,7 +315,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         panelQuery,
         backgroundHandlesFetch: backgroundHandlesFetch(stageDir, manifest),
         staticHeaderRules: staticHeaders.rulesets,
-        icloudSync: opts.icloudSync === true,
+        icloudSync,
       });
       if (opts.panelQuery) ok(`Side-panel page opens with ?${opts.panelQuery.replace(/^\?/, "")} (--panel-query)`);
       else if (derivedPanelQuery) ok(`Side-panel page opens with ?${derivedPanelQuery}, the query the extension uses for the page's own window mode (Safari shows a side panel as a standalone popover)`);
@@ -340,10 +350,9 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       ok(`Test build: ${w.marked} content script(s) marked, a probe on every page${w.background === "added" ? ", a background added (the extension has none)" : ""}`);
     }
 
-    // Safari re-evaluates a document_end/idle content-script group a second time into the
-    // same isolated world (about:blank/srcdoc subframes on all_frames pages), which throws
-    // on any top-level const/let and kills the group. Demote those to var so the second
-    // eval is a no-op (TWP: twpI18n / startMark duplicate-variable crash).
+    // Safari evaluates a content-script group again into a blank frame the page writes into,
+    // same window and all, which throws on any top-level const/let and loses the file there.
+    // Demote those to var (TWP: twpI18n / startMark duplicate-variable crash).
     const idempotent = idempotentContentScriptGlobals(stageDir, transformed);
     if (idempotent > 0) ok(`Made top-level content-script globals re-injection-safe in ${idempotent} script(s)`);
 
@@ -416,7 +425,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
       else ok(line);
     }
 
-    if (opts.icloudSync && grantNativeMessaging(transformed)) {
+    if (icloudSync && grantNativeMessaging(transformed)) {
       ok('Added the "nativeMessaging" permission: Safari only lets the background reach the native handler with it (--icloud-sync)');
     }
 
@@ -539,7 +548,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const usesNativeMessaging = needsNativeMessaging(manifest);
     const usesDownloads = needsDownloads(manifest);
     const nativeHooks = hadNativeHooks(previous);
-    if (proxyHosts.length > 0 || usesNativeMessaging || usesDownloads || nativeHooks || opts.icloudSync) {
+    if (proxyHosts.length > 0 || usesNativeMessaging || usesDownloads || nativeHooks || icloudSync) {
       // Loopback broker coordinates, baked into BOTH the appex client and the app
       // broker. Derived deterministically from the bundle id (not random) so they
       // always agree even if a stale broker instance from a prior install lingers —
@@ -555,16 +564,16 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
         brokerPort,
         brokerToken,
         nativeHooks,
-        icloudSync: opts.icloudSync,
+        icloudSync,
       });
       if (usesDownloads) grantDownloadsFolder(xcodeproj, bundleId);
-      if (opts.icloudSync) writeICloudSyncEntitlements(xcodeproj, bundleId);
+      if (icloudSync) writeICloudSyncEntitlements(xcodeproj, bundleId);
       const roles = [
         proxyHosts.length > 0 ? `${proxyHosts.length} backend host(s)` : "",
         usesNativeMessaging ? "native-messaging broker client" : "",
         usesDownloads ? "downloads writer (appex granted ~/Downloads)" : "",
         "your hooks (ViaductNativeHooks.swift)",
-        opts.icloudSync ? `iCloud key-value store for storage.sync (${KVSTORE_ENTITLEMENT} = ${kvstoreIdentifier(bundleId)})` : "",
+        icloudSync ? `iCloud key-value store for storage.sync (${KVSTORE_ENTITLEMENT} = ${kvstoreIdentifier(bundleId)})` : "",
       ].filter(Boolean).join(" + ");
       ok(`Native handler wired: ${roles}`);
       if (usesNativeMessaging) {
@@ -683,7 +692,7 @@ export async function convert(opts: ConvertOptions): Promise<ConvertResult> {
     const build = await buildXcodeProject(xcodeproj, appName, opts.platforms, opts.team, {
       // An ad-hoc rebuild can't carry the iCloud entitlement, so --icloud-sync fails
       // like a named team instead of quietly shipping an app that can't sync.
-      teamAutoDetected: opts.teamAutoDetected && !opts.icloudSync,
+      teamAutoDetected: opts.teamAutoDetected && !icloudSync,
     });
     if (!build) {
       fail("Build failed. See output above.");
