@@ -587,6 +587,12 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  // A script's unset variable (--config "$CONF"), not a request for no config.
+  if (values.config !== undefined && !values.config.trim()) {
+    fail("--config needs a file (got an empty value).");
+    process.exit(2);
+  }
+
   // Overlay config before validation so config-supplied bundle-id/team/etc. are
   // validated like CLI ones. The other meta flags (--doctor/--list/--uninstall/
   // --analyze) run below; --uninstall reads a config's install-dir.
@@ -668,6 +674,15 @@ async function main(): Promise<void> {
       configApplied.has("output")
         ? `Config "output" in ${configPath} is empty; set it to a directory or remove the key.`
         : "--output needs a directory (got an empty value).",
+    );
+    process.exit(2);
+  }
+
+  if (values["page-script"] !== undefined && !values["page-script"].trim()) {
+    fail(
+      configApplied.has("page-script")
+        ? `Config "page-script" in ${configPath} is empty; set it to a file or remove the key.`
+        : "--page-script needs a file (got an empty value).",
     );
     process.exit(2);
   }
@@ -1239,7 +1254,7 @@ async function main(): Promise<void> {
         smokeTest: values.test,
         panelQuery: values["panel-query"],
         icloudSync: values["icloud-sync"],
-        pageScript: values["page-script"] ? resolve(values["page-script"]) : undefined,
+        pageScript: values["page-script"] !== undefined ? resolve(values["page-script"]) : undefined,
         ios: iosDeviceBuild
           ? {
               device: device && { name: device.name, udid: device.udid },
