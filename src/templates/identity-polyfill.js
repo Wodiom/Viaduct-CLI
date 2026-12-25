@@ -528,7 +528,7 @@
   }
 
   if (api.runtime && api.runtime.onMessage) {
-    api.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
+    var onBridged = function (msg, sender, sendResponse) {
       if (!msg) return;
       // The relay's wake handshake. Answered here, never forwarded to the
       // extension's own listeners: it has to work for a bundle that knows nothing
@@ -618,7 +618,11 @@
           dispatch(t && t.id != null ? Object.assign({}, fixed, { tab: t }) : fixed);
         });
       });
-    });
+    };
+    // Tells the compat shim this listener is viaduct's: a message waiting for the bundle
+    // must not be handed out while this is the only one registered.
+    onBridged.__c2sInternal = true;
+    api.runtime.onMessage.addListener(onBridged);
   }
 
   // Safari reloads a converted extension where Chrome never would: the host app

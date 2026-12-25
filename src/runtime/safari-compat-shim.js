@@ -929,6 +929,21 @@ var __C2S_DEBUG__ = false;
     if (!rt || typeof rt.connect !== "function" || rt.__c2sConnect) return;
     var nativeConnect = rt.connect; // already bound to the real runtime by mutableNamespace
     var nativeSend = (typeof rt.sendMessage === "function") ? rt.sendMessage.bind(rt) : null;
+    // Both ports below hold the caller's listeners themselves and call them with the
+    // object the caller has, in the argument slots Chrome puts the port in.
+    function fanOut(listeners, args) {
+      var list = listeners.slice();
+      for (var i = 0; i < list.length; i++) { try { list[i].apply(null, args); } catch (e) { try { console.error(e); } catch (x) {} } }
+    }
+    function portListeners(fns) {
+      return {
+        addListener: function (f) { if (typeof f === "function" && fns.indexOf(f) < 0) fns.push(f); },
+        removeListener: function (f) { var i = fns.indexOf(f); if (i >= 0) fns.splice(i, 1); },
+        hasListener: function (f) { return fns.indexOf(f) >= 0; },
+        hasListeners: function () { return fns.length > 0; },
+      };
+    }
+    function throwDisconnected() { throw new Error("Attempting to use a disconnected port object"); }
     function makeProxyPort(connectArgs) {
       var real = null;            // the real Port once connect() succeeds
       var queued = [];            // postMessage payloads buffered pre-connect
@@ -944,8 +959,6 @@ var __C2S_DEBUG__ = false;
         // the bg's onDisconnect fires.
         if (closed) { try { p.disconnect(); } catch (e) {} return; }
         real = p;
-        try { for (var i = 0; i < msgListeners.length; i++) p.onMessage.addListener(msgListeners[i]); } catch (e) {}
-        try { for (var j = 0; j < discListeners.length; j++) p.onDisconnect.addListener(discListeners[j]); } catch (e) {}
         try { for (var k = 0; k < queued.length; k++) p.postMessage(queued[k]); } catch (e) {}
         queued = [];
       }
@@ -956,12 +969,19 @@ var __C2S_DEBUG__ = false;
       // caller is stuck with a disconnected channel.
       function confirmReal(p) {
         if (closed) { try { p.disconnect(); } catch (e) {} return; }
-        var early = true;
         var died = false;
-        try { p.onDisconnect.addListener(function () { if (early) died = true; }); } catch (e) {}
+        try { p.onDisconnect.addListener(function () { if (real === p) lost(); else died = true; }); } catch (e) {}
+        // WebKit drops a port message nobody listens for, so listen from the start: a
+        // background that greets in onConnect speaks before the port is confirmed.
+        try {
+          p.onMessage.addListener(function (m) {
+            if (!real) wireReal(p);
+            if (real === p && !closed) fanOut(msgListeners, [m, port]);
+          });
+        } catch (e) {}
         setTimeout(function () {
-          early = false;
-          if (died || real || closed) { if (died && !real && !closed) setTimeout(tryConnect, CONNECT_RETRY_MS); return; }
+          if (real) return;
+          if (died && !closed) { setTimeout(tryConnect, CONNECT_RETRY_MS); return; }
           wireReal(p);
         }, 60);
       }
@@ -973,10 +993,12 @@ var __C2S_DEBUG__ = false;
         // caller awaiting onDisconnect to recover/retry hangs forever. Mark closed
         // first so a re-entrant disconnect() in a listener is a no-op, then dispatch
         // the buffered onDisconnect listeners.
+        lost();
+      }
+      function lost() {
         if (closed) return;
         closed = true;
-        var list = discListeners.slice();
-        for (var i = 0; i < list.length; i++) { try { list[i](); } catch (e) {} }
+        fanOut(discListeners, [port]);
       }
       var CONNECT_RETRY_MS = 150, CONNECT_MAX_WAIT_MS = 6000; // single source for the giveUp ceiling
       function tryConnect() {
@@ -989,23 +1011,16 @@ var __C2S_DEBUG__ = false;
         if (p) { confirmReal(p); return; }
         setTimeout(tryConnect, CONNECT_RETRY_MS);
       }
-      tryConnect();
       // The proxy Port: same shape as a real Port, forwards to `real` once available.
-      return {
+      var port = {
         name: name,
-        postMessage: function (m) { if (real) { try { return real.postMessage(m); } catch (e) {} } else if (!closed) queued.push(m); },
-        disconnect: function () { closed = true; if (real) { try { return real.disconnect(); } catch (e) {} } },
-        onMessage: {
-          addListener: function (f) { if (typeof f !== "function") return; msgListeners.push(f); if (real) { try { real.onMessage.addListener(f); } catch (e) {} } },
-          removeListener: function (f) { var i = msgListeners.indexOf(f); if (i >= 0) msgListeners.splice(i, 1); if (real) { try { real.onMessage.removeListener(f); } catch (e) {} } },
-          hasListener: function (f) { return msgListeners.indexOf(f) >= 0; },
-        },
-        onDisconnect: {
-          addListener: function (f) { if (typeof f !== "function") return; discListeners.push(f); if (real) { try { real.onDisconnect.addListener(f); } catch (e) {} } },
-          removeListener: function (f) { var i = discListeners.indexOf(f); if (i >= 0) discListeners.splice(i, 1); if (real) { try { real.onDisconnect.removeListener(f); } catch (e) {} } },
-          hasListener: function (f) { return discListeners.indexOf(f) >= 0; },
-        },
+        postMessage: function (m) { if (closed) throwDisconnected(); if (real) return real.postMessage(m); queued.push(m); },
+        disconnect: function () { if (closed) return; closed = true; if (real) { try { real.disconnect(); } catch (e) {} } },
+        onMessage: portListeners(msgListeners),
+        onDisconnect: portListeners(discListeners),
       };
+      tryConnect();
+      return port;
     }
     function wrapped() {
       var args = Array.prototype.slice.call(arguments);
@@ -1057,53 +1072,46 @@ var __C2S_DEBUG__ = false;
       // dispatch to the caller's lists.
       var swapped = null;       // the proxy port, once we fall back
       var settled = false;      // got a message, swapped, or outlived EARLY_MS → stop watching for early-disc
-      var closedByCaller = false;
       var msgListeners = [];
       var discListeners = [];
       var queued = [];          // sends inside the early window, replayed after a swap
-      function fanMsg() { var a = [].slice.call(arguments); var s = msgListeners.slice(); for (var i = 0; i < s.length; i++) { try { s[i].apply(null, a); } catch (e) {} } }
-      function fanDisc() { var s = discListeners.slice(); for (var i = 0; i < s.length; i++) { try { s[i](); } catch (e) {} } }
-      function bind(port) {
-        try { port.onMessage.addListener(function () { settled = true; queued = []; fanMsg.apply(null, arguments); }); } catch (e) {}
+      var gone = false;         // disconnected for good, by either side
+      function bind(from) {
+        try { from.onMessage.addListener(function (m) { settled = true; queued = []; if (!gone) fanOut(msgListeners, [m, port]); }); } catch (e) {}
         try {
-          port.onDisconnect.addListener(function () {
-            if (port === nativePort && !settled && !closedByCaller) { onEarlyDisconnect(); return; } // absorb — swap instead
-            fanDisc();
+          from.onDisconnect.addListener(function () {
+            if (gone) return;
+            if (from === nativePort && !settled) { onEarlyDisconnect(); return; } // absorb — swap instead
+            gone = true;
+            fanOut(discListeners, [port]);
           });
         } catch (e) {}
       }
       function onEarlyDisconnect() {
-        if (settled || closedByCaller) return;
         settled = true;
         swapped = makeProxyPort(connectArgs); // wakes bg, retries connect
         bind(swapped);
         for (var i = 0; i < queued.length; i++) { try { swapped.postMessage(queued[i]); } catch (e) {} }
         queued = [];
       }
-      try { bind(nativePort); } catch (e) { return nativePort; } // can't observe → pass-through
-      setTimeout(function () { if (!settled) { settled = true; queued = []; } }, EARLY_MS);
       function active() { return swapped || nativePort; }
-      return {
+      var port = {
         name: nativePort.name,
         postMessage: function (m) {
+          if (gone) throwDisconnected();
           // Inside the early window the native port may already be dead; buffer so
           // nothing is lost, then replay onto the proxy. Once the port has proved
           // good (a message, or outliving the window), send directly.
-          if (!swapped && !settled && !closedByCaller) { queued.push(m); try { nativePort.postMessage(m); } catch (e) {} return; }
-          try { return active().postMessage(m); } catch (e) {}
+          if (!swapped && !settled) { queued.push(m); try { nativePort.postMessage(m); } catch (e) {} return; }
+          return active().postMessage(m);
         },
-        disconnect: function () { closedByCaller = true; try { return active().disconnect(); } catch (e) {} },
-        onMessage: {
-          addListener: function (f) { if (typeof f === "function") msgListeners.push(f); },
-          removeListener: function (f) { var i = msgListeners.indexOf(f); if (i >= 0) msgListeners.splice(i, 1); },
-          hasListener: function (f) { return msgListeners.indexOf(f) >= 0; },
-        },
-        onDisconnect: {
-          addListener: function (f) { if (typeof f === "function") discListeners.push(f); },
-          removeListener: function (f) { var i = discListeners.indexOf(f); if (i >= 0) discListeners.splice(i, 1); },
-          hasListener: function (f) { return discListeners.indexOf(f) >= 0; },
-        },
+        disconnect: function () { if (gone) return; gone = true; try { active().disconnect(); } catch (e) {} },
+        onMessage: portListeners(msgListeners),
+        onDisconnect: portListeners(discListeners),
       };
+      bind(nativePort);
+      setTimeout(function () { if (!settled) { settled = true; queued = []; } }, EARLY_MS);
+      return port;
     }
     try { rt.connect = wrapped; rt.__c2sConnect = true; } catch (e) {
       try { Object.defineProperty(rt, "connect", { value: wrapped, writable: true, configurable: true }); rt.__c2sConnect = true; } catch (e2) {}
@@ -1365,7 +1373,7 @@ var __C2S_DEBUG__ = false;
           }
           if (typeof fn !== "function") return base.call(self, fn);
           var w = wrapped(fn);
-          if (!w) { w = makeWrapper(fn); pairs.push([fn, w]); }
+          if (!w) { w = makeWrapper(fn, pairs); pairs.push([fn, w]); }
           return base.call(self, w);
         },
         removeListener: function (base, self, fn) {
@@ -1442,13 +1450,45 @@ var __C2S_DEBUG__ = false;
         return fn.call(this, out);
       };
     }, function (obj) { try { return obj === rt.onConnect; } catch (e) { return false; } }, true);
-    wrapEvent(rt.onMessage, function (fn) {
-      return function (msg, sender, reply) {
+    // WebKit replies with whatever the first returned promise resolves to, undefined
+    // included (measured), while Chrome waits for a listener that has an answer. An
+    // `async` listener that returns early for somebody else's message must not answer
+    // it, so a promise without a value stays open unless it was the message's last hope.
+    // WebKit hands each listener its own copy of the arguments, so one delivery is told
+    // from the next by the calls restarting from an earlier registration.
+    var order = 0, lastCalled = 0, delivery = null;
+    wrapEvent(rt.onMessage, function (fn, pairs) {
+      var mine = ++order;
+      var wrapper = function (msg, sender, reply) {
         if (isInternalMessage(msg)) return;
         try { fixSenderOrigin(sender, canon); } catch (e) {}
         try { sender = senderWithFixedUrl(sender, canon); } catch (e) {}
-        return fn.call(this, msg, sender, reply);
+        if (!delivery || mine <= lastCalled) delivery = { end: pairs[pairs.length - 1][1], over: false, claimed: false, open: 0, close: null };
+        lastCalled = mine;
+        var d = delivery;
+        var review = function () { if (d.over && !d.claimed && !d.open && d.close) d.close(); };
+        try {
+          var ret = fn.call(this, msg, sender, reply);
+          if (ret === true) d.claimed = true;
+          if (!ret || typeof ret.then !== "function") return ret;
+          d.open++;
+          return new Promise(function (resolve, reject) {
+            ret.then(function (v) {
+              d.open--;
+              if (v !== undefined) { d.claimed = true; resolve(v); return; }
+              d.close = d.close || resolve;
+              review();
+            }, function (e) {
+              d.open--;
+              d.close = function () { reject(e); };
+              review();
+            });
+          });
+        } finally {
+          if (wrapper === d.end) { d.over = true; review(); }
+        }
       };
+      return wrapper;
     });
     try { rt.__c2sOnConnect = true; } catch (e) {}
   }
@@ -1748,6 +1788,14 @@ var __C2S_DEBUG__ = false;
         ? chrome.runtime.getManifest() : null;
       var bp = m && m.background && m.background.page;
       return typeof bp === "string" && bp.replace(/^\//, "").toLowerCase() === path;
+    } catch (e) { return false; }
+  }
+  // A `background.scripts` list runs without this shim (transformManifest leaves it as
+  // declared), so nothing there reads the storage relay or answers the shim's messages.
+  function c2sBackgroundLacksShim() {
+    try {
+      var b = chrome.runtime.getManifest().background;
+      return !!b && !b.page && !b.service_worker && Array.isArray(b.scripts) && b.scripts.length > 0;
     } catch (e) { return false; }
   }
   if (c2sIsBackgroundDoc()) {
@@ -6213,21 +6261,23 @@ var __C2S_DEBUG__ = false;
       chrome.webNavigation.onReferenceFragmentUpdated = fragEv;
       // A content script cannot see the page's own pushState, and watching for one costs a
       // timer in the page — a cost nobody should pay for an event their extension never
-      // reads. So the answer to each report below says whether anything is listening here,
+      // reads. So a context with a listener says so in answer to each report below,
       // and the sender turns that into a standing watch. It rides the report that already
       // exists: no extra message, and no storage key for a bundle that enumerates
       // storage.local to trip over.
       var __navWanted = function () {
         try { return histEv._count() > 0 || fragEv._count() > 0; } catch (e) { return false; }
       };
-      var __lastTabUrl = Object.create(null);
+      // tab id → frame id → { url, doc, at }: where each frame was last seen. `doc` is the
+      // document's performance.timeOrigin, null when only tabs.onUpdated spoke for it.
+      var __lastNav = Object.create(null);
       var __stripHash = function (u) { var i = u.indexOf("#"); return i < 0 ? u : u.slice(0, i); };
       // Both sources can describe the same navigation; emitting twice would double every
       // listener's work (Cloaked would install its bridge twice).
       var __recentNav = Object.create(null);
       var __emitNav = function (tabId, prev, next, frameId, documentId) {
         if (!next || prev === next) return;
-        var key = tabId + "|" + next;
+        var key = tabId + "|" + (frameId || 0) + "|" + next;
         var now = Date.now();
         if (__recentNav[key] && now - __recentNav[key] < 1500) return;
         __recentNav[key] = now;
@@ -6265,26 +6315,44 @@ var __C2S_DEBUG__ = false;
             // The sender is stateless by necessity, so the previous URL is ours to keep.
             // No record yet means the tab's first report: a full load, which is
             // onCommitted's event, not one of ours.
-            var prev = __lastTabUrl[tabId];
-            __lastTabUrl[tabId] = next;
-            if (prev) __emitNav(tabId, prev, next, sender.frameId, sender.documentId);
-            // Answered synchronously, so this reply wins over any the bundle might send.
-            try { if (typeof respond === "function") respond({ __c2sNavWatch: __navWanted() }); } catch (e) {}
+            // Another document in the same frame is a load as well: only a URL that moves
+            // under one document is a history change. Iframes have URLs of their own.
+            var frames = __lastNav[tabId] || (__lastNav[tabId] = Object.create(null));
+            var frame = sender.frameId || 0, doc = msg.__c2sNav.doc, prev = frames[frame];
+            var same = !!prev && (doc === undefined || prev.doc === doc);
+            if (prev && !same && !frame) {
+              // A new page: forget the frames last heard from before the one it replaces.
+              for (var f in frames) if (frames[f].at < prev.at) delete frames[f];
+            }
+            frames[frame] = { url: next, doc: doc === undefined ? null : doc, at: Date.now() };
+            if (same) __emitNav(tabId, prev.url, next, frame, sender.documentId);
+            // Only a context that listens answers. The report reaches every open extension
+            // page and the first reply wins, so an options page saying "not here" would
+            // talk the tab out of the watch the background needs.
+            try { if (typeof respond === "function" && __navWanted()) respond({ __c2sNavWatch: true }); } catch (e) {}
           }));
         }
       } catch (e) {}
 
       try {
         if (__isExtensionCtx && chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === "function") {
-          chrome.tabs.onUpdated.addListener(function (tabId, changeInfo) {
-            // A real load reports status:"loading" first; that is onCommitted's job.
-            if (!changeInfo || !changeInfo.url || changeInfo.status === "loading") return;
-            var prev = __lastTabUrl[tabId];
-            __lastTabUrl[tabId] = changeInfo.url;
-            if (prev) __emitNav(tabId, prev, changeInfo.url, 0);
+          chrome.tabs.onUpdated.addListener(function (tabId, changeInfo, tab) {
+            if (!changeInfo || !changeInfo.url) return;
+            var frames = __lastNav[tabId] || (__lastNav[tabId] = Object.create(null));
+            var prev = frames[0], next = { url: changeInfo.url, doc: prev ? prev.doc : null, at: Date.now() };
+            // A real load is onCommitted's job. It comes with a status, or while the tab
+            // is loading; WebKit can fold the whole load into one {url, status:"complete"}
+            // (measured). The page's own report then tells which document it is, so only
+            // a tab that has none takes its baseline from here.
+            if (changeInfo.status !== undefined || (tab && tab.status === "loading")) {
+              if (changeInfo.status !== "loading" && (!prev || prev.doc === null)) frames[0] = next;
+              return;
+            }
+            frames[0] = next;
+            if (prev) __emitNav(tabId, prev.url, changeInfo.url, 0);
           });
           if (chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addListener === "function") {
-            chrome.tabs.onRemoved.addListener(function (tabId) { delete __lastTabUrl[tabId]; });
+            chrome.tabs.onRemoved.addListener(function (tabId) { delete __lastNav[tabId]; });
           }
         }
       } catch (e) {}
@@ -8650,8 +8718,20 @@ var __C2S_DEBUG__ = false;
         var __relayProto = (typeof location !== "undefined" && location.protocol) || "";
         __relayExtPage = /^(safari-web-extension|chrome-extension|moz-extension):$/.test(__relayProto);
       } catch (e) { __relayExtPage = false; }
+      // A background without the shim is reached over the native transport instead.
+      // Measured in WebKit: a popup's native send reaches it, wakes it when suspended,
+      // and carries an answer that takes seconds. The shim's own messages still go
+      // through the mailbox, since that background could not hide them from the bundle.
+      var nativeSend = probe.runtime.sendMessage.bind(probe.runtime);
+      var bgLacksShim = c2sBackgroundLacksShim();
       var SELF = uid("ctx-");
-      var REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:", BELL = "__c2sMbxBell";
+      var REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:", ACK = "__c2sMbxAck:", BELL = "__c2sMbxBell";
+      var isBg = c2sIsBackgroundDoc(), bootedAt = Date.now(), BOOT_MS = 10000;
+      // Whether some other context will always report on a message (see conclude): the
+      // background does, once it is awake, unless the extension has none or it runs
+      // without the shim. An unreadable manifest counts as having one.
+      var awaitBg = !isBg && !bgLacksShim;
+      try { awaitBg = awaitBg && !!probe.runtime.getManifest().background; } catch (e) {}
       var listeners = [];
       // The real Chrome extension id, recovered from the baked chrome-extension origin
       // (empty when the source had no derivable id). Used to spoof runtime.id below.
@@ -8661,8 +8741,26 @@ var __C2S_DEBUG__ = false;
         CHROME_ID = String(__org).replace(/^chrome-extension:\/\//i, "").replace(/\/+$/, "");
       } catch (e) {}
       var processed = {};
+      // The tab this page is open in, which Chrome reports as sender.tab. Reading it is
+      // asynchronous and a send can't wait (a page may message and close itself in one
+      // go), so it is read ahead: at boot, and again after each send from such a page.
+      var ownTab = null;
+      function readOwnTab() {
+        if (isBg || c2sFramedInWebPage) return;
+        var got = function (t) { ownTab = (t && typeof t.id === "number") ? t : null; };
+        try {
+          var r = probe.tabs.getCurrent(got);
+          if (r && typeof r.then === "function") r.then(got, function () {});
+        } catch (e) {}
+      }
+      readOwnTab();
       function selfSender() {
         var s = {}; try { s.id = probe.runtime.id; } catch (e) {}
+        if (ownTab) {
+          s.tab = ownTab;
+          try { if (window.top === window) s.frameId = 0; } catch (e) {}
+          readOwnTab();
+        }
         try { if (typeof location !== "undefined") { s.url = location.href; s.origin = location.origin; } } catch (e) {}
         // An extension page's href can carry a query getURL(path) never has — a side panel
         // gets ?tabId=<n> (the panel-doc block below writes it in, since Safari doesn't),
@@ -8677,6 +8775,9 @@ var __C2S_DEBUG__ = false;
         try { s = senderWithFixedUrl(s, canonicalOrigin(probe.runtime)) || s; } catch (e) {}
         return s;
       }
+      function lastErrorText() {
+        try { var e = probe.runtime.lastError; return e ? String(e.message || e) : ""; } catch (x) { return ""; }
+      }
       function rm(k) { try { store.local.remove(k); } catch (e) {} }
       // Orphaned mailbox records: when a popover/panel closes mid-request the sender's
       // finish() never runs, so its __c2sMbxReq: key is never removed. These accumulate
@@ -8690,7 +8791,7 @@ var __C2S_DEBUG__ = false;
             if (!all) return;
             var now = Date.now(), del = [];
             for (var k in all) {
-              if (k.indexOf(REQ) !== 0 && k.indexOf(RSP) !== 0) continue;
+              if (k.indexOf(REQ) !== 0 && k.indexOf(RSP) !== 0 && k.indexOf(ACK) !== 0) continue;
               // `alive`: a sender still waiting on a pending reply refreshes it.
               var rec = all[k], t = Math.max((rec && rec.t) || 0, (rec && rec.alive) || 0);
               if (!t || now - t > MBX_TTL) del.push(k);
@@ -8701,8 +8802,23 @@ var __C2S_DEBUG__ = false;
       }
       // Receiver: mirror an incoming request into local listeners; the first listener
       // that answers (sync sendResponse, returned Promise, or `return true` + async
-      // sendResponse) writes the response. Contexts with no answering listener stay
-      // silent so they can't race a real responder to an undefined reply.
+      // sendResponse) writes the response. A context whose listeners all return without
+      // answering says so in a record of its own, never in the response record, so it
+      // can't race a real responder to an undefined reply.
+      function conclude(rec, heard) {
+        var o = {}; o[ACK + rec.id + (isBg ? ":bg" : ":pg")] = { from: SELF, bg: isBg, heard: heard, t: Date.now() };
+        try { store.local.set(o); } catch (e) {}
+      }
+      // Whether the message has somewhere to go. The listeners viaduct's own scripts
+      // register at boot don't count for the extension's messages: handing those out
+      // before the bundle's listener exists would use them up unheard.
+      function hasReceiver(msg) {
+        var own = isInternalMessage(msg) || !!(msg && (msg.__bridge === true || msg.__bridgePing === true));
+        for (var i = 0; i < listeners.length; i++) {
+          if (own ? reachesListener(listeners[i], msg) : !listeners[i].__c2sInternal) return true;
+        }
+        return false;
+      }
       function dispatch(rec) {
         if (processed[rec.id]) return;
         // Stale request (sender long gone): never run the handler — dispatching an old
@@ -8716,24 +8832,44 @@ var __C2S_DEBUG__ = false;
         }
         // No listener registered yet (shim runs before the app's bg bundle): leave the
         // request in storage for a later scan once listeners exist.
-        if (listeners.length === 0) return;
+        // Once the page has had ample time to boot, there is none, and the sender is told.
+        if (!hasReceiver(rec.msg)) {
+          if (Date.now() - bootedAt < BOOT_MS) return;
+          processed[rec.id] = true;
+          if (isBg || rec.bg) conclude(rec, false);
+          return;
+        }
         processed[rec.id] = true;
         var responded = false, beat = null;
         var sr = function (resp) {
           if (responded) return; responded = true;
           if (beat) { clearInterval(beat); beat = null; }
           var o = {}; o[RSP + rec.id] = { from: SELF, has: resp !== undefined, resp: resp, t: Date.now() };
-          try { store.local.set(o); } catch (e) {}
+          // An answer storage has no room for can't be sent; at least end the wait.
+          try { store.local.set(o, function () { if (lastErrorText()) conclude(rec, true); }); } catch (e) { conclude(rec, true); }
         };
-        var willAnswer = false;
+        // A promise counts as an answer only once it has a value. An `async` listener that
+        // returns early for somebody else's message resolves undefined, which Chrome
+        // ignores; taking it for the reply would beat the listener that has one.
+        var claimed = false, promises = 0;
+        var passed = function () {
+          promises--;
+          if (responded || claimed || promises) return;
+          if (beat) { clearInterval(beat); beat = null; }
+          responded = true;
+          conclude(rec, true);
+        };
+        var kept = function (v) { if (v === undefined) passed(); else sr(v); };
         for (var i = 0; i < listeners.length; i++) {
           if (!reachesListener(listeners[i], rec.msg)) continue;
           try {
             var ret = listeners[i](rec.msg, rec.sender || {}, sr);
-            if (ret === true) willAnswer = true;
-            else if (ret && typeof ret.then === "function") { willAnswer = true; ret.then(function (v) { sr(v); }, function () { sr(undefined); }); }
+            if (ret === true) claimed = true;
+            else if (ret && typeof ret.then === "function") { promises++; ret.then(kept, passed); }
           } catch (e) {}
         }
+        var willAnswer = claimed || promises > 0;
+        if (!willAnswer && !responded) conclude(rec, true);
         // A listener that answers later can take as long as it likes in Chrome; Web
         // Scraper's `scrape` resolves only when its scraper window closes, minutes on.
         // Tell the sender the answer is coming, and keep saying so, so it waits past
@@ -8744,17 +8880,19 @@ var __C2S_DEBUG__ = false;
         // removes its request when it finishes and stops refreshing it when its page
         // goes away (the sweep then removes it), so a missing request ends the beat.
         if (willAnswer && !responded) {
-          var pend = function () {
-            if (responded) return;
+          // Never over an answer another context has already written.
+          var pend = function (r) {
+            var cur = r && r[RSP + rec.id];
+            if (responded || (cur && !cur.pending)) return;
             var o = {}; o[RSP + rec.id] = { from: SELF, pending: true, t: Date.now() };
             try { store.local.set(o); } catch (e) {}
           };
-          pend();
+          try { store.local.get([RSP + rec.id], pend); } catch (e) {}
           beat = setInterval(function () {
             try {
-              store.local.get([REQ + rec.id], function (r) {
+              store.local.get([REQ + rec.id, RSP + rec.id], function (r) {
                 if (responded) return;
-                if (r && r[REQ + rec.id]) { pend(); return; }
+                if (r && r[REQ + rec.id]) { pend(r); return; }
                 responded = true;
                 if (beat) { clearInterval(beat); beat = null; }
                 rm(RSP + rec.id);
@@ -8797,6 +8935,24 @@ var __C2S_DEBUG__ = false;
       // immediately. So delivery relies on polling: the sender polls the reply key here,
       // and the bg polls the BELL doorbell (below) to pick up requests within ~200ms.
       // onChanged stays wired as a best-effort fast path.
+      //
+      // A storage event crosses contexts in a few milliseconds (measured in WebKit), so
+      // these silences are generous: after a context reported, with no report at all, and
+      // with no report while another extension page is known to be open and may be busy.
+      var QUIET_MS = 150, LONE_MS = 250, VIEW_MS = 1000;
+      function otherViewOpen() {
+        try {
+          var v = probe.extension.getViews();
+          for (var i = 0; i < v.length; i++) if (v[i] !== window) return true;
+        } catch (e) {}
+        return false;
+      }
+      // Only decidable when the extension's own Chrome id is known; a bundle may spell
+      // that one out where runtime.id is Safari's.
+      function otherExtension(to) {
+        if (!to || typeof to !== "string" || !CHROME_ID || to === CHROME_ID) return false;
+        try { return to !== probe.runtime.id; } catch (e) { return false; }
+      }
       function bridgeSend() {
         // Chrome's signature is sendMessage([extensionId], message, [options], [callback]):
         // a trailing function is the callback, three arguments left are (id, message,
@@ -8807,45 +8963,93 @@ var __C2S_DEBUG__ = false;
         var msg = a.length >= 3 ? a[1]
           : (a.length === 2 && (typeof a[0] === "string" || a[0] == null)) ? a[1]
           : a[0];
-        var id = uid("m-"), reqKey = REQ + id, rspKey = RSP + id;
-        var p = new Promise(function (resolve) {
-          var done = false, pollT = null, deadline = Date.now() + 30000;
+        var to = (a.length >= 3 || (a.length === 2 && typeof a[0] === "string")) ? a[0] : null;
+        if (otherExtension(to)) return nativeSend.apply(null, arguments);
+        if (bgLacksShim && !isInternalMessage(msg)) return cb ? nativeSend(msg, cb) : nativeSend(msg);
+        var id = uid("m-"), reqKey = REQ + id, rspKey = RSP + id, ackKeys = [ACK + id + ":bg", ACK + id + ":pg"];
+        var p = new Promise(function (resolve, reject) {
+          var done = false, pollT = null, quietT = null, deadline = Date.now() + MBX_TTL;
+          // Per receiving context: `working` maps one that promised an answer to its last
+          // heartbeat, `through` marks one that finished without answering.
+          var working = {}, through = {}, heard = false, bgOut = !awaitBg, reported = false;
           function finish(v) {
             if (done) return; done = true;
-            clearTimeout(pollT);
+            clearTimeout(pollT); clearTimeout(quietT);
             try { store.onChanged.removeListener(onCh); } catch (e) {}
-            rm(rspKey); rm(reqKey); resolve(v);
+            try { store.local.remove([rspKey, reqKey].concat(ackKeys)); } catch (e) {}
+            resolve(v);
           }
-          // A pending record means the receiver is still working on it: wait as long
-          // as its heartbeat stays fresh. Returns true once the reply is final.
+          // As in Chrome: undefined when somebody heard it, an error when nobody did.
+          function giveUp() {
+            if (!heard && !done) reject(new Error("Could not establish connection. Receiving end does not exist."));
+            finish(undefined);
+          }
+          // Once the background is through with the message, or when it isn't the one to
+          // wait for, a short silence from every other page means no answer is coming.
+          function review(quiet) {
+            clearTimeout(quietT);
+            if (done || !bgOut) return;
+            for (var c in working) if (Date.now() - working[c] <= MBX_TTL) return;
+            quietT = setTimeout(giveUp, quiet);
+          }
+          // Returns true once the reply is final. A pending record means the receiver is
+          // still working on it: wait as long as its heartbeat stays fresh.
           function accept(nv) {
             if (nv && nv.pending) {
-              deadline = Math.max(deadline, (nv.t || 0) + MBX_TTL);
+              if (through[nv.from]) return false;
+              heard = true;
+              working[nv.from] = nv.t || 0;
+              deadline = Math.max(deadline, working[nv.from] + MBX_TTL);
+              clearTimeout(quietT);
               return false;
             }
             finish(nv && nv.has ? nv.resp : undefined);
             return true;
           }
+          function noteAck(a) {
+            if (!a || through[a.from]) return;
+            through[a.from] = reported = true;
+            delete working[a.from];
+            if (a.heard) heard = true;
+            if (a.bg) bgOut = true;
+            review(QUIET_MS);
+          }
           var onCh = internalListener(function (ch, area) {
-            if (area !== "local" || done || !ch[rspKey]) return;
-            var nv = ch[rspKey].newValue; if (nv) accept(nv);
+            if (area !== "local" || done) return;
+            for (var i = 0; i < ackKeys.length; i++) if (ch[ackKeys[i]]) noteAck(ch[ackKeys[i]].newValue);
+            var nv = ch[rspKey] && ch[rspKey].newValue; if (nv) accept(nv);
           });
           try { store.onChanged.addListener(onCh); } catch (e) {}
+          // The mailbox can't hold every message: storage.local has a quota.
+          function goNative() {
+            if (done) return;
+            try {
+              var r = nativeSend(msg, function (v) {
+                var err = lastErrorText();
+                if (err) reject(new Error(err));
+                finish(v);
+              });
+              if (r && typeof r.then === "function") r.then(finish, function (e) { reject(e); finish(); });
+            } catch (e) { reject(e); finish(); }
+          }
           function poll() {
             if (done) return;
-            if (Date.now() > deadline) { finish(undefined); return; }
+            if (Date.now() > deadline) { giveUp(); return; }
             try {
-              store.local.get([rspKey], function (res) {
+              store.local.get([rspKey].concat(ackKeys), function (res) {
                 if (done) return;
                 var nv = res && res[rspKey];
                 if (nv && accept(nv)) return;
-                if (nv && nv.pending) keepAlive();
+                for (var i = 0; i < ackKeys.length; i++) noteAck(res && res[ackKeys[i]]);
+                var pending = false;
+                for (var c in working) pending = true;
+                if (pending) keepAlive();
                 // A reply known to be on its way needs no 120 ms polling.
-                pollT = setTimeout(poll, nv && nv.pending ? 1000 : 120);
+                pollT = setTimeout(poll, pending ? 1000 : 120);
               });
             } catch (e) { pollT = setTimeout(poll, 120); }
           }
-          var req = { id: id, from: SELF, sender: selfSender(), msg: msg, t: Date.now() }, touched = req.t;
+          var req = { id: id, from: SELF, bg: isBg, sender: selfSender(), msg: msg, t: Date.now() }, touched = req.t;
           // While a receiver says the reply is coming, tell it this page is still
           // waiting. `t` stays the send time, so no late context runs the request.
           function keepAlive() {
@@ -8856,9 +9060,14 @@ var __C2S_DEBUG__ = false;
             try { store.local.set(ko); } catch (e) {}
           }
           var o = {}; o[reqKey] = req; o[BELL] = Date.now();
-          try { store.local.set(o, function () { poll(); }); } catch (e) { finish(undefined); }
+          try { store.local.set(o, function () { if (lastErrorText()) { goNative(); return; } poll(); if (!reported) review(otherViewOpen() ? VIEW_MS : LONE_MS); }); } catch (e) { goNative(); }
         });
-        if (cb) { p.then(function (v) { try { cb(v); } catch (e) {} }); return; }
+        if (cb) {
+          p.then(function (v) { try { cb(v); } catch (e) {} }, function (err) {
+            callbackWithError(String((err && err.message) || err), cb);
+          });
+          return;
+        }
         return p;
       }
       function makeFacade(base) {
@@ -8941,7 +9150,7 @@ var __C2S_DEBUG__ = false;
       // Catch-up scans: a request may land before the app's listeners register. Also
       // sweep orphaned mailbox records on init (and shortly after) so a store bloated by
       // past sessions doesn't stall this open's request delivery.
-      try { sweepStale(); setTimeout(sweepStale, 2000); setTimeout(scanPending, 400); setTimeout(scanPending, 1500); setTimeout(scanPending, 4000); } catch (e) {}
+      try { sweepStale(); setTimeout(sweepStale, 2000); setTimeout(scanPending, 400); setTimeout(scanPending, 1500); setTimeout(scanPending, 4000); setTimeout(scanPending, BOOT_MS + 50); } catch (e) {}
       // Replacing an EXTENSION PAGE's global api object with a Proxy makes Safari stop
       // delivering content-script messages to that page entirely — bisected live: a
       // background page that only differed by this swap received nothing, and a listener
@@ -9022,6 +9231,7 @@ var __C2S_DEBUG__ = false;
       var s = null;
       try { s = chrome.storage && chrome.storage.session; } catch (e) {}
       if (!s) return;
+      if (c2sBackgroundLacksShim()) return; // no owner to ask
       // Only when session is its own object. A host that hands out one object for every
       // area would have this proxy patching storage.local as well, and since the
       // forwarding message travels over the relay's storage.local mailbox, the first read
@@ -10006,6 +10216,9 @@ var __C2S_DEBUG__ = false;
       // very URL being detected. So just announce the current URL on every injection and
       // let the background, which does persist, decide whether it changed.
       var __lastSent = null;
+      // Which document this is; the same in every world and injection (see onUpdated above).
+      var __navDoc;
+      try { __navDoc = performance.timeOrigin; } catch (e) {}
       // Standing watch, armed by the background's answer to a report (below). Top frame
       // only: an SPA route change is the top document's, and one timer per page is the
       // budget. Safari freezes a hidden tab's timers outright (measured: a 1s interval
@@ -10028,7 +10241,7 @@ var __C2S_DEBUG__ = false;
           if (resp && resp.__c2sNavWatch) __standingWatch();
         };
         try {
-          var r = chrome.runtime.sendMessage({ __c2sNav: { url: next } }, answered);
+          var r = chrome.runtime.sendMessage({ __c2sNav: { url: next, doc: __navDoc } }, answered);
           if (r && typeof r.then === "function") r.then(answered, function () {});
         } catch (e) {}
       };
