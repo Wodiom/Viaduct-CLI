@@ -1783,6 +1783,47 @@ var __C2S_DEBUG__ = false;
     for (var k in obj) { if (isInternalKey(k)) hidden = true; else out[k] = obj[k]; }
     return hidden ? out : obj;
   }
+  // Holds the calls on a storage area while something they depend on is under way, then
+  // makes them one at a time, in the order they came: Safari answers a read made while a
+  // write is still landing with the values from before it. An idle gate costs nothing.
+  function callGate() {
+    var queue = null; // null while open
+    var next = function () {
+      if (!queue.length) { queue = null; return; }
+      queue.shift()().then(next, next);
+    };
+    return {
+      close: function () { queue = queue || []; },
+      open: next,
+      // Make the call, or hold it. The arguments are taken as they are now.
+      call: function (fn, args) {
+        if (!queue) return fn.apply(null, args);
+        var a = [].slice.call(args);
+        var cb = typeof a[a.length - 1] === "function" ? a.pop() : null;
+        if (typeof a[0] === "object") a[0] = cloneValue(a[0]);
+        var p = new Promise(function (resolve, reject) {
+          queue.push(function () {
+            return new Promise(function (done) {
+              try {
+                var r = fn.apply(null, cb ? a.concat([function () { done(); return cb.apply(this, arguments); }]) : a);
+                if (!cb) resolve(r);
+                if (!cb || (r && typeof r.then === "function")) Promise.resolve(r).then(done, done);
+              } catch (e) { reject(e); done(); }
+            });
+          });
+        });
+        return cb ? undefined : p;
+      },
+      // Run `job`, which returns a Promise, with every later call held until it is done.
+      exclusive: function (job) {
+        if (queue) return new Promise(function (resolve) { queue.push(function () { var r = job(); resolve(r); return r; }); });
+        queue = [];
+        var p = job();
+        p.then(next, next);
+        return p;
+      },
+    };
+  }
   // [area, unfiltered get] per patched area; later wrappers of get stack on top.
   var c2sUnfilteredGets = [];
   function localGetAll(area, cb) {
@@ -1820,24 +1861,12 @@ var __C2S_DEBUG__ = false;
     };
     // clear() is a read and then a remove, and Chrome runs one context's calls in the
     // order they were made: in `clear(); set(defaults)` the set must not land between
-    // the two, where the remove would delete what it wrote. So while a clear is under
-    // way, every later call on the area waits here and runs, in order, once it is done.
-    var held = null;
-    var inOrder = function (run) {
-      if (!held) return run();
-      return new Promise(function (resolve, reject) {
-        held.push(function () { try { resolve(inOrder(run)); } catch (e) { reject(e); } });
-      });
-    };
-    var release = function () { var q = held; held = null; for (var i = 0; i < q.length; i++) q[i](); };
+    // the two, where the remove would delete what it wrote. So a clear holds every later
+    // call on the area until it is done.
+    var gate = callGate();
     var ordered = function (orig) {
-      return function () {
-        if (!held) return orig.apply(area, arguments);
-        var a = [].slice.call(arguments);
-        if (typeof a[0] === "object") a[0] = cloneValue(a[0]);
-        var p = inOrder(function () { return orig.apply(area, a); });
-        return typeof a[a.length - 1] === "function" ? undefined : p;
-      };
+      var call = function () { return orig.apply(area, arguments); };
+      return function () { return gate.call(call, arguments); };
     };
     // A call about the whole area answers from `whole`; one that names keys goes through.
     var wholeArea = function (native, whole) {
@@ -1861,11 +1890,9 @@ var __C2S_DEBUG__ = false;
         if (typeof area[name] === "function") installOverride(area, name, ordered(area[name]));
       });
       var clearNow = function () {
-        held = [];
-        return userKeys().then(function (ks) { if (ks.length) return ask(nRemove, [ks]); })
-          .then(release, function (e) { release(); throw e; });
+        return userKeys().then(function (ks) { if (ks.length) return ask(nRemove, [ks]); }).then(function () {});
       };
-      installOverride(area, "clear", function (cb) { return settle(inOrder(clearNow), typeof cb === "function" ? cb : null); });
+      installOverride(area, "clear", function (cb) { return settle(gate.exclusive(clearNow), typeof cb === "function" ? cb : null); });
     }
     hideInternalChanges(area, function () { return true; });
     return area;
@@ -8698,7 +8725,8 @@ var __C2S_DEBUG__ = false;
         // A browser-start signal would be better than a deadline, but Safari never fires
         // runtime.onStartup for a converted background (measured), so there is none.
         var MIRROR_KEY = "__c2sSessMirror", MIRROR_TTL = 12 * 60 * 60 * 1000;
-        var mirror = {}, restored = false, waiting = [];
+        var mirror = {}, gate = callGate();
+        gate.close();
         var local = null;
         try { local = chrome.storage.local; } catch (e) {}
         var saveMirror = function () {
@@ -8722,19 +8750,11 @@ var __C2S_DEBUG__ = false;
         // one holding that write alone. `note` records a write in the mirror when it runs.
         var afterRestore = function (name, note) {
           if (!nat[name]) return;
-          installOverride(area, name, function () {
-            var args = [].slice.call(arguments);
-            var run = function () {
-              if (note) { try { note(args[0]); saveMirror(); } catch (e) {} }
-              return nat[name].apply(null, args);
-            };
-            if (restored) return run();
-            if (typeof args[0] === "object") args[0] = cloneValue(args[0]);
-            var p = new Promise(function (resolve, reject) {
-              waiting.push(function () { try { resolve(run()); } catch (e) { reject(e); } });
-            });
-            return typeof args[args.length - 1] === "function" ? undefined : p;
-          });
+          var call = function (arg) {
+            if (note) { try { note(arg); saveMirror(); } catch (e) {} }
+            return nat[name].apply(null, arguments);
+          };
+          installOverride(area, name, function () { return gate.call(call, arguments); });
         };
         afterRestore("get");
         afterRestore("getKeys");
@@ -8745,11 +8765,7 @@ var __C2S_DEBUG__ = false;
           for (var i = 0; i < list.length; i++) delete mirror[list[i]];
         });
         afterRestore("clear", function () { for (var k in mirror) if (isUserKey(k)) delete mirror[k]; });
-        var finishRestore = once(function () {
-          restored = true;
-          var q = waiting; waiting = [];
-          for (var i = 0; i < q.length; i++) { try { q[i](); } catch (e) {} }
-        });
+        var finishRestore = once(gate.open);
         if (!local || !nat.set) finishRestore();
         else {
           var apply = function (rec) {
