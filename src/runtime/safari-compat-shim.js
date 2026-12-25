@@ -4534,17 +4534,24 @@ var __C2S_DEBUG__ = false;
     // long-lived request survives tab backgrounding. Falls back to a no-op when the
     // API is absent (older Safari / no document).
     chrome.power = chrome.power || {};
-    var __wakeLock = null, __wakeWanted = false;
+    var __wakeLock = null, __wakeWanted = false, __wakePending = false;
     var __acquireWake = function () {
       try {
-        if (!__wakeWanted) return;
+        if (!__wakeWanted || __wakeLock || __wakePending) return;
         if (typeof navigator === "undefined" || !navigator.wakeLock || !navigator.wakeLock.request) return;
-        navigator.wakeLock.request("screen").then(function (s) { __wakeLock = s; }, function () {});
-      } catch (e) {}
+        __wakePending = true;
+        navigator.wakeLock.request("screen").then(function (s) {
+          __wakePending = false;
+          if (__wakeWanted) __wakeLock = s; else __dropWake(s); // released while it was on its way
+        }, function () { __wakePending = false; });
+      } catch (e) { __wakePending = false; }
+    };
+    var __dropWake = function (lock) {
+      try { Promise.resolve(lock.release()).catch(function () {}); } catch (e) {}
     };
     if (typeof document !== "undefined" && document.addEventListener) {
       document.addEventListener("visibilitychange", function () {
-        if (document.visibilityState === "visible" && __wakeWanted && !__wakeLock) __acquireWake();
+        if (document.visibilityState === "visible") __acquireWake();
         if (document.visibilityState === "hidden") __wakeLock = null; // browser already released it
       });
     }
@@ -4552,7 +4559,7 @@ var __C2S_DEBUG__ = false;
       requestKeepAwake: function () { __wakeWanted = true; __acquireWake(); },
       releaseKeepAwake: function () {
         __wakeWanted = false;
-        try { if (__wakeLock && __wakeLock.release) __wakeLock.release(); } catch (e) {}
+        if (__wakeLock) __dropWake(__wakeLock);
         __wakeLock = null;
       },
       reportActivity: function (cb) { if (cb) cb(); },
