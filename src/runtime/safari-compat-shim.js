@@ -5751,16 +5751,33 @@ var __C2S_DEBUG__ = false;
       var subtree = function (id) { var o = pub(id); if (o && o.url == null) { o.children = childIds(id).map(subtree); } return o; };
       var reindex = function (parentId) { var ids = childIds(parentId); for (var i = 0; i < ids.length; i++) nodes[ids[i]].index = i; };
 
+      var nodeFor = function (id) {
+        var n = nodes[String(id)];
+        if (!n) throw new Error("Can't find bookmark for id.");
+        return n;
+      };
+      // A node the caller may rename, move or remove: anything but the root folders.
+      var ownNodeFor = function (id) {
+        var n = nodeFor(id);
+        if (n.id === "0" || n.id === "1" || n.id === "2") throw new Error("Can't modify the root bookmark folders.");
+        return n;
+      };
+      var folderFor = function (id) {
+        if (!nodes[id]) throw new Error("Can't find parent bookmark for new bookmark.");
+        if (id === "0") throw new Error("Can't modify the root bookmark folders.");
+        if (nodes[id].url != null) throw new Error("Parameter 'parentId' does not specify a folder.");
+      };
+
       fill(chrome.bookmarks, {
         getTree: function (cb) { return read(function () { return [subtree("0")]; }, cb); },
-        getSubTree: function (id, cb) { return read(function () { var t = subtree(id); return t ? [t] : []; }, cb); },
+        getSubTree: function (id, cb) { return read(function () { return [subtree(nodeFor(id).id)]; }, cb); },
         get: function (ids, cb) {
           return read(function () {
             var arr = Array.isArray(ids) ? ids : [ids];
-            return arr.map(function (i) { return pub(String(i)); }).filter(Boolean);
+            return arr.map(function (i) { return pub(nodeFor(i).id); });
           }, cb);
         },
-        getChildren: function (id, cb) { return read(function () { return childIds(String(id)).map(pub); }, cb); },
+        getChildren: function (id, cb) { return read(function () { return childIds(nodeFor(id).id).map(pub); }, cb); },
         getRecent: function (n, cb) {
           return read(function () {
             var leaves = [];
@@ -5791,8 +5808,8 @@ var __C2S_DEBUG__ = false;
         create: function (b, cb) {
           return change(function () {
             b = b || {};
-            var parentId = b.parentId != null ? String(b.parentId) : "1";
-            if (!nodes[parentId]) throw new Error("Can't find parent bookmark for new bookmark.");
+            var parentId = b.parentId != null ? String(b.parentId) : "2"; // Chrome's default is Other Bookmarks
+            folderFor(parentId);
             var id = String(nextId++);
             var sibs = childIds(parentId).length;
             var idx = (b.index != null && b.index <= sibs) ? b.index : sibs;
@@ -5807,7 +5824,7 @@ var __C2S_DEBUG__ = false;
         },
         update: function (id, changes, cb) {
           return change(function () {
-            id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
+            id = String(id); var n = ownNodeFor(id);
             if (changes) { if (changes.title != null) n.title = changes.title; if (changes.url != null && n.url != null) n.url = changes.url; }
             var info = { title: n.title || "" }; if (n.url != null) info.url = n.url;
             onChanged._emit(id, info); return pub(id);
@@ -5815,13 +5832,10 @@ var __C2S_DEBUG__ = false;
         },
         move: function (id, dest, cb) {
           return change(function () {
-            id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
-            if (id === "0" || id === "1" || id === "2") throw new Error("Can't modify the root bookmark folders.");
+            id = String(id); var n = ownNodeFor(id);
             var oldParent = n.parentId, oldIndex = n.index;
             var newParent = dest && dest.parentId != null ? String(dest.parentId) : oldParent;
-            if (!nodes[newParent]) throw new Error("Can't find parent bookmark for new bookmark.");
-            if (newParent === "0") throw new Error("Can't modify the root bookmark folders.");
-            if (nodes[newParent].url != null) throw new Error("Parameter 'parentId' does not specify a folder.");
+            folderFor(newParent);
             // Moving a folder under itself would cut it and its subtree off the root and
             // leave a parent cycle that subtree() recurses on forever. Chrome refuses it.
             for (var up = newParent; up != null && nodes[up]; up = nodes[up].parentId) {
@@ -5837,7 +5851,7 @@ var __C2S_DEBUG__ = false;
         },
         remove: function (id, cb) {
           return change(function () {
-            id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
+            id = String(id); var n = ownNodeFor(id);
             if (n.url == null && childIds(id).length) throw new Error("Can't remove non-empty folder (use removeTree).");
             var parentId = n.parentId, index = n.index; delete nodes[id]; reindex(parentId);
             onRemoved._emit(id, { parentId: parentId, index: index, node: n }); return undefined;
@@ -5845,7 +5859,7 @@ var __C2S_DEBUG__ = false;
         },
         removeTree: function (id, cb) {
           return change(function () {
-            id = String(id); var n = nodes[id]; if (!n) throw new Error("Can't find bookmark for id.");
+            id = String(id); var n = ownNodeFor(id);
             var parentId = n.parentId, index = n.index;
             (function rm(x) { var kids = childIds(x); for (var i = 0; i < kids.length; i++) rm(kids[i]); delete nodes[x]; })(id);
             reindex(parentId);
