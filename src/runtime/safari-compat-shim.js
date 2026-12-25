@@ -1319,7 +1319,7 @@ var __C2S_DEBUG__ = false;
           }
           if (typeof fn !== "function") return base.call(self, fn);
           var w = wrapped(fn);
-          if (!w) { w = makeWrapper(fn); pairs.push([fn, w]); }
+          if (!w) { w = makeWrapper(fn, pairs); pairs.push([fn, w]); }
           return base.call(self, w);
         },
         removeListener: function (base, self, fn) {
@@ -1396,13 +1396,45 @@ var __C2S_DEBUG__ = false;
         return fn.call(this, out);
       };
     }, function (obj) { try { return obj === rt.onConnect; } catch (e) { return false; } }, true);
-    wrapEvent(rt.onMessage, function (fn) {
-      return function (msg, sender, reply) {
+    // WebKit replies with whatever the first returned promise resolves to, undefined
+    // included (measured), while Chrome waits for a listener that has an answer. An
+    // `async` listener that returns early for somebody else's message must not answer
+    // it, so a promise without a value stays open unless it was the message's last hope.
+    // WebKit hands each listener its own copy of the arguments, so one delivery is told
+    // from the next by the calls restarting from an earlier registration.
+    var order = 0, lastCalled = 0, delivery = null;
+    wrapEvent(rt.onMessage, function (fn, pairs) {
+      var mine = ++order;
+      var wrapper = function (msg, sender, reply) {
         if (isInternalMessage(msg)) return;
         try { fixSenderOrigin(sender, canon); } catch (e) {}
         try { sender = senderWithFixedUrl(sender, canon); } catch (e) {}
-        return fn.call(this, msg, sender, reply);
+        if (!delivery || mine <= lastCalled) delivery = { end: pairs[pairs.length - 1][1], over: false, claimed: false, open: 0, close: null };
+        lastCalled = mine;
+        var d = delivery;
+        var review = function () { if (d.over && !d.claimed && !d.open && d.close) d.close(); };
+        try {
+          var ret = fn.call(this, msg, sender, reply);
+          if (ret === true) d.claimed = true;
+          if (!ret || typeof ret.then !== "function") return ret;
+          d.open++;
+          return new Promise(function (resolve, reject) {
+            ret.then(function (v) {
+              d.open--;
+              if (v !== undefined) { d.claimed = true; resolve(v); return; }
+              d.close = d.close || resolve;
+              review();
+            }, function (e) {
+              d.open--;
+              d.close = function () { reject(e); };
+              review();
+            });
+          });
+        } finally {
+          if (wrapper === d.end) { d.over = true; review(); }
+        }
       };
+      return wrapper;
     });
     try { rt.__c2sOnConnect = true; } catch (e) {}
   }
