@@ -3809,9 +3809,7 @@ var __C2S_DEBUG__ = false;
       Reason: { AUDIO_PLAYBACK: "AUDIO_PLAYBACK", BLOBS: "BLOBS", CLIPBOARD: "CLIPBOARD", DOM_PARSER: "DOM_PARSER", DOM_SCRAPING: "DOM_SCRAPING", IFRAME_SCRIPTING: "IFRAME_SCRIPTING", TESTING: "TESTING", USER_MEDIA: "USER_MEDIA", WORKERS: "WORKERS", DISPLAY_MEDIA: "DISPLAY_MEDIA", GEOLOCATION: "GEOLOCATION", LOCAL_STORAGE: "LOCAL_STORAGE", BATTERY_STATUS: "BATTERY_STATUS", MATCH_MEDIA: "MATCH_MEDIA", WEB_RTC: "WEB_RTC" },
       createDocument: function (opts, cb) {
         var done = function (err) {
-          if (err) { setLastErr({ message: err }); }
-          if (typeof cb === "function") { try { cb(); } catch (e) {} return undefined; }
-          return err ? Promise.reject(new Error(err)) : Promise.resolve();
+          return settleCall(err ? Promise.reject(new Error(err)) : Promise.resolve(), cb);
         };
         // Chrome rejects a second concurrent offscreen document.
         if (__offscreenFrame) return done("Only a single offscreen document may be created.");
