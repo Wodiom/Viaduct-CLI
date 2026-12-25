@@ -27,6 +27,10 @@ __webpack_require__.f.i = (chunkId, promises) => {
 var e = installedChunks;
 `;
 
+// webpack 5.100 for a recent browser, with the globals a hardened bundle keeps in variables.
+const ALIASED_LOADER =
+  'var h=globalThis.importScripts,e={5864:1};r.f.i=(t,n)=>{e[t]||h(r.p+r.u(t))};var q=function(h){return h(1)};';
+
 function worker(loader) {
   const dev = loader === DEV_LOADER;
   const req = dev ? "__webpack_require__" : "r";
@@ -43,11 +47,11 @@ function worker(loader) {
 
 const CHUNK = '"use strict";(self.webpackChunk=self.webpackChunk||[]).push([[123],{1(){return "chunk ran"}}]);';
 
-async function runBackground(loader) {
+async function runBackground(loader, chunk = CHUNK) {
   const dir = mkdtempSync(join(tmpdir(), "viaduct-chunk-wait-"));
   try {
     writeFileSync(join(dir, "sw.js"), worker(loader));
-    writeFileSync(join(dir, "123.abc.js"), CHUNK);
+    writeFileSync(join(dir, "123.abc.js"), chunk);
     const manifest = { manifest_version: 3, name: "T", background: { service_worker: "sw.js" } };
     assert.equal(convertServiceWorkerToBackgroundPage(dir, manifest), true);
     assert.match(readFileSync(join(dir, "background.html"), "utf-8"), /<script defer src="123\.abc\.js">/);
@@ -69,4 +73,10 @@ test("a chunk requested at top level waits for its pre-registered tag (minified 
 
 test("a chunk requested at top level waits for its pre-registered tag (development runtime)", async () => {
   assert.equal(await runBackground(DEV_LOADER), "chunk ran");
+});
+
+test("the loader is found through a local name for importScripts, with ||= chunks", async () => {
+  const loader = ALIASED_LOADER;
+  const chunk = CHUNK.replace("self.webpackChunk=self.webpackChunk||[]", "globalThis.webpackChunk||=[]");
+  assert.equal(await runBackground(loader, chunk), "chunk ran");
 });

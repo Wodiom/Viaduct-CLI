@@ -1507,8 +1507,9 @@ function hasNoStatements(src: string, from: number, to: number): boolean {
   return i === to;
 }
 
-// The chunk-loading global, dot or bracket form: globalThis.webpackChunkfoo = ...
-const WEBPACK_CHUNK_GLOBAL_RE = /(?:globalThis|self|window)\s*(?:\.\s*(webpackChunk[$\w]*)|\[\s*["'](webpackChunk[^"'\\]*)["']\s*\])\s*=(?!=)/g;
+// The chunk-loading global, dot or bracket form: globalThis.webpackChunkfoo = ... Built for
+// a recent browser, webpack writes `globalThis.webpackChunkfoo ||= []` for all of it.
+const WEBPACK_CHUNK_GLOBAL_RE = /(?:globalThis|self|window)\s*(?:\.\s*(webpackChunk[$\w]*)|\[\s*["'](webpackChunk[^"'\\]*)["']\s*\])\s*(?:\|\|)?=(?!=)/g;
 
 function webpackChunkGlobals(src: string): string[] {
   return [...src.matchAll(WEBPACK_CHUNK_GLOBAL_RE)].map((m) => m[1] ?? m[2]);
@@ -1538,7 +1539,7 @@ function collectWebpackChunks(dir: string, loaded: string[]): string[] {
   if (names.size === 0) return [];
   const anyName = [...names].map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
   const ref = `(?:globalThis|self|window)\\s*(?:\\.\\s*(?:${anyName})(?![$\\w])|\\[\\s*["'](?:${anyName})["']\\s*\\])`;
-  const pushRe = new RegExp(`\\(\\s*${ref}\\s*=\\s*${ref}\\s*\\|\\|\\s*\\[\\s*\\]\\s*\\)\\s*\\.push\\s*\\(`);
+  const pushRe = new RegExp(`\\(\\s*${ref}\\s*(?:=\\s*${ref}\\s*\\|\\||\\|\\|=)\\s*\\[\\s*\\]\\s*\\)\\s*\\.push\\s*\\(`);
 
   const chunks: string[] = [];
   for (const abs of walkScripts(dir)) {

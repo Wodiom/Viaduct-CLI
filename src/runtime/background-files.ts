@@ -10,7 +10,7 @@ import { matchBalancedParen, matchesInCode, stripComments, walkCode } from "./js
  */
 
 export interface ImportScriptsCall {
-  /** Index of the `importScripts` identifier. */
+  /** Index of the `importScripts` identifier, or of the local name standing for it. */
   at: number;
   /** Index just past the closing ")". */
   end: number;
@@ -23,6 +23,25 @@ export interface ImportScriptsCall {
 // `\b` would also match inside `my$importScripts(`.
 const IMPORT_SCRIPTS_RE = /(?<![\w$])importScripts\s*(?:\?\.\s*)?\(/g;
 const BLOCK_FOLLOWS_RE = /\s*\{/y;
+// `h=globalThis.importScripts`, the function itself rather than a call of it.
+const IMPORT_SCRIPTS_VALUE_RE = /(?<![\w$])importScripts(?![\w$])(?!\s*(?:\?\.\s*)?\()/g;
+const ALIAS_BEFORE_RE = /([A-Za-z_$][\w$]*)\s*=\s*(?:globalThis|self)\s*\.\s*$/;
+
+/**
+ * Calls webpack's chunk loader makes through a local name for importScripts:
+ * `h=globalThis.importScripts; … c.f.i=(e,t)=>{n[e]||h(c.p+c.u(e))}` (MetaMask, whose
+ * bundle keeps its globals in variables). Only the loader's own argument counts, public
+ * path plus chunk file name: a minified `h` is reused for other things elsewhere.
+ */
+function aliasedLoaderCalls(src: string): RegExpExecArray[] {
+  const names = new Set<string>();
+  for (const m of matchesInCode(src, IMPORT_SCRIPTS_VALUE_RE)) {
+    const alias = ALIAS_BEFORE_RE.exec(src.slice(Math.max(0, m.index - 80), m.index));
+    if (alias) names.add(alias[1].replace(/\$/g, "\\$"));
+  }
+  if (names.size === 0) return [];
+  return matchesInCode(src, new RegExp(`(?<![\\w$.])(?:${[...names].join("|")})\\s*\\((?=\\s*([A-Za-z_$][\\w$]*)\\s*\\.\\s*p\\s*\\+\\s*\\1\\s*\\.\\s*u\\s*\\()`, "g"));
+}
 
 /**
  * Every importScripts(...) call in a script. A mention in a comment or string isn't
@@ -31,7 +50,8 @@ const BLOCK_FOLLOWS_RE = /\s*\{/y;
 export function importScriptsCalls(src: string): ImportScriptsCall[] {
   const calls: ImportScriptsCall[] = [];
   let from = 0;
-  for (const m of matchesInCode(src, IMPORT_SCRIPTS_RE)) {
+  const found = [...matchesInCode(src, IMPORT_SCRIPTS_RE), ...aliasedLoaderCalls(src)].sort((a, b) => a.index - b.index);
+  for (const m of found) {
     if (m.index < from) continue; // inside the previous call's arguments
     const open = m.index + m[0].length - 1;
     const end = matchBalancedParen(src, open);
