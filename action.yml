@@ -114,9 +114,11 @@ runs:
 
         post() {
           local existing
+          # Read to the end: quitting at the match kills gh on its next page, which
+          # pipefail reports as a failed lookup.
           existing="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
             --jq '.[] | [(.id | tostring), (.body | split("\n") | .[0])] | @tsv' \
-            | awk -F'\t' -v m="$marker" '$2 == m { print $1; exit }')" || return 1
+            | awk -F'\t' -v m="$marker" '$2 == m && !found { print $1; found = 1 }')" || return 1
           if [ -n "$existing" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" --input "$VIADUCT_DIR/comment.json" > /dev/null
           else
