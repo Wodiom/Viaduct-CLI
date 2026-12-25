@@ -5,7 +5,7 @@ import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { stageExtension } from "../dist/input/stage.js";
 
-// Staging drops doc files (LICENSE, CHANGELOG.md) and build leftovers (*.ts, *.map) by
+// Staging drops doc files (LICENSE, CHANGELOG.md) and build leftovers (*.ts, *.js.map) by
 // name. The rule was applied to every segment of a path, so a directory called
 // changelog/ went with them, whole. Return YouTube Dislike's background opens
 // changelog/3/changelog_3.0.html after an update and LanguageTool opens

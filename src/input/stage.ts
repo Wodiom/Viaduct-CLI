@@ -26,7 +26,11 @@ const EXCLUDE_EXACT = new Set([
 // Suffixes and doc names describe files. A directory that carries one ("changelog/" with
 // the release-notes pages the background opens, "license/", "parser.ts/") is the
 // extension's own and ships.
-const EXCLUDE_SUFFIX = [".map", ".ts", ".tsx", ".md", ".log"];
+const EXCLUDE_SUFFIX = [".ts", ".tsx", ".md", ".log"];
+// A source map carries the name of the file it maps. Any other .map is data: Adblock Plus
+// and AdBlock keep a "<ruleset id>.map" next to each ruleset, from filter text to rule id,
+// and fetch it by a computed path.
+const SOURCE_MAP_RE = /\.(?:[cm]?[jt]sx?|css|scss|sass|less|wasm)\.map$/i;
 // Doc/config files: bare name or name + extension only (e.g. "LICENSE",
 // "LICENSE.txt"), never a prefix match — that would drop legit runtime files
 // like "LICENSE_KEY.js" or "READMExporter.js".
@@ -40,7 +44,7 @@ function shouldExclude(name: string, isDirectory: boolean): boolean {
   if (EXCLUDE_EXACT.has(name)) return true;
   if (EXCLUDE_DOTFILE.some((p) => name.startsWith(p))) return true;
   if (isDirectory) return false;
-  return EXCLUDE_SUFFIX.some((s) => name.endsWith(s)) || EXCLUDE_DOC_RE.test(name);
+  return EXCLUDE_SUFFIX.some((s) => name.endsWith(s)) || SOURCE_MAP_RE.test(name) || EXCLUDE_DOC_RE.test(name);
 }
 
 const isExcludedPath = (rel: string, isDirectory = false): boolean =>
@@ -317,7 +321,7 @@ export function walkScripts(dir: string, acc: string[] = [], exts: string[] = ["
 
 /**
  * Strip `//# sourceMappingURL=…` comments that point at a .map file no longer
- * present in the staged extension (stageExtension excludes *.map as dev cruft).
+ * present in the staged extension (stageExtension leaves source maps out).
  * A dangling reference makes Safari's Web Inspector emit a 404 for the missing
  * map on every load. Only strips refs whose target is gone and is a local path —
  * data: URIs (inline maps) and existing maps are left untouched. Returns the
