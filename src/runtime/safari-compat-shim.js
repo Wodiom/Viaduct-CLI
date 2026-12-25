@@ -5389,23 +5389,18 @@ var __C2S_DEBUG__ = false;
           };
           items.push(item);
           dlCreated._emit(shallow(item));
-          var complete = function (saved) {
+          var complete = function () {
             // Bail if the caller already canceled/paused this download — otherwise
             // we'd resurrect an interrupted item and emit a bogus transition.
             if (item.state !== "in_progress") return;
-            if (saved) {
-              item.filename = saved.path || saved.filename || item.filename;
-              item.fileSize = item.totalBytes = item.bytesReceived = saved.size || 0;
-              item.mime = saved.mime || "";
-            }
             item.state = "complete"; item.endTime = nowIso();
             dlChanged._emit({ id: id, state: { previous: "in_progress", current: "complete" } });
           };
           var legacy = function () {
             // No handler: navigate so WebKit's downloader takes over. blob:/data: go
             // through forceBlobDownload (WebKit navigates on a bare <a download> for
-            // these; window.open makes it save). No progress signal from WebKit →
-            // complete on the next tick.
+            // these; window.open makes it save). No progress signal from WebKit, so it
+            // counts as complete once started.
             var wentViaBlob = false;
             try {
               if (/^(blob:|data:)/i.test(url) && forceBlobDownload(url, opts.filename)) {
@@ -5418,21 +5413,29 @@ var __C2S_DEBUG__ = false;
                 chrome.tabs.create({ url: url, active: false });
               }
             } catch (e) {}
-            setTimeout(function () { complete(null); }, 0);
             // A blob download via window.open needs the page to STAY ALIVE until
             // WebKit has committed it; the common popover pattern closes the page in
             // the callback. ~350ms is enough for WebKit to take over the blob.
             return wentViaBlob ? 350 : 0;
           };
           var settled = hostDownload(url, fname, opts.conflictAction).then(function (saved) {
-            if (saved) { complete(saved); return 0; }
-            return legacy();
+            if (!saved) return legacy();
+            item.filename = saved.path || saved.filename || item.filename;
+            item.fileSize = item.totalBytes = item.bytesReceived = saved.size || 0;
+            item.mime = saved.mime || "";
+            return 0;
           });
-          var finish = settled.then(function (delay) {
-            return new Promise(function (res) { setTimeout(function () { res(id); }, delay); });
+          // The id only goes out once the bytes are safe, because a popup closes itself
+          // in the callback. Chrome hands it out when the download starts and reports the
+          // end later, so callers take the id, store it, and then listen for "complete":
+          // leave them a moment to do that before the event.
+          var started = settled.then(function (delay) {
+            return new Promise(function (res) {
+              setTimeout(function () { res(id); setTimeout(complete, 50); }, delay);
+            });
           });
-          if (typeof cb === "function") { finish.then(function () { try { cb(id); } catch (e) {} }); return; }
-          return finish;
+          if (typeof cb === "function") { started.then(function () { try { cb(id); } catch (e) {} }); return; }
+          return started;
         },
         search: function (q, cb) {
           var out = items.filter(function (it) { return matchItem(it, q); }).map(shallow);
