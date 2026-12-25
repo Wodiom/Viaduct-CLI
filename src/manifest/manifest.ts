@@ -16,6 +16,9 @@ export function parseJsonc<T = unknown>(text: string): T {
   // on the first char. BOMs are common in Windows-edited manifests / messages.json,
   // and Chrome's own loader tolerates them — match that.
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  // Nearly every file is plain JSON, and an ad blocker ships tens of MB of rulesets:
+  // scanning those character by character took most of a conversion.
+  try { return JSON.parse(text) as T; } catch { /* comments or trailing commas, or an error the scan reports */ }
   let out = "";
   let inString = false;
   let escaped = false;
