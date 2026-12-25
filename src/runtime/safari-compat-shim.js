@@ -8250,6 +8250,9 @@ var __C2S_DEBUG__ = false;
         try { s = senderWithFixedUrl(s, canonicalOrigin(probe.runtime)) || s; } catch (e) {}
         return s;
       }
+      function lastErrorText() {
+        try { var e = probe.runtime.lastError; return e ? String(e.message || e) : ""; } catch (x) { return ""; }
+      }
       function rm(k) { try { store.local.remove(k); } catch (e) {} }
       // Orphaned mailbox records: when a popover/panel closes mid-request the sender's
       // finish() never runs, so its __c2sMbxReq: key is never removed. These accumulate
@@ -8317,7 +8320,8 @@ var __C2S_DEBUG__ = false;
           if (responded) return; responded = true;
           if (beat) { clearInterval(beat); beat = null; }
           var o = {}; o[RSP + rec.id] = { from: SELF, has: resp !== undefined, resp: resp, t: Date.now() };
-          try { store.local.set(o); } catch (e) {}
+          // An answer storage has no room for can't be sent; at least end the wait.
+          try { store.local.set(o, function () { if (lastErrorText()) conclude(rec, true); }); } catch (e) { conclude(rec, true); }
         };
         // A promise counts as an answer only once it has a value. An `async` listener that
         // returns early for somebody else's message resolves undefined, which Chrome
@@ -8491,6 +8495,18 @@ var __C2S_DEBUG__ = false;
             var nv = ch[rspKey] && ch[rspKey].newValue; if (nv) accept(nv);
           });
           try { store.onChanged.addListener(onCh); } catch (e) {}
+          // The mailbox can't hold every message: storage.local has a quota.
+          function goNative() {
+            if (done) return;
+            try {
+              var r = nativeSend(msg, function (v) {
+                var err = lastErrorText();
+                if (err) reject(new Error(err));
+                finish(v);
+              });
+              if (r && typeof r.then === "function") r.then(finish, function (e) { reject(e); finish(); });
+            } catch (e) { reject(e); finish(); }
+          }
           function poll() {
             if (done) return;
             if (Date.now() > deadline) { giveUp(); return; }
@@ -8519,7 +8535,7 @@ var __C2S_DEBUG__ = false;
             try { store.local.set(ko); } catch (e) {}
           }
           var o = {}; o[reqKey] = req; o[BELL] = Date.now();
-          try { store.local.set(o, function () { poll(); if (!reported) review(otherViewOpen() ? VIEW_MS : LONE_MS); }); } catch (e) { finish(undefined); }
+          try { store.local.set(o, function () { if (lastErrorText()) { goNative(); return; } poll(); if (!reported) review(otherViewOpen() ? VIEW_MS : LONE_MS); }); } catch (e) { goNative(); }
         });
         if (cb) {
           p.then(function (v) { try { cb(v); } catch (e) {} }, function (err) {
