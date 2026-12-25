@@ -484,7 +484,14 @@ class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling, URLSessio
             req.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
         req.httpShouldHandleCookies = false
-        if let body = dict["body"] as? String { req.httpBody = body.data(using: .utf8) }
+        // Text arrives as is, bytes as base64. Never send the request without a body it had.
+        if let b64 = dict["bodyB64"] {
+            guard let s = b64 as? String, let data = Data(base64Encoded: s) else {
+                self.reply(context, ["error": "proxy: bad request body"])
+                return
+            }
+            req.httpBody = data
+        } else if let body = dict["body"] as? String { req.httpBody = body.data(using: .utf8) }
 
         let cfg = URLSessionConfiguration.default
         cfg.httpShouldSetCookies = false

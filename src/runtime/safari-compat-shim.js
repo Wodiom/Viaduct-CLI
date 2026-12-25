@@ -9047,11 +9047,50 @@ var __C2S_DEBUG__ = false;
         } catch (e) { finish(null); }
       });
     }
+    // Hold on to a request's body for a possible retry, before the first fetch consumes
+    // it. Returns a function that reads it: a promise for { body } when it is text, or
+    // { bodyB64, type } for bytes, which JSON can't carry as they are. The promise
+    // rejects when the body can't be read a second time (a stream), so the caller gets
+    // the original failure instead of a request sent without its body.
+    function holdBody(input, init) {
+      var b = init && init.body, held = null, isRequest = false;
+      var unreadable = function () { return Promise.reject(new Error("request body can't be read again")); };
+      if (typeof b === "string") return function () { return Promise.resolve({ body: b }); };
+      try {
+        if (b == null) {
+          isRequest = !!(input && typeof input.clone === "function");
+          if (!isRequest) return function () { return Promise.resolve({ body: null }); };
+          held = input.clone();
+        } else if (typeof URLSearchParams !== "undefined" && b instanceof URLSearchParams) {
+          var form = b.toString();
+          return function () { return Promise.resolve({ body: form }); };
+        } else if (typeof b.getReader === "function") {
+          return unreadable;
+        } else {
+          held = new Response(b);
+        }
+      } catch (e) { return unreadable; }
+      return function () {
+        return held.arrayBuffer().then(function (buf) {
+          if (!buf.byteLength) return { body: null };
+          // A Request doesn't say whether it was given text or bytes.
+          if (isRequest) { try { return { body: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf) }; } catch (e) {} }
+          var bytes = new Uint8Array(buf), bin = "";
+          for (var i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+          return { bodyB64: btoa(bin), type: held.headers.get("content-type") || "" };
+        });
+      };
+    }
     // Resolve to a real Response built from the host's reply, or reject so the
     // caller sees a normal failure. Body is base64 to survive JSON transport.
-    function proxyFetch(url, method, headers, body) {
+    function proxyFetch(url, method, headers, payload) {
       return gatherCookieHeader(url).then(function (cookie) {
-      var msg = { __c2sProxy: true, url: url, method: method || "GET", headers: headers || {}, body: body || null, cookie: cookie || "" };
+      var msg = { __c2sProxy: true, url: url, method: method || "GET", headers: headers || {}, body: payload.body || null, cookie: cookie || "" };
+      if (payload.bodyB64) {
+        msg.bodyB64 = payload.bodyB64;
+        // The browser derives this one from the body (a FormData boundary, a Blob's type).
+        if (payload.type && !msg.headers["content-type"]) msg.headers["content-type"] = payload.type;
+      }
       return sendToHost(msg).then(function (r) {
         if (!r || r.error) throw new Error((r && r.error) || "native host: empty reply");
         var bytes = null;
@@ -9136,22 +9175,16 @@ var __C2S_DEBUG__ = false;
           }
         } catch (e) {}
         var willProxy = shouldProxy(url);
-        // A Request's body is disturbed synchronously by the first fetch, so clone it
+        // A Request's body is disturbed synchronously by the first fetch, so hold it
         // BEFORE calling _fetch — a clone taken afterward throws "body already used".
-        var bodyClone = null;
-        if (willProxy && typeof input !== "string" && input && typeof input.clone === "function" && !(init && "body" in init)) {
-          try { bodyClone = input.clone(); } catch (e) {}
-        }
+        var readBody = willProxy ? holdBody(input, init) : null;
         var self_ = this;
         var attempt = _fetch.call(self_, input, init);
         dbg("[c2s] fetch", url, "proxyEnabled=" + proxyEnabled, "willProxy=" + willProxy, "ctx=" + (isBackground ? "bg" : "page"));
         if (!willProxy) return attempt;
         // Capture request shape once for a possible proxy retry. Headers and body can
         // live on EITHER the init bag OR a Request input — read both, init winning per
-        // the fetch spec. A Request's body (and a non-string init.body) is only
-        // recoverable by reading it async; the first fetch already consumed `input`'s
-        // body, so clone it BEFORE that read. We resolve the body to a string promise
-        // so a 401/403 proxy retry resends the real payload instead of dropping it.
+        // the fetch spec.
         var reqMethod = (init && init.method) || (typeof input !== "string" && input && input.method) || "GET";
         var reqHeaders = headersToObj(
           (init && init.headers) ? new Headers(init.headers)
@@ -9159,23 +9192,12 @@ var __C2S_DEBUG__ = false;
             : null
         );
         if (fwdHeaders) for (var fh in fwdHeaders) reqHeaders[fh] = fwdHeaders[fh];
-        var reqBodyP = (function () {
-          try {
-            if (init && typeof init.body === "string") return Promise.resolve(init.body);
-            if (init && init.body && typeof init.body.toString === "function" && (typeof URLSearchParams !== "undefined" && init.body instanceof URLSearchParams)) return Promise.resolve(init.body.toString());
-            // Read the clone captured before the first fetch (see above).
-            if (bodyClone) return bodyClone.text().catch(function () { return null; });
-          } catch (e) {}
-          return Promise.resolve(null);
-        })();
         var viaProxy = function () {
           dbg("[c2s] PROXY retry ->", url);
-          return reqBodyP.then(function (reqBody) {
-          return proxyFetch(url, reqMethod, reqHeaders, reqBody).then(
+          return readBody().then(function (payload) { return proxyFetch(url, reqMethod, reqHeaders, payload); }).then(
             function (r) { dbg("[c2s] PROXY result", url, "status=" + r.status); return r; },
             function (err) { dbg("[c2s] PROXY failed", url, String((err && err.message) || err)); throw err; }
           );
-          });
         };
         // A blocked cross-origin request surfaces as a rejected fetch (TypeError),
         // which is the real "Origin rejected" signal. A 401/403 is ALSO retried
