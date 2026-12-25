@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { Manifest } from "../types.js";
 import { backgroundScriptPaths } from "./background-files.js";
-import { matchBalancedParen, matchesInCode, memberChainStart, walkCode } from "./js-source.js";
+import { matchBalancedParen, matchesInCode, memberChainStart, stripComments, walkCode } from "./js-source.js";
 
 /**
  * What an extension's background does with its toolbar button, read from the staged
@@ -17,7 +17,7 @@ export interface ActionClick {
    * (TWP sets popup/popup.html and its onClicked is a no-op by default).
    */
   codeDriven: boolean;
-  /** The message the listener sends to the tab, as JSON, when that can be read off the source. */
+  /** The message the listener sends to the tab, as JSON, when a click does that and nothing else. */
   message: string | null;
   /** The page the background shows with chrome.sidePanel.open(), when it names one. */
   sidePanelPage: string | null;
@@ -322,44 +322,93 @@ function readLiteral(src: string, at: number): { value: unknown; end: number } |
 }
 
 /**
- * Extract the message the background's action.onClicked handler sends to the tab via
+ * The message the background's action.onClicked handler sends to the tab via
  * tabs.sendMessage. That message (e.g. {type:"TOGGLE_SHELL"}) is what actually toggles
  * the in-page UI, so an in-page hotkey can replay it to the content-script listeners the
  * shim captured — no toolbar, no popover. Returns the message as JSON source, or null
- * when it can't be determined statically: no sendMessage inside the handler, or a
- * message that reads anything of the handler's own scope (`{type:o.TOGGLE}`,
- * `{tabId:e.id}`, the norm in minified code). Pasted into the hotkey script, such a
- * message throws a ReferenceError the listener loop swallows, and the hotkey is dead;
- * null lets the click bridge replay the real listener instead.
+ * when sending it isn't all a click does, since the hotkey would drop the rest: an
+ * injected script, a second message, a choice between two. Null lets the click bridge
+ * replay the real listener instead.
  */
 function clickMessage(clicks: Array<ClickRegistrations & { src: string }>): string | null {
-  for (const { src, opens } of clicks) {
-    // The handler is the argument list of the first action.onClicked.addListener call.
-    const open = opens[0];
-    if (open === undefined) continue;
-    const close = matchBalancedParen(src, open);
-    if (close < 0) continue;
-    const handler = src.slice(open, close);
-    // tabs.sendMessage(tabId, message): runtime.sendMessage goes to the extension's own
-    // pages, never the tab's content scripts.
-    const call = /(?<!runtime\s*\.\s*)\bsendMessage\s*\(/.exec(handler);
-    if (!call) continue;
-    const callOpen = call.index + call[0].length - 1;
-    // Skip the first argument (the tab id) to its top-level comma.
-    let depth = 0;
-    const comma = walkCode(handler, callOpen, (c) => {
-      if (c === "(" || c === "[" || c === "{") depth++;
-      else if (c === ")" || c === "]" || c === "}") return --depth === 0;
-      return c === "," && depth === 1;
-    });
-    if (comma < 0 || handler[comma] !== ",") continue;
-    const lit = readLiteral(handler, comma + 1);
-    if (!lit || typeof lit.value !== "object" || lit.value === null || Array.isArray(lit.value)) continue;
-    // The literal must be the whole argument, not the start of `{…}.x` or `{…}||y`.
-    const after = /^\s*([,)])/.exec(handler.slice(lit.end));
-    if (!after) continue;
-    return JSON.stringify(lit.value);
+  const messages = new Set<string | null>();
+  for (const { src, opens, indirect } of clicks) {
+    if (indirect) return null;
+    for (const open of opens) {
+      const close = matchBalancedParen(src, open);
+      messages.add(close < 0 ? null : onlyMessageSent(stripComments(src.slice(open + 1, close - 1)).trim()));
+    }
   }
-  return null;
+  // Cross-version code can register the same handler twice, once per namespace.
+  const [message = null] = messages;
+  return messages.size === 1 ? message : null;
 }
 
+const HANDLER_HEAD_RE = /^(?:async\s+)?(?:function\s*[\w$]*\s*\(([^()]*)\)\s*\{|(?:\(([^()]*)\)|([\w$]+))\s*=>\s*(\{)?)/;
+
+/** The literal message a handler sends, when sending it is the handler's whole body. */
+function onlyMessageSent(handler: string): string | null {
+  const head = HANDLER_HEAD_RE.exec(handler);
+  if (!head) return null;
+  let body = handler.slice(head[0].length).replace(/,\s*$/, "").trimEnd();
+  if (head[4] || head[1] !== undefined) {
+    if (!body.endsWith("}")) return null;
+    body = body.slice(0, -1);
+  }
+  // tabs.sendMessage(tabId, message): runtime.sendMessage goes to the extension's own
+  // pages, never the tab's content scripts.
+  const call = /(?<!runtime\s*\.\s*)\bsendMessage\s*\(/.exec(body);
+  if (!call) return null;
+  const start = memberChainStart(body, call.index);
+  const callOpen = call.index + call[0].length - 1;
+  const callEnd = matchBalancedParen(body, callOpen);
+  if (start === null || callEnd < 0) return null;
+  // The tab, or its id when the handler takes that out of it: `t`, `{id}`, `{id: t}`.
+  const param = (head[1] ?? head[2] ?? head[3] ?? "").trim();
+  const id = /^[\w$]+$/.test(param) ? param : /[{,]\s*id\s*(?::\s*([\w$]+)\s*)?[,}]/.exec(param)?.[1] ?? "id";
+  if (!onlyChecksTab(body.slice(0, start), id)) return null;
+  // Skip the first argument (the tab id) to its top-level comma.
+  let depth = 0;
+  const comma = walkCode(body, callOpen, (c) => {
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" || c === "]" || c === "}") return --depth === 0;
+    return c === "," && depth === 1;
+  });
+  if (comma < 0 || body[comma] !== ",") return null;
+  // A message that reads anything of the handler's own scope (`{type:o.TOGGLE}`,
+  // `{tabId:e.id}`, the norm in minified code) can't be replayed from a page.
+  const lit = readLiteral(body, comma + 1);
+  if (!lit || typeof lit.value !== "object" || lit.value === null || Array.isArray(lit.value)) return null;
+  // The literal must be the whole argument, not the start of `{…}.x` or `{…}||y`.
+  const after = /^\s*[,)]/.exec(body.slice(lit.end));
+  if (!after) return null;
+  if (!doesNothing(body.slice(lit.end, callEnd - 1)) || !doesNothing(body.slice(callEnd))) return null;
+  return JSON.stringify(lit.value);
+}
+
+/** Is this, the code before the call, no more than a check that there is a tab to send to? */
+function onlyChecksTab(code: string, tab: string): boolean {
+  const t = `${escapeName(tab)}(?:\\??\\.id)?`;
+  const has = `${t}(?:\\s*&&\\s*${t})*`;
+  const lacks = `!\\s*${t}(?:\\s*\\|\\|\\s*!\\s*${t})*`;
+  return new RegExp(
+    `^\\s*(?:if\\s*\\(\\s*${lacks}\\s*\\)\\s*(?:return\\s*;?|\\{\\s*return\\s*;?\\s*\\})\\s*)*` +
+      `(?:try\\s*\\{\\s*)?(?:if\\s*\\(\\s*${has}\\s*\\)\\s*\\{?\\s*|${has}\\s*&&\\s*)?(?:(?:return|await|void)\\s+)*$`,
+  ).test(code);
+}
+
+/**
+ * Is this, the code around the message, inert: closing brackets, a callback or
+ * `.catch(…)` that at most logs or reads lastError? Anything that still calls or
+ * assigns after those are taken out does something the hotkey would leave out, as does
+ * a handler passed by name (`.catch(injectFirst)`).
+ */
+function doesNothing(code: string): boolean {
+  const left = code
+    .replace(/\bconsole\s*\.\s*\w+\s*\([^()]*\)/g, "")
+    .replace(/\bif\s*\(\s*!?\s*(?:chrome|browser)\s*\.\s*runtime\s*\??\.\s*lastError\s*\)/g, "")
+    .replace(/(?:\basync\s+)?(?:\bfunction\s*[\w$]*\s*\([^()]*\)|(?:\([^()]*\)|[\w$]+)\s*=>)/g, "{}")
+    .replace(/\bcatch\s*(?:\(\s*[\w$]*\s*\)\s*)?(?=\{)/g, "")
+    .replace(/\.\s*catch\s*\(\s*(?=\{)/g, "");
+  return !/[(=]|(?:^|,)\s*[\w$.]+\s*$/.test(left);
+}
