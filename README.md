@@ -50,7 +50,7 @@ To see what Safari will object to before you convert anything, use `--analyze`:
 
 ```
 $ viaduct dark-reader.zip --analyze
-› viaduct 3.2.0
+› viaduct 3.2.1
 › Dark Reader (MV3)
 
 WARN (5)
