@@ -9,7 +9,7 @@ import { shimSource } from "../dist/runtime/shim.js";
 // scraper window closes, so the side panel got "Background page client missing
 // response" half a minute into every scrape.
 
-const REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:";
+const REQ = "__c2sMbxReq:", ACK = "__c2sMbxAck:";
 
 // One clock for both realms so the 30 s deadline can pass without waiting for it.
 function fakeClock() {
@@ -114,7 +114,7 @@ test("a receiver that stops answering still times out", async () => {
   const req = Object.keys(stored).find((k) => k.startsWith(REQ));
   assert.ok(req, "the request was written");
   // A receiver said it would answer, then went away without another heartbeat.
-  stored[RSP + req.slice(REQ.length)] = { from: "gone", pending: true, t: clk.now() };
+  stored[ACK + req.slice(REQ.length) + ":bg"] = { from: "gone", bg: true, pending: true, heard: true, t: clk.now() };
   await clk.advance(25_000);
   assert.equal(got, "unset");
   await clk.advance(20_000);

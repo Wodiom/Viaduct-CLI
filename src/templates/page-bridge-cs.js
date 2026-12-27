@@ -56,9 +56,10 @@
   // The shim's storage mailbox, verbatim: the background mirrors any
   // __c2sMbxReq:<id> record into its own onMessage listeners (via storage.onChanged, a
   // ~200ms doorbell poll on __c2sMbxBell, and a scan on wake) and writes the answer to
-  // __c2sMbxRsp:<id>. Speaking that protocol from here reaches the polyfill's listener
-  // without depending on Safari delivering a message at all.
-  var REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:", BELL = "__c2sMbxBell";
+  // __c2sMbxRsp:<id>, or that it is still working on one to __c2sMbxAck:<id>:bg. Speaking
+  // that protocol from here reaches the polyfill's listener without depending on Safari
+  // delivering a message at all.
+  var REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:", ACK = "__c2sMbxAck:", BELL = "__c2sMbxBell";
   var store = null;
   try { store = (api.storage && api.storage.local && api.storage.onChanged) ? api.storage : null; } catch (e) { store = null; }
 
@@ -121,11 +122,12 @@
     // Storage carries no notion of the sender's tab, so this transport is never "gone".
     if (!store) return Promise.resolve({ value: undefined, gone: false });
     return new Promise(function (resolve) {
-      var id = uid(), reqKey = REQ + id, rspKey = RSP + id;
+      var id = uid(), reqKey = REQ + id, rspKey = RSP + id, ackKey = ACK + id + ":bg";
       var done = false, pollT = null, deadline = Date.now() + timeoutMs;
       var onCh = function (ch, area) {
-        if (done || area !== "local" || !ch || !ch[rspKey]) return;
-        accept(ch[rspKey].newValue);
+        if (done || area !== "local" || !ch) return;
+        if (ch[ackKey]) working(ch[ackKey].newValue);
+        if (ch[rspKey]) answered(ch[rspKey].newValue);
       };
       // The compat shim strips its own __c2s… keys from the storage changes extension
       // listeners see; this flag tells it the listener is part of the mailbox protocol.
@@ -134,27 +136,23 @@
         if (done) return; done = true;
         clearTimeout(pollT);
         try { store.onChanged.removeListener(onCh); } catch (e) {}
-        try { store.local.remove([rspKey, reqKey]); } catch (e) {}
+        try { store.local.remove([rspKey, ackKey, reqKey]); } catch (e) {}
         resolve({ value: v, gone: false });
       }
       // A pending record says the background is still working on the answer (an OAuth code
       // exchange takes seconds) and repeats while it is, as long as the request shows
-      // somebody waiting. Same protocol as the shim's own sender. True once it's final.
+      // somebody waiting. Same protocol as the shim's own sender.
       var touched = Date.now();
-      function accept(nv) {
-        if (nv && nv.pending) {
-          var now = Date.now();
-          deadline = Math.max(deadline, (nv.t || now) + PENDING_MS);
-          if (now - touched > PENDING_MS / 3) {
-            touched = now;
-            var alive = {}; alive[reqKey] = req; req.alive = now;
-            try { store.local.set(alive); } catch (e) {}
-          }
-          return false;
-        }
-        finish(nv && nv.has ? nv.resp : undefined);
-        return true;
+      function working(st) {
+        if (!st || !st.pending) return;
+        var now = Date.now();
+        deadline = Math.max(deadline, (st.t || now) + PENDING_MS);
+        if (now - touched <= PENDING_MS / 3) return;
+        touched = now;
+        var alive = {}; alive[reqKey] = req; req.alive = now;
+        try { store.local.set(alive); } catch (e) {}
       }
+      function answered(nv) { finish(nv && nv.has ? nv.resp : undefined); }
       // Safari's cross-context storage.onChanged is unreliable in both directions, but
       // storage.local.get always reads the committed value — so poll, and keep
       // onChanged as a best-effort fast path (same rule as the shim's own sender).
@@ -162,10 +160,10 @@
         if (done) return;
         if (Date.now() > deadline) { finish(undefined); return; }
         try {
-          store.local.get([rspKey], function (res) {
+          store.local.get([rspKey, ackKey], function (res) {
             if (done) return;
-            var nv = res && res[rspKey];
-            if (nv && accept(nv)) return;
+            if (res && res[rspKey]) { answered(res[rspKey]); return; }
+            working(res && res[ackKey]);
             pollT = setTimeout(poll, 120);
           });
         } catch (e) { pollT = setTimeout(poll, 120); }

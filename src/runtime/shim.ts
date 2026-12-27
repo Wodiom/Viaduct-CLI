@@ -135,6 +135,9 @@ export interface ShimConfig {
    *  they are absent (`mode=window`). Same slot the shim uses for `?tabId=`, applied
    *  synchronously before the page's scripts run. Empty/omitted → nothing written. */
   panelQuery?: string;
+  /** The storage.session key in which the extension itself lists the windows its side
+   *  panel is open in (openPanelKey). The panel page writes it on opening. */
+  openPanelKey?: string;
   /** The source background service worker handles `fetch` events. A page with a
    *  controller expects its requests to reach that handler, which a converted
    *  background page cannot serve, so the navigator.serviceWorker emulation then
@@ -169,6 +172,17 @@ export function scuttlesGlobals(dir: string): boolean {
   return false;
 }
 
+/**
+ * The storage.session key a bundle keeps its open side panels under, or "" when it has
+ * none. ChatGPT fills this list from sidePanel.onOpened and refuses to start until the
+ * panel's window is on it; Safari has no such event, and the shim's can come before the
+ * bundle listens for it.
+ */
+export function openPanelKey(dir: string): string {
+  const key = "codexSidePanelOpenWindowIds";
+  return walkScripts(dir).some((file) => readFileSync(file).includes(key)) ? key : "";
+}
+
 export function shimSource(config: ShimConfig = {}): string {
   // The proxy allowlist + spoofed origin are injected as a JSON literal so the
   // shim needs no string interpolation of untrusted data into code. The runtime
@@ -184,6 +198,7 @@ export function shimSource(config: ShimConfig = {}): string {
     hosts: config.proxyHosts || [],
     cdp: config.cdp !== false,
     panelQuery: config.panelQuery || "",
+    openPanelKey: config.openPanelKey || "",
     swFetch: config.backgroundHandlesFetch === true,
     dnrStatic: config.staticHeaderRules || [],
     scuttled: config.scuttlesGlobals === true,
