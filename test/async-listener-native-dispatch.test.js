@@ -58,3 +58,19 @@ test("a removed listener is not waited for", async () => {
   bg.chrome.runtime.onMessage.removeListener(gone);
   assert.deepEqual(await deliver(bg, {}), { state: "replied", value: undefined });
 });
+
+test("a listener that replaced another starts with a clean slate", async () => {
+  const bg = bgPage(), old = async () => {};
+  add(bg, old);
+  assert.deepEqual(await deliver(bg, {}), { state: "replied", value: undefined });
+  bg.chrome.runtime.onMessage.removeListener(old);
+  add(bg, async () => {});
+  assert.deepEqual(await deliver(bg, {}), { state: "replied", value: undefined });
+  // One that claimed the last message does not hold this one open.
+  const claims = bgPage(), always = () => true;
+  add(claims, always);
+  await deliver(claims, {}, 0);
+  claims.chrome.runtime.onMessage.removeListener(always);
+  add(claims, async () => {});
+  assert.deepEqual(await deliver(claims, {}), { state: "replied", value: undefined });
+});
