@@ -134,12 +134,12 @@ test("another page of the extension applies and lists the rules the background r
 });
 
 test("an update made before the stored rules were read is applied on top of them", async () => {
-  const ext = extension({ __c2sDnrHeaderRules: { 1: header(1, "x-a", "old"), 2: header(2, "x-b") } });
+  const ext = extension({ __c2sDnrDynamicHeaderRules: { 1: header(1, "x-a", "old"), 2: header(2, "x-b") } });
   const { dnr, sent } = boot(ext);
   dnr.updateDynamicRules({ removeRuleIds: [2], addRules: [header(1, "x-a", "new")] });
   assert.deepEqual(ids(await dnr.getDynamicRules()), [1]);
   assert.deepEqual(await sent(), { "x-a": "new" });
-  assert.deepEqual(Object.keys(ext.store.__c2sDnrHeaderRules), ["1"]);
+  assert.deepEqual(Object.keys(ext.store.__c2sDnrDynamicHeaderRules), ["1"]);
 });
 
 test("session rules survive a background restart, not a browser session long gone", async () => {
@@ -151,4 +151,39 @@ test("session rules survive a background restart, not a browser session long gon
   const old = boot(stored(13 * hour));
   await settle();
   assert.deepEqual(await old.sent(), {});
+});
+
+// viaduct 3.2.0 kept the rules of both rulesets in one map, `__c2sDnrHeaderRules`, and
+// nothing in it says where a rule came from.
+const from320 = () => extension({ __c2sDnrHeaderRules: { 1: header(1, "x-token"), 2: header(2, "x-dyn") } });
+
+test("a rule stored by 3.2.0 goes when either ruleset removes or replaces it", async () => {
+  const ext = from320();
+  const { dnr, sent } = boot(ext);
+  await settle();
+  assert.deepEqual(await sent(), { "x-dyn": "1", "x-token": "1" }, "both keep applying after the upgrade");
+  await dnr.updateSessionRules({ removeRuleIds: [1] });
+  assert.deepEqual(await sent(), { "x-dyn": "1" });
+  await dnr.updateSessionRules({ addRules: [header(2, "x-ses")] });
+  assert.deepEqual(await sent(), { "x-ses": "1" });
+  const next = boot(ext);
+  await settle();
+  assert.deepEqual(await next.sent(), { "x-ses": "1" }, "and stays gone");
+});
+
+test("a removal made while the page starts reaches a rule stored by 3.2.0", async () => {
+  const { dnr, sent } = boot(from320());
+  dnr.updateSessionRules({ removeRuleIds: [1], addRules: [header(1, "x-token", "new")] });
+  await settle();
+  assert.deepEqual(await sent(), { "x-dyn": "1", "x-token": "new" });
+  await dnr.updateSessionRules({ removeRuleIds: [1] });
+  assert.deepEqual(await sent(), { "x-dyn": "1" });
+});
+
+test("a rule stored by 3.2.0 is listed as dynamic, so clearing the list clears it", async () => {
+  const { dnr, sent } = boot(from320());
+  assert.deepEqual(ids(await dnr.getDynamicRules()), [1, 2]);
+  assert.deepEqual(ids(await dnr.getSessionRules()), []);
+  await dnr.updateDynamicRules({ removeRuleIds: [1, 2] });
+  assert.deepEqual(await sent(), {});
 });

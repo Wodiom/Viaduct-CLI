@@ -7893,12 +7893,16 @@ var __C2S_DEBUG__ = false;
   // stay unmodified. The registry is mirrored into storage.local because the
   // background registers the rules and a panel makes the calls: Safari gives every
   // context its own storage.session, so session rules can't live there. Dynamic and
-  // session rules are kept apart, since an id is scoped to its ruleset.
-  var dnrHeaderRules = { dynamic: Object.create(null), session: Object.create(null) }; // id -> rule
-  var DNR_HDR_KEY = { dynamic: "__c2sDnrHeaderRules", session: "__c2sDnrSessionHeaderRules" };
+  // session rules are kept apart, since an id is scoped to its ruleset. viaduct 3.2.0 and
+  // older stored both in one map, with nothing to say which rule came from which call.
+  // Those stay in `either`: they apply and are listed as dynamic rules, which outlive the
+  // browser session, and a call to either ruleset that names one's id takes it out.
+  var DNR_HDR_STORES = ["either", "dynamic", "session"];
+  var dnrHeaderRules = { either: Object.create(null), dynamic: Object.create(null), session: Object.create(null) }; // id -> rule
+  var DNR_HDR_KEY = { either: "__c2sDnrHeaderRules", dynamic: "__c2sDnrDynamicHeaderRules", session: "__c2sDnrSessionHeaderRules" };
   // Updates made before the stored rules were read, replayed on top of them. null once read.
-  var dnrHdrEarly = { dynamic: [], session: [] };
-  var dnrHdrLoaded = { dynamic: Promise.resolve(), session: Promise.resolve() };
+  var dnrHdrEarly = { either: [], dynamic: [], session: [] };
+  var dnrHdrLoaded = { either: Promise.resolve(), dynamic: Promise.resolve(), session: Promise.resolve() };
   // Safari gives no browser-start signal (see the storage.session mirror), so session
   // rules left behind by an earlier browser session go when no background has run for
   // this long.
@@ -8074,7 +8078,7 @@ var __C2S_DEBUG__ = false;
       for (var sj = 0; sj < srs.rules.length; sj++) { if (off.indexOf(srs.rules[sj].id) < 0 && dnrRuleMatchesOwnRequest(srs.rules[sj], url, method)) rules.push(srs.rules[sj]); }
     }
     // Session after dynamic, so at equal priority the session rule wins.
-    ["dynamic", "session"].forEach(function (store) {
+    DNR_HDR_STORES.forEach(function (store) {
       var map = dnrHeaderRules[store];
       for (var id in map) { if (dnrRuleMatchesOwnRequest(map[id], url, method)) rules.push(map[id]); }
     });
@@ -8115,7 +8119,7 @@ var __C2S_DEBUG__ = false;
   function dnrSaveHeaderRules(store) {
     try {
       if (!api.storage || !api.storage.local) return;
-      var obj = {}; obj[DNR_HDR_KEY[store]] = store === "session" ? { t: Date.now(), rules: dnrHeaderRules.session } : dnrHeaderRules.dynamic;
+      var obj = {}; obj[DNR_HDR_KEY[store]] = store === "session" ? { t: Date.now(), rules: dnrHeaderRules.session } : dnrHeaderRules[store];
       var p = api.storage.local.set(obj, function () { try { void (api.runtime && api.runtime.lastError); } catch (e) {} });
       if (p && typeof p.catch === "function") p.catch(function () {});
     } catch (e) {}
@@ -8125,16 +8129,23 @@ var __C2S_DEBUG__ = false;
     var early = dnrHdrEarly[store];
     if (early) early.push(opts);
     if (dnrUpdateHeaderMap(dnrHeaderRules[store], opts) && !early) dnrSaveHeaderRules(store);
+    if (store === "either") return;
+    var added = Array.isArray(opts.addRules) ? opts.addRules.map(function (r) { return r && r.id; }) : [];
+    dnrNoteHeaderRules("either", { removeRuleIds: added.concat(opts.removeRuleIds || []) });
   }
   // The header rules of one ruleset, in the shape getDynamicRules/getSessionRules return.
   function dnrKeptHeaderRules(store) {
-    return dnrHdrLoaded[store].then(function () {
-      var map = dnrHeaderRules[store], out = [];
-      for (var id in map) out.push(JSON.parse(JSON.stringify(map[id])));
+    var stores = store === "dynamic" ? ["either", "dynamic"] : [store];
+    return Promise.all(stores.map(function (s) { return dnrHdrLoaded[s]; })).then(function () {
+      var out = [];
+      stores.forEach(function (s) {
+        var map = dnrHeaderRules[s];
+        for (var id in map) out.push(JSON.parse(JSON.stringify(map[id])));
+      });
       return out;
     });
   }
-  ["dynamic", "session"].forEach(function (store) {
+  DNR_HDR_STORES.forEach(function (store) {
     var key = DNR_HDR_KEY[store];
     var take = function (stored) {
       var rules = store === "session" ? stored && stored.rules : stored, map = Object.create(null);
