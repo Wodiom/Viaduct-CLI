@@ -24,7 +24,7 @@ const read = (f) => readFileSync(join(TEMPLATE_DIR, f), "utf8");
 const plain = (v) => JSON.parse(JSON.stringify(v ?? null));
 const tick = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:", BELL = "__c2sMbxBell";
+const REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:", ACK = "__c2sMbxAck:", BELL = "__c2sMbxBell";
 
 /**
  * Isolated-world realm running page-bridge-cs.js against a scripted `chrome`.
@@ -80,7 +80,7 @@ function relayRealm({ nativeAnswersFrom = 1, storage = false, backgroundAnswers 
             if (!backgroundAnswers) continue;
             const wait = rec.msg.__bridgePing ? 0 : payloadTakesMs;
             // A listener that returned true: the shim says an answer is on its way.
-            if (wait) mailbox.data[RSP + rec.id] = { from: "bg", pending: true, t: Date.now() };
+            if (wait) mailbox.data[ACK + rec.id + ":bg"] = { from: "bg", pending: true, t: Date.now() };
             setTimeout(() => {
               const resp = answer(rec.msg);
               mailbox.data[RSP + rec.id] = { from: "bg", has: resp !== undefined, resp, t: Date.now() };

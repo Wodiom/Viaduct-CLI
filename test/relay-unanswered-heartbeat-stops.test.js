@@ -10,7 +10,7 @@ import { shimSource } from "../dist/runtime/shim.js";
 // writing storage.local in the background forever, recreating a reply record that the
 // sweep could then never remove. It now lasts only while the sender is still waiting.
 
-const REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:";
+const REQ = "__c2sMbxReq:", ACK = "__c2sMbxAck:";
 
 function fakeClock() {
   let now = 1_800_000_000_000, seq = 0;
@@ -89,12 +89,12 @@ test("a claimed but never answered message stops its heartbeat once the sender i
   });
   for (let n = 0; n < 3; n++) popup.chrome.runtime.sendMessage({ type: "unknown", n });
   await clk.advance(5_000);
-  assert.equal(Object.keys(stored).filter((k) => k.startsWith(RSP)).length, 3, "the background says the answers are coming");
+  assert.equal(Object.keys(stored).filter((k) => k.startsWith(ACK)).length, 3, "the background says the answers are coming");
 
   clk.close("/popup.html");
   await clk.advance(120_000);
-  assert.equal(Object.keys(stored).filter((k) => k.startsWith(REQ) || k.startsWith(RSP)).length, 0, "no mailbox records left behind");
-  const beats = () => writes.filter((w) => w.from === "/background.html" && w.keys.some((k) => k.startsWith(RSP))).length;
+  assert.equal(Object.keys(stored).filter((k) => k.startsWith(REQ) || k.startsWith(ACK)).length, 0, "no mailbox records left behind");
+  const beats = () => writes.filter((w) => w.from === "/background.html" && w.keys.some((k) => k.startsWith(ACK))).length;
   const before = beats();
   await clk.advance(120_000);
   assert.equal(beats(), before, "no more heartbeat writes");

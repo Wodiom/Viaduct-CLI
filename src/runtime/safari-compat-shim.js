@@ -1926,6 +1926,11 @@ var __C2S_DEBUG__ = false;
     for (var i = 0; i < c2sUnfilteredGets.length; i++) if (c2sUnfilteredGets[i][0] === area) return c2sUnfilteredGets[i][1].call(area, null, cb);
     return area.get(null, cb);
   }
+  // Every key in the area, the shim's own included. The callback may get nothing on an error.
+  function localKeys(area, cb) {
+    for (var i = 0; i < c2sUnfilteredGets.length; i++) if (c2sUnfilteredGets[i][0] === area && typeof c2sUnfilteredGets[i][2] === "function") return c2sUnfilteredGets[i][2].call(area, cb);
+    return localGetAll(area, function (all) { cb(Object.keys(all || {})); });
+  }
   // Returns the patched area, or null when there was nothing (more) to patch.
   function hideInternalKeysIn(stg, areaKey) {
     if (!stg[areaKey]) return null;
@@ -1974,7 +1979,7 @@ var __C2S_DEBUG__ = false;
       });
     };
     if (!installOverride(area, "get", wholeArea(nGet, function () { return ask(nGet, [null]).then(withoutInternalKeys); }))) return null;
-    c2sUnfilteredGets.push([area, nGet]);
+    c2sUnfilteredGets.push([area, nGet, nGetKeys]);
     if (typeof nGetKeys === "function") installOverride(area, "getKeys", wholeArea(nGetKeys, userKeys));
     if (typeof nBytes === "function") {
       installOverride(area, "getBytesInUse", wholeArea(nBytes, function () {
@@ -9239,6 +9244,8 @@ var __C2S_DEBUG__ = false;
       var bgLacksShim = c2sBackgroundLacksShim();
       var SELF = uid("ctx-");
       var REQ = "__c2sMbxReq:", RSP = "__c2sMbxRsp:", ACK = "__c2sMbxAck:", BELL = "__c2sMbxBell";
+      // What one context has to say about one message: its answer is coming, or none is.
+      function stateKey(id) { return ACK + id + ":" + (isBg ? "bg" : SELF); }
       var isBg = c2sIsBackgroundDoc(), bootedAt = Date.now(), BOOT_MS = 10000;
       // Whether some other context will always report on a message (see conclude): the
       // background does, once it is awake, unless the extension has none or it runs
@@ -9253,7 +9260,39 @@ var __C2S_DEBUG__ = false;
         var __org = (typeof __C2S_PROXY_CONFIG__ !== "undefined" && __C2S_PROXY_CONFIG__ && __C2S_PROXY_CONFIG__.origin) || "";
         CHROME_ID = String(__org).replace(/^chrome-extension:\/\//i, "").replace(/\/+$/, "");
       } catch (e) {}
-      var processed = {};
+      var processed = {}; // message id -> "run", "said" (wrote its stateKey) or "gone" (the sender is through)
+      // Which pages may still answer a message. A page busy in a listener can't say it is
+      // there, and one that never got the message looks just like it, so each page holds a
+      // Web Lock for as long as it may have a listener. Safari ends the hold with the page,
+      // whether that is a closed popover, a crash or a removed frame, and any extension
+      // page can list the holds, busy ones included (measured in WebKit). The background
+      // needs none: a sender always waits for its report (see awaitBg).
+      var PAGE = "__c2sMbxPage:", locks = null, holding = null;
+      try { locks = navigator.locks; } catch (e) {}
+      function hold() {
+        if (isBg || holding || !locks) return;
+        var mine = holding = { over: false, end: null };
+        try {
+          locks.request(PAGE + SELF, function () {
+            return new Promise(function (resolve) { mine.end = resolve; if (mine.over) resolve(); });
+          }).catch(function () {});
+        } catch (e) {}
+      }
+      function letGo() {
+        if (!holding) return;
+        holding.over = true;
+        if (holding.end) holding.end();
+        holding = null;
+      }
+      function listening() { return listeners.some(function (fn) { return !fn.__c2sInternal; }); }
+      function mayListen() { return listening() || Date.now() - bootedAt < BOOT_MS; }
+      hold();
+      setTimeout(function () { if (!mayListen()) letGo(); }, BOOT_MS);
+      try {
+        // Kept in the back/forward cache, a page loses the lock and hears nothing.
+        window.addEventListener("pagehide", letGo);
+        window.addEventListener("pageshow", function () { if (mayListen()) hold(); });
+      } catch (e) {}
       // The tab this page is open in, which Chrome reports as sender.tab. Reading it is
       // asynchronous and a send can't wait (a page may message and close itself in one
       // go), so it is read ahead: at boot, and again after each send from such a page.
@@ -9317,11 +9356,13 @@ var __C2S_DEBUG__ = false;
       // that answers (sync sendResponse, returned Promise, or `return true` + async
       // sendResponse) writes the response. A context whose listeners all return without
       // answering says so in a record of its own, never in the response record, so it
-      // can't race a real responder to an undefined reply.
-      function conclude(rec, heard) {
-        var o = {}; o[ACK + rec.id + (isBg ? ":bg" : ":pg")] = { from: SELF, bg: isBg, heard: heard, t: Date.now() };
+      // can't race a real responder to an undefined reply. So does one still working on it.
+      function say(rec, heard, pending) {
+        processed[rec.id] = "said";
+        var o = {}; o[stateKey(rec.id)] = { from: SELF, bg: isBg, pending: pending, heard: heard, t: Date.now() };
         try { store.local.set(o); } catch (e) {}
       }
+      function conclude(rec, heard) { if (processed[rec.id] !== "gone") say(rec, heard, false); }
       // Whether the message has somewhere to go. The listeners viaduct's own scripts
       // register at boot don't count for the extension's messages: handing those out
       // before the bundle's listener exists would use them up unheard.
@@ -9339,20 +9380,19 @@ var __C2S_DEBUG__ = false;
         // Leave the record alone while its sender still waits: a receiver answering it
         // keeps its heartbeat going only as long as the request is there.
         if (rec.t && Date.now() - rec.t > MBX_TTL) {
-          processed[rec.id] = true;
+          processed[rec.id] = "run";
           if (!(rec.alive && Date.now() - rec.alive <= MBX_TTL)) rm(REQ + rec.id);
           return;
         }
         // No listener registered yet (shim runs before the app's bg bundle): leave the
         // request in storage for a later scan once listeners exist.
-        // Once the page has had ample time to boot, there is none, and the sender is told.
+        // Once the page has had ample time to boot, there is none, and a sender waiting
+        // for this page is told.
         if (!hasReceiver(rec.msg)) {
-          if (Date.now() - bootedAt < BOOT_MS) return;
-          processed[rec.id] = true;
-          if (isBg || rec.bg) conclude(rec, false);
+          if (Date.now() - bootedAt >= BOOT_MS && (isBg || holding)) conclude(rec, false);
           return;
         }
-        processed[rec.id] = true;
+        processed[rec.id] = "run";
         var responded = false, beat = null;
         var sr = function (resp) {
           if (responded) return; responded = true;
@@ -9393,22 +9433,15 @@ var __C2S_DEBUG__ = false;
         // removes its request when it finishes and stops refreshing it when its page
         // goes away (the sweep then removes it), so a missing request ends the beat.
         if (willAnswer && !responded) {
-          // Never over an answer another context has already written.
-          var pend = function (r) {
-            var cur = r && r[RSP + rec.id];
-            if (responded || (cur && !cur.pending)) return;
-            var o = {}; o[RSP + rec.id] = { from: SELF, pending: true, t: Date.now() };
-            try { store.local.set(o); } catch (e) {}
-          };
-          try { store.local.get([RSP + rec.id], pend); } catch (e) {}
+          say(rec, true, true);
           beat = setInterval(function () {
             try {
-              store.local.get([REQ + rec.id, RSP + rec.id], function (r) {
+              store.local.get([REQ + rec.id], function (r) {
                 if (responded) return;
-                if (r && r[REQ + rec.id]) { pend(r); return; }
+                if (r && r[REQ + rec.id]) { say(rec, true, true); return; }
                 responded = true;
                 if (beat) { clearInterval(beat); beat = null; }
-                rm(RSP + rec.id);
+                rm(stateKey(rec.id));
               });
             } catch (e) {}
           }, MBX_TTL / 3);
@@ -9436,7 +9469,14 @@ var __C2S_DEBUG__ = false;
           for (var k in changes) {
             if (k.indexOf(REQ) !== 0) continue;
             var rec = changes[k] && changes[k].newValue;
-            if (!rec || !rec.id || rec.from === SELF) continue;
+            if (!rec) {
+              // The sender is through with it, so nobody will read what this page said.
+              var id = k.slice(REQ.length);
+              if (processed[id] === "said") rm(stateKey(id));
+              if (processed[id]) processed[id] = "gone";
+              continue;
+            }
+            if (!rec.id || rec.from === SELF) continue;
             dispatch(rec);
           }
         }));
@@ -9449,16 +9489,45 @@ var __C2S_DEBUG__ = false;
       // and the bg polls the BELL doorbell (below) to pick up requests within ~200ms.
       // onChanged stays wired as a best-effort fast path.
       //
-      // A storage event crosses contexts in a few milliseconds (measured in WebKit), so
-      // these silences are generous: after a context reported, with no report at all, and
-      // with no report while another extension page is known to be open and may be busy.
-      var QUIET_MS = 150, LONE_MS = 250, VIEW_MS = 1000;
-      function otherViewOpen() {
+      // A sender stops waiting only once every context that could answer has had the
+      // message and has nothing pending. Silence says nothing: a page busy for five
+      // seconds is as quiet as one that isn't there. Two lists tell them apart. The locks
+      // name the extension's own pages. A page framed in a website, or in a private window,
+      // has a lock list of its own, so there the message is handed over natively too: WebKit
+      // settles that send when every page with a listener has run it, a busy one when it is
+      // done (measured). QUIET_MS leaves time for what those pages wrote to land in storage;
+      // ALONE_MS is how long a message nobody has heard waits for a page still opening.
+      var QUIET_MS = 150, ALONE_MS = 1000, RECHECK_MS = 1000;
+      function rollCall(rec, cb) {
+        var pages = null, left = 2;
+        var one = function () { if (!--left) cb(pages); };
         try {
-          var v = probe.extension.getViews();
-          for (var i = 0; i < v.length; i++) if (v[i] !== window) return true;
-        } catch (e) {}
-        return false;
+          var sent = nativeSend({ __c2sMbxKnock: rec });
+          if (sent && typeof sent.then === "function") sent.then(one, one); else one();
+        } catch (e) { one(); }
+        try {
+          locks.query().then(function (q) {
+            pages = q.held.concat(q.pending).filter(function (l) { return l.name.indexOf(PAGE) === 0 && l.name !== PAGE + SELF; })
+              .map(function (l) { return l.name.slice(PAGE.length); });
+          }).then(one, one);
+        } catch (e) { one(); }
+      }
+      // The receiving end, registered with the page's first listener: a page without one
+      // must not start listening natively on the shim's account.
+      var answersKnocks = false;
+      function listen(fn, nAdd) {
+        if (listeners.indexOf(fn) < 0) listeners.push(fn);
+        try { nAdd(fn); } catch (e) {}
+        if (!fn.__c2sInternal) {
+          hold();
+          if (!answersKnocks) {
+            answersKnocks = true;
+            try { nAdd(internalListener(function (m) { if (m && m.__c2sMbxKnock) dispatch(m.__c2sMbxKnock); })); } catch (e) {}
+          }
+        }
+        // A relayed request may already be sitting in storage from before this
+        // listener existed.
+        scanPending();
       }
       // Only decidable when the extension's own Chrome id is known; a bundle may spell
       // that one out where runtime.id is Safari's.
@@ -9479,17 +9548,20 @@ var __C2S_DEBUG__ = false;
         var to = (a.length >= 3 || (a.length === 2 && typeof a[0] === "string")) ? a[0] : null;
         if (otherExtension(to)) return nativeSend.apply(null, arguments);
         if (bgLacksShim && !isInternalMessage(msg)) return cb ? nativeSend(msg, cb) : nativeSend(msg);
-        var id = uid("m-"), reqKey = REQ + id, rspKey = RSP + id, ackKeys = [ACK + id + ":bg", ACK + id + ":pg"];
+        var id = uid("m-"), reqKey = REQ + id, rspKey = RSP + id;
         var p = new Promise(function (resolve, reject) {
-          var done = false, pollT = null, quietT = null, deadline = Date.now() + MBX_TTL;
+          // The records to read: the reply, then what each context known to have the message says.
+          var keys = [rspKey, ACK + id + ":bg"];
+          var done = false, timer = null, deadline = Date.now() + MBX_TTL;
           // Per receiving context: `working` maps one that promised an answer to its last
           // heartbeat, `through` marks one that finished without answering.
-          var working = {}, through = {}, heard = false, bgOut = !awaitBg, reported = false;
+          var working = {}, through = {}, heard = false, bgOut = !awaitBg;
+          var askAt = 0, aloneUntil = 0, asking = false;
           function finish(v) {
             if (done) return; done = true;
-            clearTimeout(pollT); clearTimeout(quietT);
+            clearTimeout(timer);
             try { store.onChanged.removeListener(onCh); } catch (e) {}
-            try { store.local.remove([rspKey, reqKey].concat(ackKeys)); } catch (e) {}
+            try { store.local.remove([reqKey].concat(keys)); } catch (e) {}
             resolve(v);
           }
           // As in Chrome: undefined when somebody heard it, an error when nobody did.
@@ -9497,42 +9569,75 @@ var __C2S_DEBUG__ = false;
             if (!heard && !done) reject(new Error("Could not establish connection. Receiving end does not exist."));
             finish(undefined);
           }
-          // Once the background is through with the message, or when it isn't the one to
-          // wait for, a short silence from every other page means no answer is coming.
-          function review(quiet) {
-            clearTimeout(quietT);
-            if (done || !bgOut) return;
-            for (var c in working) if (Date.now() - working[c] <= MBX_TTL) return;
-            quietT = setTimeout(giveUp, quiet);
+          function isWorking() {
+            for (var c in working) if (Date.now() - working[c] <= MBX_TTL) return true;
+            return false;
           }
-          // Returns true once the reply is final. A pending record means the receiver is
-          // still working on it: wait as long as its heartbeat stays fresh.
-          function accept(nv) {
-            if (nv && nv.pending) {
-              if (through[nv.from]) return false;
-              heard = true;
-              working[nv.from] = nv.t || 0;
-              deadline = Math.max(deadline, working[nv.from] + MBX_TTL);
-              clearTimeout(quietT);
-              return false;
-            }
-            finish(nv && nv.has ? nv.resp : undefined);
-            return true;
-          }
-          function noteAck(a) {
+          function watch(k) { if (keys.indexOf(k) < 0) keys.push(k); }
+          // A pending record means the receiver is still working on it: wait as long as its
+          // heartbeat stays fresh.
+          function note(a) {
             if (!a || through[a.from]) return;
-            through[a.from] = reported = true;
-            delete working[a.from];
             if (a.heard) heard = true;
+            if (a.pending) {
+              working[a.from] = a.t || 0;
+              deadline = Math.max(deadline, working[a.from] + MBX_TTL);
+              return;
+            }
+            through[a.from] = true;
+            delete working[a.from];
             if (a.bg) bgOut = true;
-            review(QUIET_MS);
+            askAt = 0;
           }
           var onCh = internalListener(function (ch, area) {
             if (area !== "local" || done) return;
-            for (var i = 0; i < ackKeys.length; i++) if (ch[ackKeys[i]]) noteAck(ch[ackKeys[i]].newValue);
-            var nv = ch[rspKey] && ch[rspKey].newValue; if (nv) accept(nv);
+            for (var k in ch) {
+              var nv = ch[k] && ch[k].newValue;
+              if (!nv) continue;
+              if (k === rspKey) { finish(nv.has ? nv.resp : undefined); return; }
+              if (k.indexOf(ACK + id + ":") === 0) { watch(k); note(nv); }
+            }
           });
           try { store.onChanged.addListener(onCh); } catch (e) {}
+          function arm(ms) { clearTimeout(timer); if (!done) timer = setTimeout(poll, ms); }
+          function list(then) {
+            localKeys(store.local, function (all) {
+              for (var i = 0; all && i < all.length; i++) if (all[i].indexOf(ACK + id + ":") === 0) watch(all[i]);
+              then();
+            });
+          }
+          function poll() {
+            if (done) return;
+            var now = Date.now();
+            try {
+              if (now > deadline) { list(function () { read(null); }); return; }
+              if (!asking && bgOut && !isWorking() && now >= askAt && (heard || now >= aloneUntil)) {
+                asking = true;
+                askAt = now + RECHECK_MS;
+                rollCall(req, function (pages) {
+                  setTimeout(function () { list(function () { asking = false; read(pages); }); }, QUIET_MS);
+                });
+              }
+              read(null);
+            } catch (e) { if (now > deadline) giveUp(); else arm(120); }
+          }
+          // Settles on an answer, or, with the pages a roll call found, on there being none.
+          function read(pages) {
+            if (done) return;
+            for (var i = 0; pages && i < pages.length; i++) watch(ACK + id + ":" + pages[i]);
+            store.local.get(keys, function (res) {
+              if (done) return;
+              var nv = res && res[rspKey];
+              if (nv) { finish(nv.has ? nv.resp : undefined); return; }
+              for (var i = 1; i < keys.length; i++) note(res && res[keys[i]]);
+              var pending = isWorking();
+              if (Date.now() > deadline) { giveUp(); return; }
+              if (pending) keepAlive();
+              else if (pages && pages.every(function (c) { return through[c]; })) { giveUp(); return; }
+              // A reply known to be on its way needs no 120 ms polling.
+              arm(pending ? 1000 : 120);
+            });
+          }
           // The mailbox can't hold every message: storage.local has a quota.
           function goNative() {
             if (done) return;
@@ -9545,24 +9650,7 @@ var __C2S_DEBUG__ = false;
               if (r && typeof r.then === "function") r.then(finish, function (e) { reject(e); finish(); });
             } catch (e) { reject(e); finish(); }
           }
-          function poll() {
-            if (done) return;
-            if (Date.now() > deadline) { giveUp(); return; }
-            try {
-              store.local.get([rspKey].concat(ackKeys), function (res) {
-                if (done) return;
-                var nv = res && res[rspKey];
-                if (nv && accept(nv)) return;
-                for (var i = 0; i < ackKeys.length; i++) noteAck(res && res[ackKeys[i]]);
-                var pending = false;
-                for (var c in working) pending = true;
-                if (pending) keepAlive();
-                // A reply known to be on its way needs no 120 ms polling.
-                pollT = setTimeout(poll, pending ? 1000 : 120);
-              });
-            } catch (e) { pollT = setTimeout(poll, 120); }
-          }
-          var req = { id: id, from: SELF, bg: isBg, sender: selfSender(), msg: msg, t: Date.now() }, touched = req.t;
+          var req = { id: id, from: SELF, sender: selfSender(), msg: msg, t: Date.now() }, touched = req.t;
           // While a receiver says the reply is coming, tell it this page is still
           // waiting. `t` stays the send time, so no late context runs the request.
           function keepAlive() {
@@ -9573,7 +9661,7 @@ var __C2S_DEBUG__ = false;
             try { store.local.set(ko); } catch (e) {}
           }
           var o = {}; o[reqKey] = req; o[BELL] = Date.now();
-          try { store.local.set(o, function () { if (lastErrorText()) { goNative(); return; } poll(); if (!reported) review(otherViewOpen() ? VIEW_MS : LONE_MS); }); } catch (e) { goNative(); }
+          try { store.local.set(o, function () { if (lastErrorText()) { goNative(); return; } aloneUntil = Date.now() + ALONE_MS; poll(); }); } catch (e) { goNative(); }
         });
         if (cb) {
           p.then(function (v) { try { cb(v); } catch (e) {} }, function (err) {
@@ -9590,10 +9678,7 @@ var __C2S_DEBUG__ = false;
         return {
           addListener: function (fn) {
             if (typeof fn !== "function") return;
-            if (listeners.indexOf(fn) < 0) listeners.push(fn);
-            if (nAdd) try { nAdd(fn); } catch (e) {}
-            // A listener may register after a request already landed in storage.
-            scanPending();
+            listen(fn, nAdd);
           },
           removeListener: function (fn) {
             var i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1);
@@ -9689,11 +9774,7 @@ var __C2S_DEBUG__ = false;
         var nRemove = typeof ev.removeListener === "function" ? ev.removeListener.bind(ev) : null;
         var ok = installOverride(ev, "addListener", function (fn) {
           if (typeof fn !== "function") return;
-          if (listeners.indexOf(fn) < 0) listeners.push(fn);
-          try { nAdd(fn); } catch (e) {}
-          // A relayed request may already be sitting in storage from before this
-          // listener existed.
-          scanPending();
+          listen(fn, nAdd);
         });
         if (ok && nRemove) {
           installOverride(ev, "removeListener", function (fn) {
