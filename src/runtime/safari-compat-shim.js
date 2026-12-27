@@ -600,6 +600,9 @@ var __C2S_DEBUG__ = false;
   // install-time setup (menus, alarms) still runs. Only the background decides: it
   // is the one context alive when the event fires, and a second reader would race
   // the first one's write.
+  // The version that ran before this page, for the emulations that end with an update:
+  // a promise in the background, null anywhere else.
+  var c2sPreviousVersion = null;
   (function () {
     try {
       if (typeof window === "undefined" || typeof location === "undefined") return;
@@ -645,6 +648,7 @@ var __C2S_DEBUG__ = false;
           }, function () { resolve(null); });
         } catch (e) { resolve(null); }
       });
+      c2sPreviousVersion = recorded;
       var wrappers = typeof WeakMap === "function" ? new WeakMap() : null;
       if (!wrappers) return;
       function correct(fn) {
@@ -7463,18 +7467,25 @@ var __C2S_DEBUG__ = false;
           var done = function (res) {
             if (!resolve) return;
             var r = resolve; resolve = null;
-            var list = res && res[STORE_KEY], stale = false;
+            Promise.resolve(c2sPreviousVersion).then(function (previous) { restore(res && res[STORE_KEY], previous); r(); });
+          };
+          var restore = function (list, previous) {
+            // viaduct 3.2.0 and older published without a version. Those scripts are from
+            // before this version if another one ran last; otherwise they are still wanted,
+            // and get a version now so the next update can tell.
+            var updated = typeof previous === "string" && previous !== version, rewrite = false;
             for (var i = 0; Array.isArray(list) && i < list.length; i++) {
               var entry = list[i];
               if (!entry || !entry.id) continue;
-              if ("version" in entry && entry.version !== version) { stale = true; continue; }
+              var versioned = "version" in entry;
+              if (!versioned && c2sPreviousVersion) rewrite = true;
+              if (versioned ? entry.version !== version : updated) { rewrite = true; continue; }
               var rec = { id: entry.id };
               for (var k in entry) if (k !== "code" && k !== "version" && k !== "files") rec[k] = entry[k];
               if (!rec.js) rec.js = [{ code: entry.code }];
               scripts[rec.id] = rec; restored[rec.id] = true;
             }
-            if (stale) publish();
-            r();
+            if (rewrite) publish();
           };
           try {
             var p = chrome.storage.local.get(STORE_KEY, done);

@@ -83,6 +83,26 @@ test("an extension update clears the scripts, as in Chrome", async () => {
   assert.equal((await updated.getScripts()).length, 0);
 });
 
+const from320 = (over = {}) => ({ [KEY]: [{ id: "a", code: "old()", files: [], matches: ["https://a.com/*"] }], ...over });
+
+test("scripts viaduct 3.2.0 stored go when the extension itself was updated since", async () => {
+  const disk = from320({ __c2sInstalledVersion: "1.0" });
+  background(disk, { version: "2.0" });
+  await settle();
+  assert.deepEqual(published(disk), []);
+});
+
+test("scripts viaduct 3.2.0 stored stay when only viaduct changed, until the extension's next update", async () => {
+  const disk = from320({ __c2sInstalledVersion: "1.0" });
+  const same = background(disk);
+  await settle();
+  assert.deepEqual(published(disk), ["a"]);
+  assert.equal((await same.getScripts()).length, 1);
+  background(disk, { version: "2.0" });
+  await settle();
+  assert.deepEqual(published(disk), []);
+});
+
 test("a registry stored without the version is kept", async () => {
   const disk = { [KEY]: [{ id: "a", code: "old()", files: [], matches: ["https://a.com/*"] }] };
   const [a] = await background(disk).getScripts();
