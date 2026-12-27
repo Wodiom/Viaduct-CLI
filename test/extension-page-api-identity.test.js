@@ -89,12 +89,18 @@ test("a listener still reaches Safari's native addListener", (t) => {
   const { chrome, nativeAdded, dispose } = runShimOnExtensionPage();
   t.after(dispose);
   const before = nativeAdded.length;
-  chrome.runtime.onMessage.addListener(() => {});
-  // Counted, not compared by reference: earlier shim blocks wrap a listener before
-  // handing it on, so the native event legitimately receives a wrapper rather than the
-  // caller's own function. What matters is that the registration reaches Safari at all —
-  // a relay that only recorded it locally is what broke delivery in the first place.
-  assert.equal(nativeAdded.length, before + 1, "the relay wrapper must forward to the native event");
+  const got = [];
+  chrome.runtime.onMessage.addListener((m) => { got.push(m); });
+  // Delivered to, not compared by reference: earlier shim blocks wrap a listener before
+  // handing it on, and the relay registers one of its own next to the first. What matters
+  // is that the registration reaches Safari at all. A relay that only recorded it locally
+  // is what broke delivery in the first place.
+  for (const fn of nativeAdded.slice(before)) fn({ hi: 1 }, {}, () => {});
+  assert.deepEqual(got, [{ hi: 1 }], "the relay wrapper must forward to the native event");
+  // A message the relay hands over natively arrives unwrapped, and once however often it comes.
+  const knock = { __c2sMbxKnock: { id: "m-1", from: "ctx-other", msg: { relayed: 1 }, t: Date.now() } };
+  for (let i = 0; i < 2; i++) for (const fn of nativeAdded.slice(before)) fn(knock, {}, () => {});
+  assert.deepEqual(got, [{ hi: 1 }, { relayed: 1 }]);
 });
 
 // Safari hands some extensions a FROZEN chrome.runtime (the shim's getURL wrap has to
@@ -111,6 +117,8 @@ test("a frozen runtime does not cost the page its delivery identities", (t) => {
   assert.equal(sandbox.browser, chrome, "same for browser");
   assert.equal(chrome.runtime.onMessage, onMessage, "Safari dispatches through this exact object");
   const before = nativeAdded.length;
-  chrome.runtime.onMessage.addListener(() => {});
-  assert.equal(nativeAdded.length, before + 1, "a listener must still reach the native event");
+  let calls = 0;
+  chrome.runtime.onMessage.addListener(() => { calls++; });
+  for (const fn of nativeAdded.slice(before)) fn({ hi: 1 }, {}, () => {});
+  assert.equal(calls, 1, "a listener must still reach the native event");
 });
