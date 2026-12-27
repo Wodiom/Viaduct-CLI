@@ -4,6 +4,7 @@ import type { Issue, Manifest, Platforms } from "../types.js";
 import { UNSUPPORTED_APIS, parseJsonc, resolveI18nStringStrict } from "../manifest/manifest.js";
 import { matchBalancedParen } from "../runtime/js-source.js";
 import { backgroundScriptPaths, importScriptsCalls, webpackChunkGlobals } from "../runtime/background-files.js";
+import { embeddedSites } from "../runtime/embedded-sites.js";
 
 /**
  * Recursive file finder. Dirent-based so each entry costs no extra stat (only
@@ -699,6 +700,17 @@ export function scanExtension(extPath: string, manifest: Manifest, platforms: Pl
         "This is a content blocker built on blocking webRequest, and network blocking will NOT work in Safari (WebKit decides each request before extension JS runs and ignores the blocking return). The extension still installs and its cosmetic/element-hiding features still run.",
       file: "manifest.json",
       fix: "Blocking webRequest cannot block in Safari and no shim can change that. For real ad/tracker blocking, convert the extension's declarativeNetRequest build instead, such as uBlock Origin Lite (uBOL), which Safari honors.",
+    });
+  }
+
+  for (const site of embeddedSites(extPath, manifest)) {
+    issues.push({
+      severity: "info",
+      category: "api",
+      message: `The extension shows ${site.host} in an iframe on ${site.by.join(", ")}. Safari keeps that site's cookies from the frame, so it looks signed out there; the shim asks Safari for access on a click inside the frame.`,
+      file: site.script,
+      fix: "Click Allow when Safari asks whether the site may use cookies on the page. Safari only asks about a site you have already used in a tab or window of its own.",
+      shimmed: true,
     });
   }
 

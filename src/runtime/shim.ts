@@ -9,6 +9,7 @@ import { resolveI18nString } from "../manifest/manifest.js";
 import { walkScripts } from "../input/stage.js";
 import { importScriptsCalls, resolveScriptRef, webpackChunkGlobals } from "./background-files.js";
 import { readActionClick } from "./action-click.js";
+import type { EmbeddedSite } from "./embedded-sites.js";
 import { matchBalancedParen, matchesInCode, memberChainStart, walkCode } from "./js-source.js";
 import { warn } from "../util.js";
 
@@ -145,6 +146,9 @@ export interface ShimConfig {
    *  requests (collectStaticHeaderRules). applyDnr drops them from the rule files
    *  Safari loads, so the shim applies them itself, per ruleset enabled state. */
   staticHeaderRules?: StaticHeaderRuleset[];
+  /** Sites the extension frames inside another site's pages (embeddedSites). In such a
+   *  frame the shim asks Safari for the site's cookies when the user clicks. */
+  embeddedSites?: EmbeddedSite[];
   /** viaduct --icloud-sync: splice icloud-sync.js in, so storage.sync keeps a replica
    *  in storage.local that the background page reconciles with iCloud key-value
    *  storage through the native handler. Off → the emitted shim is unchanged. */
@@ -182,6 +186,7 @@ export function shimSource(config: ShimConfig = {}): string {
     swFetch: config.backgroundHandlesFetch === true,
     dnrStatic: config.staticHeaderRules || [],
     scuttled: config.scuttlesGlobals === true,
+    embeds: (config.embeddedSites || []).map(({ host, by }) => ({ host, by })),
   }).replace(/[\u2028\u2029]/g, (c) => c === "\u2028" ? "\\u2028" : "\\u2029");
   let runtime = readFileSync(join(RUNTIME_DIR, SHIM_FILENAME), "utf-8");
   // --debug emit: flip the compiled-in trace gate and splice the ring-buffer
