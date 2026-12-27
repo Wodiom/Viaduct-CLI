@@ -10785,6 +10785,39 @@ var __C2S_DEBUG__ = false;
     } catch (e) { /* ignore */ }
   }
 
+  // ── a site the extension embeds in another site's page, signed out ───────────
+  // Chrome sends a framed site its cookies; Safari withholds them, so the frame never sees
+  // the login the user has just finished in a window of its own. Poll Everywhere's frame on
+  // Google Slides polled its server for a session and span forever. Safari hands the
+  // cookies over through requestStorageAccess(), which needs a click in the frame, and asks
+  // the user the first time. A site the user has never visited is refused without a prompt,
+  // and the click still opens the login window. The conversion lists the sites the
+  // extension frames itself, so nobody else's embed on the page ever prompts.
+  try {
+    var c2sEmbeds = (__C2S_PROXY_CONFIG__ && __C2S_PROXY_CONFIG__.embeds) || [];
+    if (c2sEmbeds.length && typeof window !== "undefined" && window.top !== window && !window.__c2sAsksForCookies
+        && typeof document.requestStorageAccess === "function" && location.ancestorOrigins && location.ancestorOrigins[0]) {
+      var c2sEmbedder = new URL(location.ancestorOrigins[0]).hostname;
+      var c2sIsHost = function (host, pattern) {
+        return pattern.indexOf("*.") === 0 ? ("." + host).endsWith(pattern.slice(1)) : host === pattern;
+      };
+      if (c2sEmbeds.some(function (e) {
+        return c2sIsHost(location.hostname, e.host) && e.by.some(function (p) { return c2sIsHost(c2sEmbedder, p); });
+      })) {
+        window.__c2sAsksForCookies = true;
+        var c2sAskForCookies = function (ev) {
+          if (!ev.isTrusted) return;
+          try {
+            document.requestStorageAccess().then(function () {
+              window.removeEventListener("click", c2sAskForCookies, true);
+            }, function () {});
+          } catch (e) {}
+        };
+        window.addEventListener("click", c2sAskForCookies, true);
+      }
+    }
+  } catch (e) { /* an opaque embedder has no host to compare */ }
+
   // ── a cross-origin iframe on an extension page that came up blank ────────────
   // A site decides who may embed it, and the list is written for Chrome. claude.ai
   // serves its side-panel URL with
