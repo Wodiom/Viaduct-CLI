@@ -8362,9 +8362,12 @@ var __C2S_DEBUG__ = false;
     // Safari refuses two calls here that Chrome takes (measured in WebKit 27.3), and an ad
     // blocker syncing its lists at startup makes both. Until its first rule compile is done,
     // some 100 ms after an install or a launch, it can't switch the last rulesets off
-    // ("Failed to apply rules."), so try again shortly. And a ruleset to disable that isn't
-    // enabled fails the whole call ("The number of enabled static rulesets exceeds the
-    // limit"), so leave it out. Calls apply one at a time: each looks at what is on.
+    // ("Failed to apply rules."), so try again shortly. Only then: a call that leaves a
+    // ruleset on goes through during that compile too, and there the same message means the
+    // lists don't compile (over Safari's 150,000 rules, say), which the caller has to hear.
+    // And a ruleset to disable that isn't enabled fails the whole call ("The number of
+    // enabled static rulesets exceeds the limit"), so leave it out. Calls apply one at a
+    // time: each looks at what is on.
     var origToggle = dnrNs.updateEnabledRulesets;
     if (typeof origToggle === "function" && !origToggle.__c2sWrapped && typeof dnrNs.getEnabledRulesets === "function") {
       var dnrNativeToggle = origToggle, dnrNativeEnabled = dnrNs.getEnabledRulesets, dnrToggles = Promise.resolve();
@@ -8377,11 +8380,13 @@ var __C2S_DEBUG__ = false;
         });
       };
       var dnrToggle = function (opts) {
-        if (!Array.isArray(opts.disableRulesetIds) || !opts.disableRulesetIds.length) return dnrApplyToggle(opts, DNR_TOGGLE_WAITS);
+        if (!Array.isArray(opts.disableRulesetIds) || !opts.disableRulesetIds.length) return dnrApplyToggle(opts, []);
         return Promise.resolve(dnrNativeEnabled.call(dnrNs)).then(function (on) {
           var off = opts.disableRulesetIds.filter(function (id) { return on.indexOf(id) >= 0 || dnrRulesetIds.indexOf(id) < 0; });
-          if (!off.length && !(opts.enableRulesetIds && opts.enableRulesetIds.length)) return undefined;
-          return dnrApplyToggle(Object.assign({}, opts, { disableRulesetIds: off }), DNR_TOGGLE_WAITS);
+          var enables = !!(opts.enableRulesetIds && opts.enableRulesetIds.length);
+          if (!off.length && !enables) return undefined;
+          var allOff = !enables && on.every(function (id) { return off.indexOf(id) >= 0; });
+          return dnrApplyToggle(Object.assign({}, opts, { disableRulesetIds: off }), allOff ? DNR_TOGGLE_WAITS : []);
         });
       };
       origToggle = function (opts, cb) {
