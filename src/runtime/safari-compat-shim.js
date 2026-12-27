@@ -2214,59 +2214,96 @@ var __C2S_DEBUG__ = false;
   // chrome root — if it throws, every later patch incl. the DNR crash-strip is lost.
   try {
   if (typeof chrome !== "undefined" && !chrome.sidePanel && chrome.tabs) {
-    // Seed from the manifest's side_panel.default_path so an extension that relies
-    // on the manifest default (never calling setOptions) still opens the right page.
-    var panelPath = "sidepanel.html";
-    var panelKnown = false; // false while panelPath is only that guess
+    // Until setOptions() is called, the manifest's side_panel.default_path applies.
+    var manifestPanel = { enabled: true };
     try {
       var mf = chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest();
       if (mf && mf.side_panel && typeof mf.side_panel.default_path === "string" && mf.side_panel.default_path) {
-        panelPath = mf.side_panel.default_path;
-        panelKnown = true;
+        manifestPanel.path = mf.side_panel.default_path;
       }
     } catch (e) {}
-    // setOptions() usually runs in the background and open() in the popup, or in a
-    // background that has restarted since, so the path is kept for the browser session.
-    var C2S_PANEL_PATH_KEY = "__c2sPanelPath";
-    var pathWrite = null; // a write still under way: this context has the newer value
-    var rememberPath = function (opts) {
-      if (!opts || typeof opts.path !== "string" || !opts.path) return;
-      panelPath = opts.path;
-      panelKnown = true;
-      if (panelStandsIn) wirePanelToClick().catch(function () {});
-      var ss = c2sSession();
-      if (!ss || typeof ss.set !== "function") return;
-      var o = {}; o[C2S_PANEL_PATH_KEY] = panelPath;
-      var mine = pathWrite = {};
-      var written = function () { if (pathWrite === mine) pathWrite = null; };
-      try { Promise.resolve(ss.set(o)).then(written, written); } catch (e) { written(); }
-    };
-    var currentPath = function () {
+    var PANEL_GUESS = "sidepanel.html"; // for an extension that never named its page
+    // What setOptions() said, as Chrome keeps it: by tab id, and under "all" the default for
+    // tabs without options of their own. setOptions() usually runs in the background and
+    // open() in the popup, or in a background that has restarted since, so it is kept for
+    // the browser session.
+    var C2S_PANEL_KEY = "__c2sPanelOptions";
+    var panelOptions = {}; // as last seen here, for when storage.session has nothing
+    var panelQueue = Promise.resolve(); // changes run one by one, each on the stored state
+    var readPanels = function () {
       return new Promise(function (resolve) {
-        var ss = pathWrite ? null : c2sSession();
+        var ss = c2sSession(), settled = false;
         var done = function (o) {
-          var saved = o && o[C2S_PANEL_PATH_KEY];
-          if (typeof saved === "string" && saved && !pathWrite) { panelPath = saved; panelKnown = true; }
-          resolve(panelPath);
+          if (settled) return;
+          settled = true;
+          var saved = o && o[C2S_PANEL_KEY];
+          if (saved && typeof saved === "object") panelOptions = saved;
+          resolve(panelOptions);
         };
         if (!ss || typeof ss.get !== "function") { done(null); return; }
         try {
-          var r = ss.get(C2S_PANEL_PATH_KEY, done);
+          var r = ss.get(C2S_PANEL_KEY, done);
           if (r && typeof r.then === "function") r.then(done, function () { done(null); });
         } catch (e) { done(null); }
       });
     };
+    var currentPanels = function () { return panelQueue.then(readPanels); };
+    // `change` gets a copy of the options and returns false when there is nothing to store.
+    var changePanels = function (change) {
+      panelQueue = currentPanels().then(function (stored) {
+        var all = Object.assign({}, stored);
+        if (change(all) === false) return undefined;
+        panelOptions = all;
+        var ss = c2sSession(), o = {};
+        if (!ss || typeof ss.set !== "function") return undefined;
+        o[C2S_PANEL_KEY] = all;
+        return ss.set(o);
+      }).catch(function () {});
+      return panelQueue;
+    };
+    var optionsFor = function (all, tabId) {
+      return (tabId != null && all[tabId]) || all.all || manifestPanel;
+    };
+    var setPanelOptions = function (opts) {
+      if (!opts || typeof opts !== "object") return Promise.resolve();
+      var tabId = opts.tabId, key = tabId == null ? "all" : String(tabId), given = {};
+      if (typeof opts.path === "string" && opts.path) given.path = opts.path;
+      if (typeof opts.enabled === "boolean") given.enabled = opts.enabled;
+      return changePanels(function (all) {
+        var old = all[key];
+        if (old && Object.keys(given).every(function (k) { return old[k] === given[k]; })) return false;
+        all[key] = Object.assign({}, old || (tabId == null ? manifestPanel : { tabId: tabId, enabled: true }), given);
+      }).then(function () {
+        if (panelStandsIn) wirePanelToClick([key]).catch(function () {});
+      });
+    };
+    // Tab ids aren't used twice, so this only keeps the store from growing. One context is
+    // enough, and two could undo each other's changes.
+    if (c2sIsBackgroundDoc() && chrome.tabs.onRemoved && chrome.tabs.onRemoved.addListener) {
+      chrome.tabs.onRemoved.addListener(function (tabId) {
+        changePanels(function (all) { return !!all[tabId] && delete all[tabId]; });
+      });
+    }
     // Whether two extension page references (a path, or a full URL) name the same page.
     var pageOf = function (ref) {
       return String(ref || "").split(/[?#]/)[0].replace(/^[a-z-]+:\/\/[^/]*/i, "").replace(/^\.?\/+/, "").toLowerCase();
     };
-    var samePage = function (a, b) { return pageOf(a) === pageOf(b); };
-    // The page Safari would show in the popover now; null when it can't be read.
-    var actionPopup = function () {
+    var samePage = function (a, b) { return !!a && !!b && pageOf(a) === pageOf(b); };
+    var queryOf = function (ref) { return (/[?#].*$/.exec(ref) || [""])[0]; };
+    // The page Safari would show in the popover now, in `tabId` when given; null when it
+    // can't be read.
+    var actionPopup = function (tabId) {
       try {
         if (typeof chrome.action.getPopup !== "function") return Promise.resolve(null);
-        return Promise.resolve(chrome.action.getPopup({})).then(function (p) { return typeof p === "string" ? p : null; }, function () { return null; });
+        return Promise.resolve(chrome.action.getPopup(tabId == null ? {} : { tabId: tabId })).then(function (p) { return typeof p === "string" ? p : null; }, function () { return null; });
       } catch (e) { return Promise.resolve(null); }
+    };
+    var activeTab = function (windowId) {
+      var where = { active: true };
+      if (typeof windowId === "number" && windowId >= 0) where.windowId = windowId; else where.lastFocusedWindow = true;
+      return new Promise(function (resolve) { resolve(chrome.tabs.query(where)); }).then(function (tabs) {
+        return tabs && tabs[0] ? tabs[0].id : null;
+      }, function () { return null; });
     };
     var popoverWindow = function () {
       try { return chrome.extension.getViews({ type: "popup" })[0] || null; } catch (e) { return null; }
@@ -2274,11 +2311,27 @@ var __C2S_DEBUG__ = false;
     var c2sPanelOpened = eventList();
     var c2sPanelClosed = eventList();
     chrome.sidePanel = {
-      open: function (opts, cb) { rememberPath(opts); return settleCall(currentPath().then(openPanel), cb); },
-      setOptions: function (opts, cb) { rememberPath(opts); return settleCall(Promise.resolve(), cb); },
+      open: function (opts, cb) {
+        opts = opts || {};
+        if (opts.path) setPanelOptions(opts);
+        var tabId = opts.tabId;
+        return settleCall(currentPanels().then(function (all) {
+          var panel = optionsFor(all, tabId);
+          if (!panel.enabled || (panel.tabId != null && !panel.path)) {
+            throw new Error("No active side panel for " + (tabId != null ? "tabId: " + tabId : "windowId: " + opts.windowId));
+          }
+          return openPanel(panel, tabId, opts.windowId);
+        }), cb);
+      },
+      setOptions: function (opts, cb) { return settleCall(setPanelOptions(opts), cb); },
       getOptions: function (opts, cb) {
-        if (typeof opts === "function") cb = opts;
-        return settleCall(currentPath().then(function (path) { return { path: path, enabled: true }; }), cb);
+        if (typeof opts === "function") { cb = opts; opts = null; }
+        var tabId = opts ? opts.tabId : null;
+        return settleCall(currentPanels().then(function (all) {
+          var panel = Object.assign({}, optionsFor(all, tabId));
+          if (panel.tabId == null && !panel.path) panel.path = PANEL_GUESS;
+          return panel;
+        }), cb);
       },
       setPanelBehavior: function (behavior, cb) { return settleCall(setPanelBehavior(behavior), cb); },
       getPanelBehavior: function (cb) { return settleCall(Promise.resolve({ openPanelOnActionClick: clickOpensPanel }), cb); },
@@ -2288,11 +2341,26 @@ var __C2S_DEBUG__ = false;
     // While openPanelOnActionClick is on, Chrome opens the panel for a click on a toolbar
     // button without a popup; MetaMask turns it on and clears its popup. A click in Safari
     // can only show the popup, so the panel page stands in as one, or the button is dead.
+    // A tab with options of its own gets its own page, or no popup where it is disabled.
     var clickOpensPanel = false, panelStandsIn = false, nativeSetPopup = null;
-    function wirePanelToClick() {
-      return currentPath().then(function (path) {
-        panelStandsIn = clickOpensPanel && panelKnown;
-        return nativeSetPopup({ popup: panelStandsIn ? path : "" });
+    var popupWithoutPanel = ""; // what the button goes back to
+    var tabHasPopup = {}; // tabs the extension gave a popup, which comes before the panel
+    // `keys` as in panelOptions; without it, the default and every tab.
+    function wirePanelToClick(keys) {
+      return currentPanels().then(function (all) {
+        var wired = (keys || ["all"].concat(Object.keys(all))).map(function (key, i, list) {
+          if (list.indexOf(key) !== i || tabHasPopup[key]) return undefined;
+          if (key === "all") {
+            var panel = optionsFor(all);
+            return nativeSetPopup({ popup: panelStandsIn ? (panel.enabled && panel.path) || "" : popupWithoutPanel });
+          }
+          if (!all[key]) return undefined;
+          // null: back to the popup every other tab has.
+          return Promise.resolve(nativeSetPopup({
+            tabId: Number(key), popup: panelStandsIn ? (all[key].enabled && all[key].path) || "" : null,
+          })).catch(function () {}); // a tab that is gone
+        });
+        return Promise.all(wired).then(function () {});
       });
     }
     function setPanelBehavior(behavior) {
@@ -2303,39 +2371,83 @@ var __C2S_DEBUG__ = false;
       if (!nativeSetPopup) {
         nativeSetPopup = action.setPopup.bind(action);
         installOverride(action, "setPopup", function (details, cb) {
-          if (!details || details.tabId != null) return nativeSetPopup.apply(null, arguments);
-          if (clickOpensPanel && details.popup === "") return settleCall(wirePanelToClick(), cb);
-          panelStandsIn = false;
+          if (!details) return nativeSetPopup.apply(null, arguments);
+          if (details.tabId != null) {
+            if (details.popup) tabHasPopup[details.tabId] = true; else delete tabHasPopup[details.tabId];
+            return nativeSetPopup.apply(null, arguments);
+          }
+          if (clickOpensPanel && details.popup === "") {
+            popupWithoutPanel = "";
+            panelStandsIn = true;
+            return settleCall(wirePanelToClick(), cb);
+          }
+          if (panelStandsIn) {
+            panelStandsIn = false;
+            currentPanels().then(function (all) {
+              return wirePanelToClick(Object.keys(all).filter(function (key) { return key !== "all"; }));
+            }).catch(function () {});
+          }
           return nativeSetPopup.apply(null, arguments);
         });
+        // Safari drops a popup set for one tab when that tab loads another page.
+        if (chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {
+          chrome.tabs.onUpdated.addListener(function (tabId, info) {
+            if (panelStandsIn && info && (info.url || info.status)) wirePanelToClick([String(tabId)]).catch(function () {});
+          });
+        }
       }
-      if (!clickOpensPanel) return panelStandsIn ? wirePanelToClick() : Promise.resolve();
-      return actionPopup().then(function (popup) { return popup === "" ? wirePanelToClick() : undefined; });
+      if (!clickOpensPanel) {
+        if (!panelStandsIn) return Promise.resolve();
+        panelStandsIn = false;
+        return wirePanelToClick();
+      }
+      return Promise.all([actionPopup(), currentPanels()]).then(function (now) {
+        // The panel's page is there when the conversion made it the popup, or when this
+        // ran before the background restarted. Any other popup is the extension's.
+        var popup = now[0];
+        if (popup !== "" && !samePage(popup, manifestPanel.path) && !samePage(popup, optionsFor(now[1]).path)) return undefined;
+        if (!panelStandsIn) popupWithoutPanel = popup;
+        panelStandsIn = true;
+        return wirePanelToClick();
+      });
     }
     // A side panel lays out against the height Chrome docks it at; a popover takes its
     // size from the page, and `height: 100%` of nothing collapses. The conversion sizes
     // the page it wires as the popover. Any other panel sizes itself here, where it is
     // known to be in the popover and not in a tab. An adopted sheet, so no CSP applies.
-    if (popoverWindow() === window) currentPath().then(function (path) {
-      if (!panelKnown || !samePage(location.href, path) || document.getElementById("c2s-popup-size")) return;
+    if (popoverWindow() === window) currentPanels().then(function (all) {
+      var isPanel = samePage(location.href, optionsFor(all).path) || Object.keys(all).some(function (key) { return samePage(location.href, all[key].path); });
+      if (!isPanel || document.getElementById("c2s-popup-size")) return;
       var sheet = new CSSStyleSheet();
       sheet.replaceSync("html,body{margin:0!important;height:600px!important;width:400px!important;min-width:400px!important;}");
       document.adoptedStyleSheets = Array.prototype.concat.apply([sheet], document.adoptedStyleSheets);
     }).catch(function () {});
     // Safari's only surface for the panel is the action popover. With no openPopup
     // (Safari before 17.4, or an extension without a toolbar button) use a tab.
-    function openPanel(path) {
+    function openPanel(panel, tabId, windowId) {
+      var path = panel.path;
       if (!chrome.action || typeof chrome.action.openPopup !== "function") {
-        return Promise.resolve(chrome.tabs.create({ url: chrome.runtime.getURL(path) }));
+        return Promise.resolve(chrome.tabs.create({ url: chrome.runtime.getURL(path || PANEL_GUESS) }));
       }
-      return actionPopup().then(function (popup) {
-        if (!panelKnown || popup === null || samePage(popup, path)) return togglePopover();
-        return showInPopover(path, popup);
+      return (tabId != null ? Promise.resolve(tabId) : activeTab(windowId)).then(function (id) {
+        tabId = id;
+        return Promise.all([actionPopup(), tabId == null ? null : actionPopup(tabId)]);
+      }).then(function (popups) {
+        // A popup set for this tab alone hides the one every other tab has.
+        var ofTab = popups[1] !== null && popups[1] !== popups[0];
+        var popup = ofTab ? popups[1] : popups[0];
+        if (!path || popup === null) return togglePopover();
+        // Tabs can share a page and differ in its query. A panel with a window-mode query
+        // (see c2sPanelQuery) has to open bare to get it.
+        var ownQuery = panel.tabId != null && !__C2S_PROXY_CONFIG__.panelQuery && queryOf(popup) !== queryOf(path);
+        // Only a page known as a panel says when it closes, which toggling relies on.
+        if (samePage(popup, path) && !ownQuery && c2sIsPanelDoc(pageOf(path))) return togglePopover();
+        return showInPopover(path, popup, ofTab ? { tabId: tabId } : {});
       });
     }
     // The popover belongs to another page: the extension's own popup (MetaMask, Grammarly
     // and Bitwarden ship one next to their panel) or the synthetic click bridge.
-    function showInPopover(path, popup) {
+    function showInPopover(path, popup, where) {
       var shown = popoverWindow();
       if (shown) {
         if (samePage(shown.location.href, path)) { shown.close(); return undefined; }
@@ -2348,8 +2460,12 @@ var __C2S_DEBUG__ = false;
       }
       // Safari reads the popup path when it presents, so the extension's own can go
       // straight back for the next click on the toolbar button.
-      var restore = function () { return chrome.action.setPopup({ popup: popup }); };
-      return Promise.resolve(chrome.action.setPopup({ popup: path })).then(function () {
+      var setPopup = function (page) {
+        var details = Object.assign({ popup: page }, where);
+        return nativeSetPopup ? nativeSetPopup(details) : chrome.action.setPopup(details);
+      };
+      var restore = function () { return setPopup(popup); };
+      return Promise.resolve(setPopup(path)).then(function () {
         return chrome.action.openPopup();
       }).then(restore, restore).then(function () {}, function () {});
     }
@@ -8362,9 +8478,12 @@ var __C2S_DEBUG__ = false;
     // Safari refuses two calls here that Chrome takes (measured in WebKit 27.3), and an ad
     // blocker syncing its lists at startup makes both. Until its first rule compile is done,
     // some 100 ms after an install or a launch, it can't switch the last rulesets off
-    // ("Failed to apply rules."), so try again shortly. And a ruleset to disable that isn't
-    // enabled fails the whole call ("The number of enabled static rulesets exceeds the
-    // limit"), so leave it out. Calls apply one at a time: each looks at what is on.
+    // ("Failed to apply rules."), so try again shortly. Only then: a call that leaves a
+    // ruleset on goes through during that compile too, and there the same message means the
+    // lists don't compile (over Safari's 150,000 rules, say), which the caller has to hear.
+    // And a ruleset to disable that isn't enabled fails the whole call ("The number of
+    // enabled static rulesets exceeds the limit"), so leave it out. Calls apply one at a
+    // time: each looks at what is on.
     var origToggle = dnrNs.updateEnabledRulesets;
     if (typeof origToggle === "function" && !origToggle.__c2sWrapped && typeof dnrNs.getEnabledRulesets === "function") {
       var dnrNativeToggle = origToggle, dnrNativeEnabled = dnrNs.getEnabledRulesets, dnrToggles = Promise.resolve();
@@ -8377,11 +8496,13 @@ var __C2S_DEBUG__ = false;
         });
       };
       var dnrToggle = function (opts) {
-        if (!Array.isArray(opts.disableRulesetIds) || !opts.disableRulesetIds.length) return dnrApplyToggle(opts, DNR_TOGGLE_WAITS);
+        if (!Array.isArray(opts.disableRulesetIds) || !opts.disableRulesetIds.length) return dnrApplyToggle(opts, []);
         return Promise.resolve(dnrNativeEnabled.call(dnrNs)).then(function (on) {
           var off = opts.disableRulesetIds.filter(function (id) { return on.indexOf(id) >= 0 || dnrRulesetIds.indexOf(id) < 0; });
-          if (!off.length && !(opts.enableRulesetIds && opts.enableRulesetIds.length)) return undefined;
-          return dnrApplyToggle(Object.assign({}, opts, { disableRulesetIds: off }), DNR_TOGGLE_WAITS);
+          var enables = !!(opts.enableRulesetIds && opts.enableRulesetIds.length);
+          if (!off.length && !enables) return undefined;
+          var allOff = !enables && on.every(function (id) { return off.indexOf(id) >= 0; });
+          return dnrApplyToggle(Object.assign({}, opts, { disableRulesetIds: off }), allOff ? DNR_TOGGLE_WAITS : []);
         });
       };
       origToggle = function (opts, cb) {
@@ -10416,9 +10537,10 @@ var __C2S_DEBUG__ = false;
   // missing. Runs in the side-panel/popup document — detected by the conventional
   // "sidepanel" filename OR by matching the manifest's configured side_panel /
   // action popup page, so a panel named panel.html (etc.) is still covered.
-  function c2sIsPanelDoc() {
-    if (typeof location === "undefined") return false;
-    var path = (location.pathname || "").replace(/^\//, "").toLowerCase();
+  // `page` asks about another page than this one.
+  function c2sIsPanelDoc(page) {
+    if (page === undefined && typeof location === "undefined") return false;
+    var path = (page === undefined ? location.pathname || "" : page).replace(/^\//, "").toLowerCase();
     if (/sidepanel/i.test(path)) return true;
     try {
       var m = (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.getManifest)

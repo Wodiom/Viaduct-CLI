@@ -836,7 +836,7 @@ final class NMWS: NSObject, URLSessionWebSocketDelegate {
     }
     func urlSession(_ s: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol proto: String?) {
         lock.lock(); open = true; self.proto = proto ?? ""; lock.unlock()
-        NMBroker.shared.blog("WS-OPEN cid=" + clientId)
+        NMBroker.shared.blog("WS-OPEN")
     }
     func urlSession(_ s: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith c: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         finish(c.rawValue)
@@ -856,15 +856,33 @@ final class NMBroker {
     static let port: UInt16 = ${port}
     static let token = "${token}"
     let lock = NSLock()
-    let blogLock = NSLock()
+    // The log names operations, hosts and counts, never what a message says or a full URL
+    // (a path or query can carry an account id or a token). It is written behind the
+    // calls, so a slow disk holds none up, and any failure only loses the line.
+    static let logCap: off_t = 1_000_000
+    let logQueue = DispatchQueue(label: "viaduct.nmbroker.log", qos: .utility)
     func blog(_ s: String) {
-        let p = (NSHomeDirectory() as NSString).appendingPathComponent("viaduct-broker.log")
         let t = Int(Date().timeIntervalSince1970 * 1000) % 1000000
-        let bytes = (String(t) + " " + s + "\\n").data(using: .utf8) ?? Data()
-        blogLock.lock()
-        if let fh = FileHandle(forWritingAtPath: p) { fh.seekToEndOfFile(); fh.write(bytes); try? fh.close() }
-        else { try? bytes.write(to: URL(fileURLWithPath: p)) }
-        blogLock.unlock()
+        let line = [UInt8]((String(t) + " " + String(s.prefix(300)) + "\\n").utf8)
+        logQueue.async { NMBroker.appendLog(line) }
+    }
+    // Every converted app with a broker writes this one file, and O_APPEND keeps their
+    // lines whole. At the cap the file becomes ".1", replacing the one before. The lock,
+    // and the check that the path is still the file that is full, let one process do it.
+    static func appendLog(_ line: [UInt8]) {
+        let p = (NSHomeDirectory() as NSString).appendingPathComponent("viaduct-broker.log")
+        let fd = open(p, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0o600)
+        if fd < 0 { return }
+        defer { close(fd) }
+        _ = Darwin.write(fd, line, line.count)
+        var full = stat(), now = stat()
+        guard fstat(fd, &full) == 0, full.st_size >= logCap, flock(fd, LOCK_EX | LOCK_NB) == 0,
+              stat(p, &now) == 0, now.st_ino == full.st_ino else { return }
+        rename(p, p + ".1")
+    }
+    static func logOrigin(_ url: String) -> String {
+        guard let u = URLComponents(string: url) else { return "?" }
+        return (u.scheme ?? "") + "://" + (u.host ?? "") + (u.port.map { ":" + String($0) } ?? "")
     }
     var hosts: [String: NMHost] = [:]
     var wsConns: [String: NMWS] = [:]
@@ -1103,7 +1121,7 @@ final class NMBroker {
             wsConns[wsId] = w
             lock.unlock()
             w.connect(url, origin, dict["protocols"] as? [String] ?? [])
-            blog("wsopen cid=" + cid + " url=" + url)
+            blog("wsopen " + NMBroker.logOrigin(url))
             return ["ok": true]
         case "wssend":
             let sid = dict["wsId"] as? String ?? ""
