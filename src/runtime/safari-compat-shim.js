@@ -9523,7 +9523,8 @@ var __C2S_DEBUG__ = false;
         var pages = null, left = 2;
         var one = function () { if (!--left) cb(pages); };
         try {
-          var sent = nativeSend({ __c2sMbxKnock: rec });
+          // A background without the shim would hand it to the bundle's listeners.
+          var sent = bgLacksShim ? null : nativeSend({ __c2sMbxKnock: rec });
           if (sent && typeof sent.then === "function") sent.then(one, one); else one();
         } catch (e) { one(); }
         try {

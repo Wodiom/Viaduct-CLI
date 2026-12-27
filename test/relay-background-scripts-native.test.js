@@ -59,3 +59,15 @@ test("a background page, which runs the shim, keeps the relay", async () => {
   assert.deepEqual(p.value, { pong: "ping" });
   assert.deepEqual(popup.natives, []);
 });
+
+test("the shim's own unanswered message never reaches such a background natively", async () => {
+  const { clk, open } = extension({ manifest: { background: { scripts: ["bg.js"] } } });
+  const popup = open("/popup.html"), page = open("/options.html");
+  // Stands for the background: it has no shim, so its listener sees whatever is sent.
+  const got = [];
+  page.onMessage.fns.length = 0;
+  page.onMessage.fns.push((m) => { got.push(m); });
+  popup.chrome.runtime.sendMessage({ __c2sNav: { url: "x" } }).catch(() => {});
+  await clk.advance(35_000);
+  assert.deepEqual(got, []);
+});
