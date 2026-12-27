@@ -116,3 +116,16 @@ test("a background that listens for nothing rejects, once it has booted", async 
   await clk.advance(2000);
   assert.match(p.error, NO_RECEIVER);
 });
+
+// Chrome closes the channel once every listener has returned without true or a promise,
+// so a bundle that works there never relies on a sendResponse made after that.
+test("a sendResponse made later without returning true is not waited for", async () => {
+  const { clk, open } = extension();
+  const bg = open("/background.html"), popup = open("/popup.html");
+  bg.chrome.runtime.onMessage.addListener((m, s, reply) => { bg.timers.setTimeout(() => reply("late"), 900); });
+  const p = track(clk, popup.chrome.runtime.sendMessage({ type: "get" }));
+  await clk.advance(2000);
+  assert.equal(p.state, "resolved");
+  assert.equal(p.value, undefined);
+  assert.ok(p.ms < 500, `took ${p.ms} ms`);
+});
