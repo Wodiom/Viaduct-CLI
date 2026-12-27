@@ -188,6 +188,192 @@ function regexEnd(src: string, start: number): number {
   return -1;
 }
 
+/** A name a script declares in the global scope. */
+export interface GlobalDeclaration {
+  /** "" for a destructuring pattern, whose names aren't read. */
+  name: string;
+  at: number;
+  /** "let" stands for every block-scoped one. The others exist before the first statement runs. */
+  kind: "var" | "let" | "function";
+}
+
+/**
+ * When the code at a position runs. "statement": it starts a statement at the script's top
+ * level. "load": it runs once, unconditionally, as the script loads, e.g. inside the
+ * `(() => { … })()` a bundler wraps everything in. null: neither can be told.
+ */
+export type Place = "statement" | "load" | null;
+
+interface Frame {
+  kind: "root" | "function" | "block" | "try" | "controlled" | "object" | "group" | "head" | "call" | "index";
+  parent: Frame | null;
+  at: number;
+  /** Index just past the closing bracket. */
+  end: number;
+  /** Is the frame's own place in its parent one that may be skipped? */
+  guarded: boolean;
+  /** For a function: where its expression starts, or -1 when calling it doesn't simply run it. */
+  entry: number;
+  /** Start of the current statement (of the content, in a parenthesis), -1 before its first character. */
+  stmt: number;
+  /** The current statement is the body of an if, a loop or the like. */
+  controlled: boolean;
+  /** What follows may be skipped: the right side of `&&`, `||`, `??`, `?:` or a bare `=>`. */
+  conditional: boolean;
+  /** The current statement is a declaration of globals: "var", or "let" for the block-scoped ones. */
+  declares: "" | "var" | "let";
+}
+
+const CONTROL_RE = /(?:if|for|while|else|do|with|switch|catch)(?![\w$])/y;
+const HEAD_WORD_RE = /(?<![\w$.])(?:if|for|while|with|switch|catch|await)$/;
+const OPERATOR_WORD_RE = /(?<![\w$.])(?:return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await|async|function|class|extends|const|let|var|static|get|set)$/;
+const CONTINUES_RE = /(?:in|instanceof|of)(?![\w$])/y;
+const DECLARATION_RE = /(?:(var)|(let|const|class)|(?:async\s+)?(function)\s*\*?)(?=[\s[{])\s*([A-Za-z_$][\w$]*)?/y;
+const NEXT_DECLARATOR_RE = /,\s*([A-Za-z_$][\w$]*)\s*(?=[=,;\n]|$)/y;
+const FUNCTION_BEFORE_RE = /(?<![\w$.])(async\s+)?function\s*(\*?)\s*[\w$]*\s*$/;
+const STATEMENT_KEYWORD_RE = /(?:(?:async\s+)?function|class)(?![\w$])/y;
+
+function matchesAt(re: RegExp, src: string, at: number): RegExpExecArray | null {
+  re.lastIndex = at;
+  return re.exec(src);
+}
+
+/**
+ * The names a script declares globally, and when the code at each of `positions` runs.
+ * Reads brackets and statement starts, not a syntax tree, so it answers null for a place
+ * it can't be sure of, and for the whole script when the brackets don't add up.
+ */
+export function outline(src: string, positions: number[] = []): { globals: GlobalDeclaration[]; places: Place[] } | null {
+  const frame = (kind: Frame["kind"], parent: Frame | null, at: number, entry = -1): Frame => ({
+    kind, parent, at, end: -1, guarded: parent !== null && (parent.controlled || parent.conditional), entry,
+    stmt: -1, controlled: false, conditional: false, declares: "",
+  });
+  const globals: GlobalDeclaration[] = [];
+  const asked = new Map(positions.map((p, i) => [p, i]));
+  const found: Array<{ i: number; top: Frame; starts: boolean }> = [];
+  let top = frame("root", null, -1);
+  let functions = 0;
+  let closed: Frame | null = null; // the bracket pair that closed last
+  let prev = -1;
+  let balanced = true;
+  const wordEndsAt = (at: number) => src.slice(Math.max(0, at - 12), at + 1);
+  const newStatement = () => {
+    top.stmt = -1;
+    top.controlled = top.conditional = false;
+    top.declares = "";
+  };
+  // Can the character at `prev` end a value, so that what follows isn't its operand?
+  const valueBefore = () => {
+    const c = src[prev];
+    if (c === ")") return closed?.kind !== "head";
+    return c === "]" || c === "}" || (isWordChar(c) && !OPERATOR_WORD_RE.test(wordEndsAt(prev)));
+  };
+  walkCode(src, 0, (c, i) => {
+    if (c === " " || c === "\n" || c === "\t" || c === "\r" || c === "\uFEFF") return false;
+    const wordStart = isWordChar(c) && !(prev === i - 1 && isWordChar(src[prev]));
+    // A line that starts with a name after a finished value: the semicolon was left out.
+    if (wordStart && top.stmt >= 0 && prev < i - 1) {
+      const gap = src.slice(prev + 1, i);
+      if (gap.includes("\n") && (valueBefore() || stripComments(gap).trim() !== "") && !matchesAt(CONTINUES_RE, src, i)) newStatement();
+    }
+    if (top.stmt < 0 && c !== ";" && c !== "}") {
+      top.stmt = i;
+      top.controlled = matchesAt(CONTROL_RE, src, i) !== null;
+    }
+    // `=> x`: a body without braces.
+    if (c !== "{" && src[prev] === ">" && src[prev - 1] === "=") top.conditional = true;
+    const at = asked.get(i);
+    if (at !== undefined && !top.controlled && !top.conditional) found.push({ i: at, top, starts: top.stmt === i });
+    if (wordStart && functions === 0 && src[prev] !== ".") {
+      const m = matchesAt(DECLARATION_RE, src, i);
+      // A function that opens a parenthesis or sits in an object is an expression.
+      if (m && (m[1] || (m[2] ? top.kind === "root" : top.stmt === i && /^(?:root|block|try|controlled)$/.test(top.kind)))) {
+        globals.push({ name: m[4] ?? "", at: i, kind: m[1] ? "var" : m[2] ? "let" : "function" });
+        if (!m[3] && !src.startsWith("class", i)) top.declares = m[1] ? "var" : "let";
+      }
+    }
+    if (c === "(") {
+      const kind = HEAD_WORD_RE.test(wordEndsAt(prev)) ? "head" : top.stmt !== i && prev >= 0 && valueBefore() ? "call" : "group";
+      top = frame(kind, top, i);
+    } else if (c === "[") {
+      top = frame("index", top, i);
+    } else if (c === "{") {
+      let kind: Frame["kind"] = "object";
+      let entry = -1;
+      if (src[prev] === ">" && src[prev - 1] === "=") {
+        kind = "function";
+        let from = prev - 1;
+        while (from > 0 && /\s/.test(src[from - 1])) from--;
+        if (src[from - 1] === ")" && closed) from = closed.at;
+        else while (isWordChar(src[from - 1])) from--;
+        if (!/(?<![\w$.])async\s*$/.test(src.slice(Math.max(0, from - 12), from))) entry = from;
+      } else if (src[prev] === ")" && closed) {
+        kind = closed.kind === "head" ? "controlled" : "function";
+        const from = Math.max(0, closed.at - 200);
+        const m = kind === "function" ? FUNCTION_BEFORE_RE.exec(src.slice(from, closed.at)) : null;
+        if (m && !m[1] && !m[2]) entry = from + m.index;
+      } else if (/(?<![\w$.])try$/.test(wordEndsAt(prev))) {
+        kind = "try";
+      } else if (/(?<![\w$.])(?:else|do|finally|catch)$/.test(wordEndsAt(prev))) {
+        kind = "controlled";
+      } else if (top.stmt === i) {
+        kind = "block";
+      }
+      top = frame(kind, top, i, entry);
+      if (kind === "function") functions++;
+    } else if (c === ")" || c === "]" || c === "}") {
+      if (!top.parent || src[top.at] !== (c === ")" ? "(" : c === "]" ? "[" : "{")) { balanced = false; return true; }
+      top.end = i + 1;
+      closed = top;
+      top = top.parent;
+      if (closed.kind === "function") functions--;
+      const declaration = closed.kind === "function" || closed.kind === "object" ? matchesAt(STATEMENT_KEYWORD_RE, src, top.stmt) !== null : c === "}";
+      if (c === "}" && declaration) newStatement();
+    } else if (c === ";") {
+      newStatement();
+    } else if (c === ",") {
+      top.conditional = false;
+      const m = top.declares ? matchesAt(NEXT_DECLARATOR_RE, src, i) : null;
+      if (m) globals.push({ name: m[1], at: i, kind: top.declares === "var" ? "var" : "let" });
+    } else if ((c === "&" || c === "|" || c === "?") && (src[i + 1] === c || (c === "?" && src[i + 1] !== "." && src[prev] !== "?"))) {
+      top.conditional = true;
+    }
+    prev = i;
+    return false;
+  });
+  if (!balanced || top.parent) return null;
+
+  const places: Place[] = positions.map(() => null);
+  for (const { i, top: inner, starts } of found) {
+    if (inner.kind === "root") {
+      places[i] = starts ? "statement" : "load";
+      continue;
+    }
+    let f: Frame | null = inner;
+    while (f && f.kind !== "root") {
+      if (f.guarded) break;
+      if (f.kind === "function") {
+        if (f.entry < 0) break;
+        const wrapper: Frame = f.parent!;
+        const arrow = !src.startsWith("function", f.entry);
+        const called = arrow ? /^\s*\)\s*(?:\.\s*call\s*)?\(/ : /^\s*\)?\s*(?:\.\s*call\s*)?\(/;
+        if (!called.test(src.slice(f.end, f.end + 80))) break;
+        if (wrapper.kind === "group") {
+          if (wrapper.guarded || src.slice(wrapper.at + 1, f.entry).trim() !== "") break;
+          f = wrapper.parent;
+          continue;
+        }
+        if (arrow || !/(?:[!~+=-]|(?<![\w$.])void)\s*$/.test(src.slice(Math.max(0, f.entry - 12), f.entry))) break;
+      } else if (f.kind !== "block" && f.kind !== "try") {
+        break;
+      }
+      f = f.parent;
+    }
+    if (f?.kind === "root") places[i] = "load";
+  }
+  return { globals, places };
+}
+
 /** `src` with every comment replaced by a space; strings, templates and regexes keep theirs. */
 export function stripComments(src: string): string {
   let out = "";

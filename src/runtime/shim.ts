@@ -8,9 +8,10 @@ import { TEMPLATE_DIR, RUNTIME_DIR } from "../paths.js";
 import { resolveI18nString } from "../manifest/manifest.js";
 import { walkScripts } from "../input/stage.js";
 import { importScriptsCalls, resolveScriptRef, webpackChunkGlobals } from "./background-files.js";
+import { besideName, importAsFunction, importsInPlace, runImports, type ImportCall } from "./import-order.js";
 import { readActionClick } from "./action-click.js";
 import type { EmbeddedSite } from "./embedded-sites.js";
-import { matchBalancedParen, matchesInCode, memberChainStart, walkCode } from "./js-source.js";
+import { matchBalancedParen, matchesInCode, memberChainStart, stripComments, walkCode } from "./js-source.js";
 import { warn } from "../util.js";
 
 export const SHIM_FILENAME = "safari-compat-shim.js";
@@ -642,6 +643,9 @@ function hasModuleSyntax(src: string): boolean {
   return matchesInCode(src, MODULE_SYNTAX_RE).length > 0;
 }
 
+/** The import applyOAuthBridge puts at the top of the worker. */
+const INJECTED_IMPORT_RE = /^import\s+["'][^"']*identity-polyfill\.js["'];\s*\n?/;
+
 /**
  * Safari starts module service workers unreliably for temp-loaded extensions —
  * the SW often never runs, so anything probing it (e.g. the OAuth content-script
@@ -682,8 +686,18 @@ export function convertServiceWorkerToBackgroundPage(
   // into background.html as a classic <script> BEFORE the SW module (the imported
   // files are self-contained IIFEs that just need to run in global scope first —
   // exactly what a prior <script> tag gives), then neutralize the calls in the SW
-  // so the now-undefined global is never invoked. CSP-safe and generic.
-  const hoist = hoistImportScripts(dir, sw);
+  // so the now-undefined global is never invoked. CSP-safe and generic. A target that
+  // needs what the SW sets up before the call runs at its place instead (import-order.ts).
+  // A module worker can't call importScripts, so there is no order to keep in one.
+  const keepOrder = !declaredModule && manifest.background?.type !== "module" && existsSync(swPath);
+  if (keepOrder) {
+    // The import the OAuth bridge added goes first when the SW will load classic (below):
+    // a file with module syntax can't be cut in two.
+    const src = readFileSync(swPath, "utf-8");
+    const own = src.replace(INJECTED_IMPORT_RE, "");
+    if (own !== src && !hasModuleSyntax(own) && webpackChunkGlobals(own).length === 0) writeFileSync(swPath, own, "utf-8");
+  }
+  const hoist = hoistImportScripts(dir, sw, keepOrder);
   const importTags = hoist.tags;
 
   // A dynamic-arg importScripts (webpack worker builds: importScripts(r.p+r.u(id)))
@@ -746,7 +760,7 @@ export function convertServiceWorkerToBackgroundPage(
   // classic IIFE bundle that lone import is the only module syntax, and it's redundant
   // — identity-polyfill.js already loads as a classic <script> above. Strip it so the
   // bundle can load classic; keep it (and module) when the SW has other ESM syntax.
-  const swWithoutInjected = swSrc.replace(/^import\s+["'][^"']*identity-polyfill\.js["'];\s*\n?/, "");
+  const swWithoutInjected = swSrc.replace(INJECTED_IMPORT_RE, "");
   const useModule = manifest.background?.type === "module" || (chunkFiles.length > 0 && webpackChunkGlobals(swSrc).length > 0) || hasModuleSyntax(swWithoutInjected);
   if (!useModule) {
     // Written as a module, run as a classic script on a page: its top level would be
@@ -1353,8 +1367,10 @@ interface HoistResult {
  * themselves are replaced in the SW source with a void 0 no-op so the undefined
  * worker global is never invoked. Paths are resolved against the SW's directory;
  * the emitted src is relative to the extension root (where background.html lives).
+ * With `keepOrder`, a target that reads what the code before its call sets up runs at
+ * that place (importsInPlace): from inside the file, or between two halves of it.
  */
-function hoistImportScripts(dir: string, swPath: string): HoistResult {
+function hoistImportScripts(dir: string, swPath: string, keepOrder: boolean): HoistResult {
   const none: HoistResult = { tags: "", hoisted: new Set(), dynamic: false };
   const swFile = stagePath(dir, swPath);
   if (!swFile || !existsSync(swFile)) return none;
@@ -1374,16 +1390,59 @@ function hoistImportScripts(dir: string, swPath: string): HoistResult {
   const tags: string[] = [];
   const seen = new Set<string>();
   let dynamic = false;
+  const read = (rel: string): string | null => {
+    const file = stagePath(dir, rel);
+    try {
+      return file && readFileSync(file, "utf-8");
+    } catch {
+      return null;
+    }
+  };
+  const write = (rel: string, src: string) => writeFileSync(join(dir, rel), src, "utf-8");
+  const tag = (rel: string) => tags.push(`<script src="${srcAttr(rel)}"></script>`);
 
   const hoistFile = (rootRel: string): void => {
-    const res = neutralizeImportScripts(dir, rootRel, swDir);
-    if (res.dynamic) dynamic = true;
-    for (const target of res.targets) {
-      if (seen.has(target)) continue;
-      seen.add(target);
-      hoistFile(target);
-      tags.push(`<script src="${srcAttr(target)}"></script>`);
-    }
+    const src = read(rootRel);
+    if (src === null) return;
+    const calls = readImports(dir, rootRel, src, swDir);
+    if (calls.length === 0) return;
+    if (calls.some((c) => c.dynamic)) dynamic = true;
+    // A worker with module syntax or a webpack runtime of its own may load as a module,
+    // whose top-level names a second script wouldn't see.
+    const splittable = !hasModuleSyntax(src) && webpackChunkGlobals(src).length === 0;
+    const inPlace = keepOrder ? importsInPlace(src, calls, splittable, read, swDir) : null;
+
+    let out = "";
+    let last = 0;
+    calls.forEach((call, i) => {
+      const targets = [...new Set(call.targets)].filter((t) => !seen.has(t));
+      const how = targets.length > 0 ? inPlace?.[i] : undefined;
+      const start = call.start ?? call.at;
+      out += src.slice(last, start);
+      last = call.end;
+      if (how === "split") {
+        const part = besideName(rootRel, `part${i + 1}`);
+        write(part, out);
+        tag(part);
+        out = USE_STRICT_RE.test(stripComments(src.slice(0, start))) ? '"use strict";' : "";
+      } else {
+        out += how === "run" ? runImports(targets) : neutralCall(src, call);
+      }
+      for (const target of targets) {
+        seen.add(target);
+        hoistFile(target);
+        if (how === "run") {
+          const code = besideName(target, "import");
+          write(code, importAsFunction(target, read(target) ?? ""));
+          tag(code);
+        } else {
+          tag(target);
+        }
+      }
+    });
+    // Whenever there was ANY call: even one whose targets don't resolve must be de-fanged
+    // (it would throw on the undefined global), not just hoisted ones.
+    write(rootRel, out + src.slice(last));
   };
   hoistFile(swPath);
 
@@ -1433,27 +1492,22 @@ function webpackChunkWait(src: string, callAt: number): string | null {
     `else setTimeout(check, 25); })(); })) /* importScripts hoisted to background.html; waits for the pre-registered chunk */`;
 }
 
-/**
- * Replace every importScripts(...) call in ONE file with a void-0 no-op and
- * return the resolvable string-literal targets (root-relative, existing on disk)
- * plus whether any call had a runtime-computed argument.
- */
-function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: string): { targets: string[]; dynamic: boolean } {
-  const filePath = stagePath(dir, rootRel);
-  if (!filePath) return { targets: [], dynamic: false };
-  let src: string;
-  try {
-    src = readFileSync(filePath, "utf-8");
-  } catch {
-    return { targets: [], dynamic: false };
-  }
+const USE_STRICT_RE = /^\s*(["'])use strict\1/;
 
-  const targets: string[] = [];
-  let dynamic = false;
-  let out = "";
-  let last = 0;
-  for (const call of importScriptsCalls(src)) {
-    if (call.dynamic) dynamic = true;
+interface FoundImport extends ImportCall {
+  /** Index of the `importScripts` name itself. */
+  at: number;
+  /** An argument is computed at runtime. */
+  dynamic: boolean;
+}
+
+/**
+ * The importScripts(...) calls of ONE file, each with the string-literal targets that
+ * resolve (root-relative, existing on disk). Warns about those that don't.
+ */
+function readImports(dir: string, rootRel: string, src: string, resolveDir: string): FoundImport[] {
+  return importScriptsCalls(src).map((call) => {
+    const targets: string[] = [];
     for (const literal of call.literals) {
       // importScripts resolves each URL against the worker's location, so a leading
       // "/" is root-absolute (the extension root) while everything else is relative to
@@ -1474,17 +1528,14 @@ function neutralizeImportScripts(dir: string, rootRel: string, resolveDir: strin
     // Workbox / TS-WebWorker form, bundlers alias it (`var g=self; g.importScripts(…)`),
     // and `self.void 0` is a syntax error. A receiver that isn't a plain member chain
     // (`(self||x).importScripts(…)`) stays, with a harmless member call after it.
-    const start = memberChainStart(src, call.at);
-    out += src.slice(last, start ?? call.at) + (start === null
-      ? "valueOf()"
-      : webpackChunkWait(src, start) ?? "void 0 /* importScripts hoisted to background.html */");
-    last = call.end;
-  }
+    return { start: memberChainStart(src, call.at), at: call.at, end: call.end, targets, dynamic: call.dynamic };
+  });
+}
 
-  // Write whenever ANY call was neutralized — even an unresolved target must be
-  // de-fanged (it would throw on the undefined global), not just hoisted ones.
-  if (last > 0) writeFileSync(filePath, out + src.slice(last), "utf-8");
-  return { targets, dynamic };
+/** What stands in for a call whose targets background.html has loaded already. */
+function neutralCall(src: string, call: FoundImport): string {
+  if (call.start === null) return "valueOf()";
+  return webpackChunkWait(src, call.start) ?? "void 0 /* importScripts hoisted to background.html */";
 }
 
 /** A staged path as a <script src>: the characters that would end the path or the attribute are escaped. */
