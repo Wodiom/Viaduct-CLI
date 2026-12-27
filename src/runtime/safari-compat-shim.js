@@ -1874,9 +1874,7 @@ var __C2S_DEBUG__ = false;
   // own reads of the whole area go through localGetAll(). A named read is never filtered.
   // Installed before storage.sync and a missing per-area onChanged are derived from local
   // below, so both inherit it.
-  // The panel page also writes the ChatGPT extension's own open-panel key, in every
-  // extension (see c2sMarkOpen), so that one is hidden with the rest.
-  function isInternalKey(k) { return /^__(c2s|viaduct)/.test(k) || k === "codexSidePanelOpenWindowIds"; }
+  function isInternalKey(k) { return /^__(c2s|viaduct)/.test(k); }
   function isUserKey(k) { return !isInternalKey(k); }
   function withoutInternalKeys(obj) {
     if (!obj || typeof obj !== "object") return obj;
@@ -10752,9 +10750,16 @@ var __C2S_DEBUG__ = false;
         // Direct, timing-proof write of the extension's own side-panel-open state. The
         // generic onOpened synthesis races the extension registering its listener; this
         // sets the exact storage key the bg re-reads on every request, so the gate is
-        // satisfied immediately regardless of listener timing. (Codex/ChatGPT-specific
-        // key; harmless for other extensions.)
-        try { if (typeof wid === "number" && chrome.storage && chrome.storage.session) chrome.storage.session.set({ codexSidePanelOpenWindowIds: [wid] }); } catch (e) {}
+        // satisfied immediately regardless of listener timing. Only for a bundle whose own
+        // code uses such a key (openPanelKey in shim.ts): it is that extension's data, so
+        // nothing hides it, and any other extension would find a key it never wrote.
+        try {
+          var c2sOpenKey = __C2S_PROXY_CONFIG__.openPanelKey;
+          if (c2sOpenKey && typeof wid === "number" && chrome.storage && chrome.storage.session) {
+            var c2sOpenList = {}; c2sOpenList[c2sOpenKey] = [wid];
+            chrome.storage.session.set(c2sOpenList);
+          }
+        } catch (e) {}
         // Backup: a port keeps the bg alive while the panel is open.
         try {
           if (chrome.runtime && typeof chrome.runtime.connect === "function" && !c2sPanelPort) {

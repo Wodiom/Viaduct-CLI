@@ -77,7 +77,7 @@ for (const areaName of ["local", "session"]) {
     storage.ns.onChanged.addListener((c, name) => { if (name === areaName) global.push(Object.keys(c).join()); });
 
     await area.get("settle");
-    await storage.raw[areaName].set({ "__c2sMbxReq:1": { id: 1 }, codexSidePanelOpenWindowIds: [1] });
+    await storage.raw[areaName].set({ "__c2sMbxReq:1": { id: 1 } });
     await area.set({ theme: "dark" });
     await storage.raw[areaName].set({ __viaductX: 1, other: 1 });
 
@@ -88,7 +88,7 @@ for (const areaName of ["local", "session"]) {
     assert.deepEqual(plain(await area.getKeys()), ["theme", "other"]);
     assert.deepEqual(plain(await callback(area, "getKeys")), ["theme", "other"]);
     assert.equal(await area.getBytesInUse(null), await area.getBytesInUse(["theme", "other"]));
-    assert.deepEqual(plain(await area.get("codexSidePanelOpenWindowIds")), { codexSidePanelOpenWindowIds: [1] }, "a named read is untouched");
+    assert.deepEqual(plain(await area.get("__c2sMbxReq:1")), { "__c2sMbxReq:1": { id: 1 } }, "a named read is untouched");
 
     assert.equal(area.onChanged.hasListener(onArea), true);
     area.onChanged.removeListener(onArea);
@@ -100,6 +100,18 @@ for (const areaName of ["local", "session"]) {
     assert.ok("__c2sMbxReq:1" in storage[areaName], "clear() leaves them in place");
   });
 }
+
+test("the extension's own side panel key is not one of the shim's", async () => {
+  const storage = makeStorage();
+  const { session } = boot(storage);
+  const seen = [];
+  session.onChanged.addListener((c) => seen.push(Object.keys(c).join()));
+  await session.set({ codexSidePanelOpenWindowIds: [4] });
+  assert.deepEqual(plain(await session.get(null)), { codexSidePanelOpenWindowIds: [4] });
+  assert.deepEqual(seen, ["codexSidePanelOpenWindowIds"]);
+  await session.clear();
+  assert.deepEqual(storage.session.codexSidePanelOpenWindowIds, undefined);
+});
 
 test("where Safari has no storage.session, the in-memory one hides them too", async () => {
   const { session } = boot(makeStorage({ session: false }));
