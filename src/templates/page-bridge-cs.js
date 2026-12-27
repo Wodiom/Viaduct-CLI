@@ -16,6 +16,16 @@
   var DEBUG = function () { try { return !!(typeof window !== "undefined" && window.__C2S_DEBUG); } catch (e) { return false; } };
   var DBG = function () { if (DEBUG()) try { console.log.apply(console, arguments); } catch (e) {} };
 
+  // Taken now, like the globals above: LavaMoat replaces the `source` getter with one that
+  // hands a listener it doesn't know a stand-in for the window, and window.postMessage with
+  // one that throws. The relay then took every message from the page for a foreign one.
+  var post = window.postMessage;
+  var sourceGetter = null;
+  try { sourceGetter = Object.getOwnPropertyDescriptor(window.MessageEvent.prototype, "source").get; } catch (e) {}
+  function fromThisPage(ev) {
+    return (sourceGetter ? sourceGetter.call(ev) : ev.source) === window && ev.origin === window.location.origin;
+  }
+
   // ── two transports, because Safari only sometimes has one ────────────────────
   // A converted MV3 background is a NON-PERSISTENT page, and Safari's delivery to it
   // is unreliable in two distinct ways the shim already documents:
@@ -231,7 +241,7 @@
   var PROBE_GRACE_MS = 400, PROBE_WAIT_MS = 250, INJECT_WAIT_MS = 800;
   var mainReady = false;
   window.addEventListener("message", function (ev) {
-    if (ev.source !== window || ev.origin !== window.location.origin) return;
+    if (!fromThisPage(ev)) return;
     if (ev.data && ev.data.__claudeBridge === "ready") {
       if (!mainReady) DBG("[bridge-cs] page world has the bridge");
       mainReady = true;
@@ -242,7 +252,7 @@
   // of these templates assume, and there is no cleanup to get wrong.
   function confirmPageBridge(waitMs) {
     if (mainReady) return Promise.resolve(true);
-    try { window.postMessage({ __claudeBridge: "probe" }, window.location.origin); } catch (e) {}
+    try { post.call(window, { __claudeBridge: "probe" }, window.location.origin); } catch (e) {}
     return new Promise(function (resolve) {
       var deadline = Date.now() + waitMs;
       (function poll() {
@@ -302,8 +312,7 @@
   } catch (e) {}
 
   window.addEventListener("message", function (ev) {
-    if (ev.source !== window) return;
-    if (ev.origin !== window.location.origin) return;
+    if (!fromThisPage(ev)) return;
     var d = ev.data;
     if (!d || d.__claudeBridge !== "page") return;
     var mtype = d.msg && d.msg.type ? d.msg.type : "(no type)";
@@ -313,7 +322,7 @@
       if (done) return; done = true;
       clearTimeout(t);
       DBG("[bridge-cs] SW resp", mtype, d.reqId, err ? ("ERR " + err) : (response ? "(ok)" : response));
-      window.postMessage({ __claudeBridge: "cs", reqId: d.reqId, response: response, error: err }, window.location.origin);
+      post.call(window, { __claudeBridge: "cs", reqId: d.reqId, response: response, error: err }, window.location.origin);
     }
     // The clock starts when the page asks, not after the handshake, so a page waiting
     // on a dead background still hears back instead of spinning forever.
