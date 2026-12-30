@@ -605,8 +605,10 @@ export function injectPopupSizing(dir: string, popupFile: string, fullHeight = f
   // An extension knows its own dimensions; overriding them with !important fixed
   // sizes makes correctly-sized popups too big/small (Urban VPN's app forced to
   // 780x600). So:
-  //  - margin:0 !important — the one override worth forcing: a stray app
-  //    `body{margin:auto}` (Tampermonkey) offsets the popover otherwise.
+  //  - margins stay the page's own, down to the browser's default 8px on body, which
+  //    plenty of popups rely on for their only spacing (ShortcutKey2URL). An `auto`
+  //    one (Tampermonkey) would offset the page in a popover wider than it is; the
+  //    shim zeroes just those, because CSS can't tell `auto` from a length.
   //  - min-width/min-height as a FLOOR only, NO !important — a non-important rule
   //    that loses to any size the app's own CSS sets, so it only takes effect when
   //    the app declares nothing (the empty-at-load case). No fixed width/height,
@@ -630,9 +632,16 @@ export function injectPopupSizing(dir: string, popupFile: string, fullHeight = f
   // fullHeight is the side-panel-converted-to-popup case. A Chrome side panel has a
   // defined width; as a Safari popover the app's own CSS (built for a sized side-panel
   // container) collapses to a strip, so force a standard side-panel width AND height.
+  // <html> is that box and <body> stretches inside it, so the page's margin comes out of
+  // the 400x600 instead of adding to it. The body still counts as a definite height, so a
+  // `height:100%` child fills it. Safari before 27 has no `stretch`: there the body takes
+  // the fixed size itself, and a margin on top of it would overflow the panel.
+  // The shim's side panel sheet (safari-compat-shim.js) carries the same rules.
   const sizeFloor = fullHeight
-    ? `html,body{margin:0!important;height:600px!important;width:400px!important;min-width:400px!important;}`
-    : `html,body{margin:0!important;}body{min-width:180px;width:-webkit-fit-content;width:fit-content;}`;
+    ? `html,body{height:600px!important;width:400px!important;min-width:400px!important;}html{margin:0!important;}` +
+      `@supports (height:stretch){body{height:stretch!important;width:auto!important;min-width:stretch!important;}}` +
+      `@supports not (height:stretch){body{margin:0!important;}}`
+    : `body{min-width:180px;width:-webkit-fit-content;width:fit-content;}`;
   // Anchor a flex `:root` to the start. uBlock makes `<html>` a flex container with
   // `justify-content:flex-end` (popup-fenix.css `:root.desktop`) and relies on Chrome
   // sizing the popover to the exact body width so flex-end never has slack to act on.

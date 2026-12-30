@@ -19,7 +19,7 @@ import { shimSource } from "../dist/runtime/shim.js";
 // Applied while Safari still reported a 1px viewport, that circle latched and
 // collapsed the whole popup to a 1px sliver.
 
-function makeContext({ viewport = 600, content = 989, frameScrolls = false, popupPath = "popup.html", path = "/popup.html" } = {}) {
+function makeContext({ viewport = 600, content = 989, frameScrolls = false, popupPath = "popup.html", path = "/popup.html", margin = 0 } = {}) {
   const styleOf = () => {
     const props = {};
     return {
@@ -74,6 +74,7 @@ function makeContext({ viewport = 600, content = 989, frameScrolls = false, popu
     document,
     chrome,
     pageYOffset: 0,
+    getComputedStyle: () => ({ marginTop: margin + "px", marginBottom: margin + "px" }),
     scrollTo(_x, y) {
       // A frame that scrolls moves; Safari's popover silently ignores the call.
       if (frameScrolls) { sandbox.pageYOffset = Math.min(y, Math.max(0, content - viewport)); docEl.scrollTop = sandbox.pageYOffset; }
@@ -107,6 +108,12 @@ test("a popover whose frame refuses to scroll gets body as the scroller", () => 
   assert.deepEqual(body.style.props["overflow-y"], { value: "auto", priority: "important" });
 });
 
+test("the body's own margin fits inside the popover too", () => {
+  const { body } = makeContext({ margin: 8 });
+  assert.deepEqual(body.style.props["max-height"], { value: "584px", priority: "important" },
+    "a 600px body under an 8px margin ends 16px below the popover's edge");
+});
+
 test("a popup that fits the popover is left alone", () => {
   const { docEl, body } = makeContext({ viewport: 600, content: 480 });
   assert.deepEqual(docEl.style.props, {}, "nothing overflows, so there is no verdict to act on");
@@ -137,6 +144,7 @@ test("only the popover document is touched", () => {
 });
 
 test("the watchers stop once the rescue lands", () => {
-  const { listeners } = makeContext();
-  assert.equal((listeners.resize || []).length, 0, "resolved on the first check, so nothing is left listening");
+  const resizeListeners = (options) => (makeContext(options).listeners.resize || []).length;
+  assert.equal(resizeListeners(), resizeListeners({ content: 480 }) - 1,
+    "resolved on the first check, so its listener is gone while a popup that still fits keeps it");
 });

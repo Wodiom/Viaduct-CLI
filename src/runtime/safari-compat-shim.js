@@ -2421,13 +2421,16 @@ var __C2S_DEBUG__ = false;
     }
     // A side panel lays out against the height Chrome docks it at; a popover takes its
     // size from the page, and `height: 100%` of nothing collapses. The conversion sizes
-    // the page it wires as the popover. Any other panel sizes itself here, where it is
-    // known to be in the popover and not in a tab. An adopted sheet, so no CSP applies.
+    // the page it wires as the popover (injectPopupSizing, same rules). Any other panel
+    // sizes itself here, where it is known to be in the popover and not in a tab. An
+    // adopted sheet, so no CSP applies.
     if (popoverWindow() === window) currentPanels().then(function (all) {
       var isPanel = samePage(location.href, optionsFor(all).path) || Object.keys(all).some(function (key) { return samePage(location.href, all[key].path); });
       if (!isPanel || document.getElementById("c2s-popup-size")) return;
       var sheet = new CSSStyleSheet();
-      sheet.replaceSync("html,body{margin:0!important;height:600px!important;width:400px!important;min-width:400px!important;}");
+      sheet.replaceSync("html,body{height:600px!important;width:400px!important;min-width:400px!important;}html{margin:0!important;}" +
+        "@supports (height:stretch){body{height:stretch!important;width:auto!important;min-width:stretch!important;}}" +
+        "@supports not (height:stretch){body{margin:0!important;}}");
       document.adoptedStyleSheets = Array.prototype.concat.apply([sheet], document.adoptedStyleSheets);
     }).catch(function () {});
     // Safari's only surface for the panel is the action popover. With no openPopup
@@ -10802,6 +10805,30 @@ var __C2S_DEBUG__ = false;
     } catch (e) { /* ignore */ }
   }
 
+  // ── An `auto` margin offsets the page in a wider popover ─────────────────────
+  // Chrome's popup is exactly as wide as its page, so `body{margin:auto}` (Tampermonkey)
+  // does nothing there. Safari's can be wider, on an iPhone always: it is a sheet across
+  // the screen. The margin then takes up the slack and pushes the page off the edge. Only
+  // `auto` goes to 0; a length is the page's own spacing. Checked again on resize, since
+  // the popover is sized after the page has loaded.
+  if (typeof window !== "undefined" && typeof document !== "undefined" && c2sIsPanelDoc()) {
+    try {
+      var c2sZeroAutoMargins = function () {
+        [document.documentElement, document.body].forEach(function (el) {
+          if (!el || typeof el.computedStyleMap !== "function") return;
+          var style = el.computedStyleMap();
+          ["margin-left", "margin-right"].forEach(function (side) {
+            if (String(style.get(side)) === "auto") el.style.setProperty(side, "0", "important");
+          });
+        });
+      };
+      if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", c2sZeroAutoMargins);
+      else c2sZeroAutoMargins();
+      window.addEventListener("load", c2sZeroAutoMargins);
+      window.addEventListener("resize", c2sZeroAutoMargins);
+    } catch (e) { /* ignore */ }
+  }
+
   // ── Safari's popover cannot scroll its own main frame ────────────────────────
   // A popup taller than the popover is simply cut off. Measured live on Replace AI
   // Translator API (Safari 26): the popover viewport is 360x600 with a 989px
@@ -10863,8 +10890,10 @@ var __C2S_DEBUG__ = false;
         c2sScrollVerdict = state;
         if (state === "trapped") {
           try {
-            // The popover's real ceiling, read off the settled frame.
-            var cap = document.documentElement.clientHeight;
+            // The popover's real ceiling, read off the settled frame. The body's margin
+            // is inside it too, or the end of the page lands below the edge.
+            var box = window.getComputedStyle(document.body);
+            var cap = document.documentElement.clientHeight - parseFloat(box.marginTop) - parseFloat(box.marginBottom);
             document.documentElement.style.setProperty("overflow", "hidden", "important");
             document.body.style.setProperty("max-height", cap + "px", "important");
             document.body.style.setProperty("overflow-y", "auto", "important");
